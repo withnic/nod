@@ -7,6 +7,7 @@ pub mod clock;
 pub mod editor_launcher;
 pub mod git_runner;
 pub mod path_guard;
+pub mod pty_manager;
 pub mod searcher;
 pub mod viewed_repo;
 pub mod worktree_fs;

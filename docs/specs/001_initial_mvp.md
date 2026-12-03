@@ -45,14 +45,14 @@
 
 ## 6. 統合ターミナル（`portable-pty`）& Tauri IPC 層
 
-- [ ] `[自動テスト]` `PtyManager` が検証済み `worktree.path` を `cwd` として OS 標準シェル（macOS `$SHELL`/`/bin/zsh`、Linux `$SHELL`/`/bin/sh`、Windows `pwsh.exe`/`powershell.exe` 判定は Infra で実施）を起動し、入出力エコー・同時セッション数上限（`MAX_PTY_SESSIONS = 16`）・`cols`/`rows` の `1..=1000` クランプ（`0→1`, `1001→1000`）とリサイズ・`write`/`resize` の未存在 `session_id` に対する `AppError::NotFound`・`close` の冪等性・`pty-exit` 最大 1 回発火・`close()` / `close_all()` 後のプロセス終了回収を単体テストで検証できる
-- [ ] `[自動テスト]` Tauri v2 の全 13 個の IPC コマンド（`git_cmds.rs` は `spawn_blocking` で同期 `NodService` を呼び出し、`pty_cmds.rs` は `pty-output://{id}`, `pty-exit://{id}` を配信）が登録され、`src-tauri/tests/architecture.rs` で `lib.rs` の `generate_handler!` への全 13 コマンド登録、`tauri.conf.json`（`identifier`, `withGlobalTauri: true`, CSP）、および `capabilities/default.json`（`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` のみで余計な権限がないこと）が機械検証されている
+- [x] `[自動テスト]` `PtyManager` が検証済み `worktree.path` を `cwd` として OS 標準シェル（macOS `$SHELL`/`/bin/zsh`、Linux `$SHELL`/`/bin/sh`、Windows `pwsh.exe`/`powershell.exe` 判定は Infra で実施）を起動し、入出力エコー・同時セッション数上限（`MAX_PTY_SESSIONS = 16`）・`cols`/`rows` の `1..=1000` クランプ（`0→1`, `1001→1000`）とリサイズ・`write`/`resize` の未存在 `session_id` に対する `AppError::NotFound`・`close` の冪等性・`pty-exit` 最大 1 回発火・`close()` / `close_all()` 後のプロセス終了回収を単体テストで検証できる
+- [x] `[自動テスト]` Tauri v2 の全 13 個の IPC コマンド（`git_cmds.rs` は `spawn_blocking` で同期 `NodService` を呼び出し、`pty_cmds.rs` は `pty-output://{id}`, `pty-exit://{id}` を配信）が登録され、`src-tauri/tests/architecture.rs` で `lib.rs` の `generate_handler!` への全 13 コマンド登録、`tauri.conf.json`（`identifier`, `withGlobalTauri: true`, CSP）、および `capabilities/default.json`（`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` のみで余計な権限がないこと）が機械検証されている
 - [ ] `[手動確認]` 実アプリ終了時（ウィンドウクローズ / `RunEvent::Exit` フック）に起動中の全 PTY 子プロセスが残留せず終了すること
 
 ## 7. WebView フロントエンド（`ui/`）・CLI 起動・E2E 検証
 
 - [ ] `[手動確認]` `ui/`（`index.html`, `app.js`, `style.css`）が Node.js ビルド不要の Vanilla JS + CSS + HTML でデスクトップウィンドウ上に描画され、Worktree スイッチャー（dirty 件数・viewed 進捗バー・`Alt+1..9` 切替）、スコープ＆コミットセレクタ、ファイルツリー＆`viewed` チェック管理、Unified / Split 差分ビューア（キーワードハイライト付）、検索モーダル（`Ctrl/Cmd+P`, `Ctrl/Cmd+Shift+F`）、外部エディタ起動ボタン、軽量統合ターミナル（複数タブ・開閉/高さリサイズ・基本 ANSI カラー）が正常に動作する
-- [ ] `[自動テスト]` `nod [path]` CLI エントリーポイントの引数パース・パス検証・終了コード（`0` / `1` / `2`）判定が単体テストで検証されている
+- [x] `[自動テスト]` `nod [path]` CLI エントリーポイントの引数パース・パス検証・終了コード（`0` / `1` / `2`）判定が単体テストで検証されている
 - [ ] `[手動確認]` Windows 環境でリリースビルド（GUI サブシステム）時の `--help` / stderr 挙動を確認し、注意事項が `README.md` に記載されている
 - [ ] `[自動テスト]` 実 `.bare` + 複数 worktree フィクスチャ上で一連のワークフロー（worktree 検出 → Uncommitted diff → `viewed` 登録 → 再編集後 Stale Reset → コミット履歴・範囲 diff → worktree 検索 → 外部エディタ検証（モック注入）→ PTY 実行）が `e2e_workflow.rs` で通過する
 - [ ] `[自動テスト]` `src-tauri/tests/architecture.rs` で `ui/app.js` の `invoke` 呼び出し名が 13 個の登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が無いことが機械検証されている

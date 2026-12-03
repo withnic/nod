@@ -9,28 +9,28 @@ use nod_core::features::search::model::{SearchMatch, SearchQuery};
 use nod_core::AppError;
 use tauri::State;
 
-use crate::app::NodService;
+use crate::{app::NodService, AppState};
 
 async fn call_service<T: Send + 'static>(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     operation: impl FnOnce(&NodService) -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError> {
-    let service = Arc::clone(service.inner());
-    tauri::async_runtime::spawn_blocking(move || operation(&service))
+    let state = Arc::clone(service.inner());
+    tauri::async_runtime::spawn_blocking(move || operation(state.service()))
         .await
         .map_err(|_| AppError::Io("repository operation did not complete".into()))?
 }
 
 #[tauri::command]
 pub(crate) async fn get_repo_context(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
 ) -> Result<RepoContext, AppError> {
     call_service(service, NodService::get_repo_context).await
 }
 
 #[tauri::command]
 pub(crate) async fn list_worktree_commits(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     worktree_id: String,
 ) -> Result<Vec<CommitInfo>, AppError> {
     call_service(service, move |nod| nod.list_worktree_commits(&worktree_id)).await
@@ -38,7 +38,7 @@ pub(crate) async fn list_worktree_commits(
 
 #[tauri::command]
 pub(crate) async fn list_worktree_diff(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     worktree_id: String,
     scope: DiffScopeType,
     target_ref: Option<String>,
@@ -57,7 +57,7 @@ pub(crate) async fn list_worktree_diff(
 
 #[tauri::command]
 pub(crate) async fn get_diff_file_detail(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     worktree_id: String,
     path: String,
     scope: DiffScopeType,
@@ -78,7 +78,7 @@ pub(crate) async fn get_diff_file_detail(
 
 #[tauri::command]
 pub(crate) async fn set_file_viewed(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     worktree_id: String,
     scope: DiffScopeType,
     target_ref: String,
@@ -101,7 +101,7 @@ pub(crate) async fn set_file_viewed(
 
 #[tauri::command]
 pub(crate) async fn list_worktree_tree(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     worktree_id: String,
     dir: Option<String>,
 ) -> Result<Vec<TreeEntry>, AppError> {
@@ -113,7 +113,7 @@ pub(crate) async fn list_worktree_tree(
 
 #[tauri::command]
 pub(crate) async fn read_worktree_file(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     worktree_id: String,
     path: String,
 ) -> Result<FileContentResponse, AppError> {
@@ -125,7 +125,7 @@ pub(crate) async fn read_worktree_file(
 
 #[tauri::command]
 pub(crate) async fn search_worktrees(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     query: SearchQuery,
 ) -> Result<Vec<SearchMatch>, AppError> {
     call_service(service, move |nod| nod.search_worktrees(&query)).await
@@ -133,7 +133,7 @@ pub(crate) async fn search_worktrees(
 
 #[tauri::command]
 pub(crate) async fn open_in_external_editor(
-    service: State<'_, Arc<NodService>>,
+    service: State<'_, Arc<AppState>>,
     worktree_id: String,
     path: Option<String>,
     editor: ExternalEditor,

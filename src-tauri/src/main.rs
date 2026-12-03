@@ -1,47 +1,112 @@
 // Prevents an additional console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 use nod_core::AppError;
 use nod_lib::app::NodService;
 
-const EXIT_INPUT_ERROR: i32 = 1;
-const EXIT_STARTUP_ERROR: i32 = 2;
+const USAGE: &str = "Usage: nod [path]";
 
-fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let start = args.next();
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Open(PathBuf),
+    Help,
+    Version,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliError {
+    Arguments,
+    Repository(AppError),
+    Startup,
+}
+
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Action, CliError> {
+    let arg = args.next();
     if args.next().is_some() {
-        eprintln!("Usage: nod [path]");
-        std::process::exit(EXIT_INPUT_ERROR);
+        return Err(CliError::Arguments);
     }
-    match start.as_deref().and_then(|arg| arg.to_str()) {
-        Some("--help" | "-h") => {
-            println!("Usage: nod [path]");
-            return;
+    match arg {
+        None => Ok(Action::Open(PathBuf::from("."))),
+        Some(arg) => match arg.to_str() {
+            Some("--help" | "-h") => Ok(Action::Help),
+            Some("--version" | "-V") => Ok(Action::Version),
+            _ if arg.as_encoded_bytes().starts_with(b"-") => Err(CliError::Arguments),
+            _ => Ok(Action::Open(PathBuf::from(arg))),
+        },
+    }
+}
+
+fn exit_code(result: Result<(), CliError>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(
+            CliError::Arguments
+            | CliError::Repository(AppError::NotFound(_) | AppError::InvalidInput(_)),
+        ) => 1,
+        Err(CliError::Repository(_) | CliError::Startup) => 2,
+    }
+}
+
+fn run_cli() -> Result<(), CliError> {
+    match parse_args(std::env::args_os().skip(1))? {
+        Action::Help => println!("{USAGE}"),
+        Action::Version => println!("nod {}", env!("CARGO_PKG_VERSION")),
+        Action::Open(start) => {
+            let service = NodService::new(&start).map_err(CliError::Repository)?;
+            nod_lib::run(service).map_err(|err| {
+                eprintln!("nod: failed to start: {err}");
+                CliError::Startup
+            })?;
         }
-        Some("--version" | "-V") => {
-            println!("nod {}", env!("CARGO_PKG_VERSION"));
-            return;
-        }
-        Some(arg) if arg.starts_with('-') => {
-            eprintln!("Usage: nod [path]");
-            std::process::exit(EXIT_INPUT_ERROR);
-        }
+    }
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    let result = run_cli();
+    match &result {
+        Err(CliError::Arguments) => eprintln!("{USAGE}"),
+        Err(CliError::Repository(err)) => eprintln!("nod: failed to open repository: {err}"),
         _ => {}
     }
-    let start = start.as_deref().map_or_else(|| Path::new("."), Path::new);
-    let service = NodService::new(start).unwrap_or_else(|err| {
-        eprintln!("nod: failed to open repository: {err}");
-        let code = match err {
-            AppError::NotFound(_) | AppError::InvalidInput(_) => EXIT_INPUT_ERROR,
-            _ => EXIT_STARTUP_ERROR,
-        };
-        std::process::exit(code);
-    });
-    if let Err(err) = nod_lib::run(service) {
-        eprintln!("nod: failed to start: {err}");
-        std::process::exit(EXIT_STARTUP_ERROR);
+    std::process::ExitCode::from(exit_code(result) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_explicit_and_information_arguments() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from));
+        assert_eq!(parse(&[]), Ok(Action::Open(".".into())));
+        assert_eq!(
+            parse(&["dir with spaces"]),
+            Ok(Action::Open("dir with spaces".into()))
+        );
+        assert_eq!(parse(&["--help"]), Ok(Action::Help));
+        assert_eq!(parse(&["--version"]), Ok(Action::Version));
+        assert_eq!(parse(&["--unknown"]), Err(CliError::Arguments));
+        assert_eq!(parse(&["--help", "."]), Err(CliError::Arguments));
+    }
+
+    #[test]
+    fn maps_cli_outcomes_to_documented_exit_codes() {
+        assert_eq!(exit_code(Ok(())), 0);
+        assert_eq!(exit_code(Err(CliError::Arguments)), 1);
+        for err in [
+            AppError::NotFound("repository".into()),
+            AppError::InvalidInput("file".into()),
+        ] {
+            assert_eq!(exit_code(Err(CliError::Repository(err))), 1);
+        }
+        assert_eq!(
+            exit_code(Err(CliError::Repository(AppError::Io("git".into())))),
+            2
+        );
+        assert_eq!(exit_code(Err(CliError::Startup)), 2);
     }
 }

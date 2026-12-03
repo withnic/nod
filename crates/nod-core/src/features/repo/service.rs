@@ -46,6 +46,10 @@ impl RepoService {
         }
     }
 
+    pub fn root_dir(&self) -> &str {
+        &self.root_dir
+    }
+
     /// Recomputes the repository context (worktrees, `dirty_count`,
     /// `viewed_count`) on every call. `viewed_count` counts uncommitted-scope
     /// files whose viewed record still matches the current `content_hash`

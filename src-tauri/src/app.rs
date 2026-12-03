@@ -1,6 +1,6 @@
 //! Composition root for the repository selected at startup.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nod_core::features::diff::model::{
@@ -19,6 +19,7 @@ use nod_core::AppError;
 use crate::infra::clock::SystemClock;
 use crate::infra::editor_launcher::EditorLauncher;
 use crate::infra::git_runner::GitRunner;
+use crate::infra::path_guard::resolve_in_worktree;
 use crate::infra::searcher::Searcher;
 use crate::infra::viewed_repo::{default_state_dir, ViewedRepo};
 use crate::infra::worktree_fs::WorktreeFs;
@@ -75,6 +76,15 @@ impl NodService {
             search: SearchService::new(Arc::new(Searcher)),
             editor: EditorService::new(editor),
         })
+    }
+
+    pub fn repository_root(&self) -> &str {
+        self.repo.root_dir()
+    }
+
+    pub fn terminal_cwd(&self, worktree_id: &str) -> Result<PathBuf, AppError> {
+        let worktree = self.repo.resolve_worktree(worktree_id)?;
+        resolve_in_worktree(&worktree.path, "")
     }
 
     pub fn get_repo_context(&self) -> Result<RepoContext, AppError> {

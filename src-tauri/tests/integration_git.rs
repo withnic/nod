@@ -417,3 +417,77 @@ fn browses_files_and_searches_one_or_all_worktrees() {
         hidden.path
     );
 }
+
+#[test]
+fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
+    use nod_lib::{infra::pty_manager::PtyManager, AppState};
+
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "Initial"]);
+    let other = fixture.path().join("other");
+    fixture.git(
+        &repo,
+        &["worktree", "add", "-b", "other", other.to_str().unwrap()],
+    );
+    for (dir, text) in [(&repo, "main review\n"), (&other, "other review\n")] {
+        fs::write(dir.join("review.txt"), text).unwrap();
+    }
+
+    let state = AppState::new(start(&fixture, &other), PtyManager::default());
+    let service = state.service();
+    let context = service.get_repo_context().unwrap();
+    assert_eq!(state.repository_root(), normalize_path(&repo).unwrap());
+    assert_eq!(context.root_dir, state.repository_root());
+    assert_eq!(context.worktrees.len(), 2);
+    for wt in &context.worktrees {
+        let is_other = wt.branch == "other";
+        let cwd = if is_other { &other } else { &repo };
+        assert_eq!(
+            service.terminal_cwd(&wt.id).unwrap(),
+            dunce::canonicalize(cwd).unwrap()
+        );
+        let results = service
+            .search_worktrees(&SearchQuery {
+                worktree_id: wt.id.clone(),
+                pattern: "review".into(),
+                mode: SearchMode::Grep,
+                case_sensitive: true,
+                regex: false,
+                max_results: 10,
+            })
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].line_text.as_deref(),
+            Some(if is_other {
+                "other review"
+            } else {
+                "main review"
+            })
+        );
+        assert!(matches!(
+            service.read_worktree_file(&wt.id, "../review.txt"),
+            Err(AppError::PathOutOfBounds(_))
+        ));
+
+        let initial = changes(service, &wt.id).remove(0);
+        for viewed in [true, false] {
+            service
+                .set_file_viewed(
+                    &wt.id,
+                    DiffScopeType::Uncommitted,
+                    WORKTREE_TARGET_REF,
+                    &initial.path,
+                    &initial.content_hash,
+                    viewed,
+                )
+                .unwrap();
+            assert_eq!(changes(service, &wt.id)[0].viewed, viewed);
+        }
+    }
+    assert!(matches!(
+        service.terminal_cwd("../other"),
+        Err(AppError::NotFound(_))
+    ));
+}

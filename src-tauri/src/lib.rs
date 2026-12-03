@@ -4,29 +4,95 @@
 //! * `infra` - Infra: I/O implementations of the `nod-core` ports.
 //! * `app` - Composition root wiring Infra into the Core services.
 
+use std::cell::Cell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use app::NodService;
-use commands::git_cmds;
+use commands::{git_cmds, pty_cmds};
+use infra::pty_manager::PtyManager;
+use tauri::{Manager, RunEvent, WindowEvent};
 
 pub mod app;
 pub mod commands;
 pub mod infra;
 
+pub struct AppState {
+    service: NodService,
+    pty: PtyManager,
+}
+
+impl AppState {
+    pub fn new(service: NodService, pty: PtyManager) -> Self {
+        Self { service, pty }
+    }
+
+    pub fn repository_root(&self) -> &str {
+        self.service.repository_root()
+    }
+
+    pub fn service(&self) -> &NodService {
+        &self.service
+    }
+
+    pub fn pty(&self) -> &PtyManager {
+        &self.pty
+    }
+
+    fn shutdown(&self) {
+        if let Err(err) = self.pty.shutdown() {
+            eprintln!("nod: {err}");
+        }
+    }
+}
+
 /// Builds and runs Tauri with the service for the launch repository.
 pub fn run(service: NodService) -> Result<(), tauri::Error> {
-    tauri::Builder::default()
-        .manage(Arc::new(service))
-        .invoke_handler(tauri::generate_handler![
-            git_cmds::get_repo_context,
-            git_cmds::list_worktree_commits,
-            git_cmds::list_worktree_diff,
-            git_cmds::get_diff_file_detail,
-            git_cmds::set_file_viewed,
-            git_cmds::list_worktree_tree,
-            git_cmds::read_worktree_file,
-            git_cmds::search_worktrees,
-            git_cmds::open_in_external_editor,
-        ])
-        .run(tauri::generate_context!())
+    let state = Arc::new(AppState::new(service, PtyManager::default()));
+    let ready = Rc::new(Cell::new(false));
+    // The native event loop and Tauri's initial window setup can panic on
+    // startup failures. Once Ready has fired, preserve normal panic handling.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let runtime_ready = Rc::clone(&ready);
+        tauri::Builder::default()
+            .manage(Arc::clone(&state))
+            .invoke_handler(tauri::generate_handler![
+                git_cmds::get_repo_context,
+                git_cmds::list_worktree_commits,
+                git_cmds::list_worktree_diff,
+                git_cmds::get_diff_file_detail,
+                git_cmds::set_file_viewed,
+                git_cmds::list_worktree_tree,
+                git_cmds::read_worktree_file,
+                git_cmds::search_worktrees,
+                git_cmds::open_in_external_editor,
+                pty_cmds::pty_spawn,
+                pty_cmds::pty_write,
+                pty_cmds::pty_resize,
+                pty_cmds::pty_close,
+            ])
+            .build(tauri::generate_context!())?
+            .run_return(move |app, event| match event {
+                RunEvent::Ready => runtime_ready.set(true),
+                RunEvent::Exit => app.state::<Arc<AppState>>().shutdown(),
+                RunEvent::WindowEvent {
+                    label,
+                    event: WindowEvent::Destroyed,
+                    ..
+                } if label == "main" => {
+                    app.state::<Arc<AppState>>().shutdown();
+                }
+                _ => {}
+            });
+        Ok(())
+    }));
+    match result {
+        Ok(result) => result,
+        Err(panic) if ready.get() => resume_unwind(panic),
+        Err(_) => {
+            state.shutdown();
+            Err(std::io::Error::other("Tauri runtime initialization failed").into())
+        }
+    }
 }

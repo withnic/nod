@@ -245,19 +245,14 @@ fn tauri_conf_is_valid() {
         let actual = directives
             .get(name)
             .unwrap_or_else(|| panic!("csp lacks {name}"));
-        for s in sources {
-            assert!(actual.contains(s), "csp {name} lacks {s}");
-        }
+        assert_eq!(actual, sources, "unexpected sources for {name}");
     };
     expect("default-src", &["'self'"]);
     expect("script-src", &["'self'"]);
-    expect("style-src", &["'self'"]);
+    expect("style-src", &["'self'", "'unsafe-inline'"]);
     expect("connect-src", &["'self'", "ipc:", "http://ipc.localhost"]);
-    expect("img-src", &["'self'"]);
-    assert!(
-        !directives["script-src"].contains(&"'unsafe-inline'"),
-        "script-src must not allow inline scripts"
-    );
+    expect("img-src", &["'self'", "data:"]);
+    assert_eq!(directives.len(), 5);
 }
 
 #[test]
@@ -309,4 +304,38 @@ fn capabilities_grant_only_minimal_permissions() {
     .map(String::from)
     .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn all_ipc_commands_are_registered() {
+    let source = read(&tauri_dir().join("src/lib.rs"));
+    let (_, handler) = source
+        .split_once("tauri::generate_handler![")
+        .expect("IPC handler");
+    let (handler, _) = handler.split_once(']').expect("end of IPC handler");
+    let commands: Vec<_> = handler
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let expected = [
+        "git_cmds::get_repo_context",
+        "git_cmds::list_worktree_commits",
+        "git_cmds::list_worktree_diff",
+        "git_cmds::get_diff_file_detail",
+        "git_cmds::set_file_viewed",
+        "git_cmds::list_worktree_tree",
+        "git_cmds::read_worktree_file",
+        "git_cmds::search_worktrees",
+        "git_cmds::open_in_external_editor",
+        "pty_cmds::pty_spawn",
+        "pty_cmds::pty_write",
+        "pty_cmds::pty_resize",
+        "pty_cmds::pty_close",
+    ];
+    assert_eq!(commands.len(), expected.len());
+    assert_eq!(
+        commands.into_iter().collect::<BTreeSet<_>>(),
+        expected.into_iter().collect()
+    );
 }

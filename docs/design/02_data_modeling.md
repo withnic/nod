@@ -257,7 +257,9 @@ pub struct LspServerConfig {
   * `pty_write(session_id: String, data: Vec<u8>) -> Result<(), AppError>`
   * `pty_resize(session_id: String, cols: u16, rows: u16) -> Result<(), AppError>`
   * `pty_close(session_id: String) -> Result<(), AppError>`
-  * Tauri Events: `pty-output://{session_id}`（`Vec<u8>` チャンク）/ `pty-exit://{session_id}`（終了通知・1 セッションにつき最大 1 回のみ配信）
+  * Tauri Events: `pty-output://{session_id}`（`Vec<u8>` チャンク）/ `pty-exit://{session_id}`（ペイロードは `null`。1 セッションにつき最大 1 回のみ配信）
+
+* **PTY イベントの購読**: イベントはメイン WebView へ直接配信し、再送は行わない。購読前にシェルが出力したプロンプトなどは受信できない場合がある。
 
 * **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results` 等）および戻り値は serde 定義どおり snake_case とする。
 
