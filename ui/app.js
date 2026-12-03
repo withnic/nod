@@ -876,11 +876,14 @@ function setupTerminalPane() {
     event.preventDefault();
     sendInput(text);
   });
-  input.addEventListener("input", event => {
-    if (event.isComposing) return;
+  function flushInput() {
     sendInput(input.value.replace(/\r?\n/g, "\r"));
     input.value = "";
+  }
+  input.addEventListener("input", event => {
+    if (!event.isComposing) flushInput();
   });
+  input.addEventListener("compositionend", flushInput);
   viewport.addEventListener("click", () => {
     if (!input.disabled && !window.getSelection()?.toString()) input.focus({ preventScroll: true });
   });

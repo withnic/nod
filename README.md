@@ -111,8 +111,11 @@ error.
    and SGR, and `stty size` before and after dragging the divider or resizing
    the window. In PowerShell, use `[Console]::WindowWidth` and
    `[Console]::WindowHeight` to check the dimensions. Verify scrolling, typing,
-   Enter, Backspace, arrow keys, and Ctrl+C/D. Close one tab with **×** and use
-   `exit` in another to check the exit status in the pane.
+   Enter, Backspace, arrow keys, and Ctrl+C/D. For IME input, type `echo `,
+   compose and commit `日本語`, then press Enter to submit. Verify that the
+   command runs with the committed text appearing once in the input line.
+   Close one tab with **×** and use `exit` in another to check the exit status
+   in the pane.
 3. **DI wiring.** Inspect `src-tauri/src/app.rs` and confirm it constructs
    Core services with Infra implementations and delegates requests. Check that
    review-state, diff, and validation decisions are handled in Core.
