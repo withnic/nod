@@ -56,4 +56,4 @@
 - [ ] `[手動確認]` Windows 環境でリリースビルド（GUI サブシステム）時の `--help` / stderr 挙動を確認し、注意事項が `README.md` に記載されている
 - [ ] `[自動テスト]` 実 `.bare` + 複数 worktree フィクスチャ上で一連のワークフロー（worktree 検出 → Uncommitted diff → `viewed` 登録 → 再編集後 Stale Reset → コミット履歴・範囲 diff → worktree 検索 → 外部エディタ検証（モック注入）→ PTY 実行）が `e2e_workflow.rs` で通過する
 - [ ] `[自動テスト]` `src-tauri/tests/architecture.rs` で `ui/app.js` の `invoke` 呼び出し名が 13 個の登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が無いことが機械検証されている
-- [x] `[自動テスト]` `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべてグリーンである
+- [ ] `[自動テスト]` `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべてグリーンである

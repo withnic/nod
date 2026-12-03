@@ -70,18 +70,31 @@ fn empty_normal_repository_combines_staged_and_untracked() {
 #[test]
 fn startup_requires_a_valid_repository_even_with_a_bare_named_directory() {
     let fixture = GitFixture::new();
-    fs::create_dir(fixture.path().join(".bare")).unwrap();
-    // An invalid repository pointer prevents discovery of the enclosing checkout.
-    fs::write(fixture.path().join(".git"), "gitdir: missing\n").unwrap();
-    assert!(matches!(
+    let start = || {
         NodService::with_dependencies(
             fixture.path(),
             &fixture.path().join("state"),
             Arc::new(nod_core::shared::clock::FakeClock::new(1_700_000_000)),
             Arc::new(EditorLauncher),
-        ),
-        Err(AppError::NotFound(_))
-    ));
+        )
+    };
+
+    assert!(matches!(start(), Err(AppError::NotFound(_))));
+    fs::create_dir(fixture.path().join(".bare")).unwrap();
+    assert!(matches!(start(), Err(AppError::NotFound(_))));
+}
+
+#[test]
+fn startup_rejects_a_regular_file_as_the_repository_path() {
+    let fixture = GitFixture::new();
+    let path = fixture.path().join("gitconfig");
+    let result = NodService::with_dependencies(
+        &path,
+        &fixture.path().join("state"),
+        Arc::new(nod_core::shared::clock::FakeClock::new(1_700_000_000)),
+        Arc::new(EditorLauncher),
+    );
+    assert!(matches!(result, Err(AppError::InvalidInput(_))));
 }
 
 #[test]

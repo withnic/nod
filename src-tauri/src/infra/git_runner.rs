@@ -107,8 +107,14 @@ impl GitRunner {
     /// is a bare layout; otherwise `git rev-parse --git-common-dir` locates
     /// the (common) `.git` directory, whose parent is the root.
     /// Not a repository -> [`AppError::NotFound`].
+    /// Existing non-directory paths return [`AppError::InvalidInput`].
     pub fn detect_repo(&self, start: &Path) -> Result<RepoLocation, AppError> {
         let start = PathBuf::from(normalize_path(start)?);
+        if !start.is_dir() {
+            return Err(AppError::InvalidInput(
+                "repository path must be a directory".to_string(),
+            ));
+        }
         let bare = start.join(".bare");
         let git_dir = if bare.is_dir()
             && self

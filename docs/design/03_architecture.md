@@ -213,6 +213,7 @@ nod/
 2. **結合・セキュリティテスト（`src-tauri/tests/`）**:
    * 一時ディレクトリに実 `git init --bare -b main` + 複数 `git worktree add` フィクスチャを構築し、Uncommitted（Staged / Unstaged / Untracked 含む）・Commit・Range の差分、viewed 永続化と再編集後の Stale Reset、worktree 指定/横断検索、`path_guard` の `..` およびシンボリックリンク脱出拒否、`-` 始まり ref 拒否、PTY の入出力・リサイズ・終了回収を検証する。
    * **テスト用 Git 環境の隔離（必須）**: 結合テスト・E2E テストの Git フィクスチャ作成ヘルパーでは、開発者のローカル git 設定（`commit.gpgsign`, `init.defaultBranch`, `user.name` 未設定, hooks 等）の影響を遮断するため、以下を必ず固定する：
+     * フィクスチャは `tempfile::tempdir()` で OS の一時ディレクトリに置き、開発用チェックアウトの親 Git リポジトリ・無視ルールと、Windows ツールチェーンで WSL 上のチェックアウトを参照したときの UNC パスから隔離する
      * `GIT_CONFIG_GLOBAL` にテスト用の一時空ファイルを指定
      * `GIT_CONFIG_NOSYSTEM=1` を設定
      * `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`（例示用の値: `"Test User"`, `"test@example.com"`）を設定

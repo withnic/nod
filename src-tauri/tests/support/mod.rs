@@ -14,7 +14,7 @@ pub struct GitFixture {
 
 impl GitFixture {
     pub fn new() -> Self {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("gitconfig"), b"").unwrap();
         Self { dir }
     }

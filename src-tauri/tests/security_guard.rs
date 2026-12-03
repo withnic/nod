@@ -407,7 +407,6 @@ fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
     fs::write(repo.join(".gitignore"), "**/hide.txt\n").unwrap();
     let outside_rules = fixture.path().join("outside-rules");
     fs::write(&outside_rules, "keep.txt\n").unwrap();
-    let linked = try_symlink_file(&outside_rules, &repo.join("nested/.gitignore")).unwrap();
 
     let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
     let id = service.get_repo_context().unwrap().worktrees.remove(0).id;
@@ -424,6 +423,9 @@ fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "nested/keep.txt");
     };
+    assert_visible();
+
+    let linked = try_symlink_file(&outside_rules, &repo.join("nested/.gitignore")).unwrap();
     assert_visible();
 
     fs::write(fixture.path().join(".gitignore"), "keep.txt\n").unwrap();
