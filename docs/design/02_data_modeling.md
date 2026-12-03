@@ -7,12 +7,12 @@
 | 用語 | 意味・制約 |
 | :---- | :---- |
 | **RepoContext** | 起動対象リポジトリのルート情報。`.bare` リポジトリ（親ディレクトリ配下に `.bare` と複数 worktree がある構成）と通常リポジトリ（`.git` ディレクトリ構成）の両方を統一的に扱う。 |
-| **Worktree** | Git の作業ツリー単位。正規化済み絶対パスから算出した SHA-256 先頭 16 桁 hex を安定した `worktree_id` として使用する。 |
+| **Worktree** | Git の作業ツリー単位。Infra で正規化した絶対パス（Windows では `dunce::canonicalize` 等で `\\?\` プレフィックスを除去し、区切り文字を `/` に統一、ドライブ文字を大文字に揃えた形式）のみを入力として算出した SHA-256 先頭 16 桁 hex を安定した `worktree_id` として使用する。 |
 | **DiffScopeType** | 差分表示のスコープ。`uncommitted`（作業ツリーの Staged + Unstaged + Untracked 統合）、`commit`（特定 1 コミット `sha^..sha`、ルートコミット時は空ツリー比較）、`range`（範囲指定 `from_sha..to_sha`）の 3 種。 |
-| **content_hash** | 差分対象ファイルの状態を一意に識別する SHA-256 hex 文字列。変更後ファイルが存在する場合はその内容バイト列（削除ファイルの場合は unified diff テキスト）から算出する。 |
+| **content_hash** | 差分対象ファイルの状態を一意に識別する SHA-256 hex 文字列（64 桁小文字）。変更後ファイルが存在する場合はその内容バイト列、削除ファイルの場合は unified diff テキストから算出する。変更後内容の取得元はスコープで固定する：`uncommitted` は作業ツリー上のバイト列（シンボリックリンクはリンク先をたどらず `read_link` のリンク先パス文字列バイト列）、`commit` / `range` は `git show <to_sha>:<path>` の blob 生バイト列（Git の symlink blob はリンク先パス文字列なので同一仕様になる）。 |
 | **viewed / Stale Reset** | ファイル単位のレビュー確認済みフラグ。永続化レコードの `content_hash` が現在の `content_hash` と完全一致する場合のみ `viewed = true` とみなす。再編集によりハッシュが変化した場合は自動的に `false` へ戻る（Stale Reset）。 |
-| **Viewed GC** | 最終更新（`updated_at`）から 7 日（604,800 秒）以上経過した `viewed` エントリは、次回保存時に自動削除する。現在時刻の取得は `Clock` トレイト経由とし、テストでは偽時計で決定論的に検証する。 |
-| **ExternalEditor** | 外部エディタ起動で許可する識別子（`code`, `cursor`, `zed`, `vim`, `nvim` 等の明示的許可リスト）。任意パス・任意シェル文字列は拒否する。 |
+| **Viewed GC** | 最終更新（`updated_at_unix`、ユーザーが `set_file_viewed(..., true)` でマークした時刻のみ更新し、参照時のハッシュ一致では延長しない）から 7 日（604,800 秒）以上経過（`now_unix - updated_at_unix >= 604_800`）した `viewed` エントリは、次回保存時に自動削除する。現在時刻の取得は `Clock` トレイト経由とし、テストでは偽時計で決定論的に検証する。 |
+| **ExternalEditor** | 外部エディタ起動で許可する識別子（`code`, `cursor`, `zed` の 3 種のみの明示的許可リスト）。任意パス・任意シェル文字列は拒否する。起動対象には `path_guard` で検証済みの絶対パスのみを渡す。 |
 
 ## 2. エンティティ・永続化設計
 
@@ -69,6 +69,9 @@ pub enum FileStatus {
     A, // Added
     D, // Deleted
     R, // Renamed
+    C, // Copied
+    T, // TypeChange
+    U, // Unmerged (conflict)
     #[serde(rename = "?")]
     Untracked,
 }
@@ -89,7 +92,7 @@ pub struct DiffFileSummary {
 pub struct DiffDetail {
     pub worktree_id: String,
     pub scope: DiffScopeType,
-    pub target_ref: String,      // uncommitted 時は "WORKTREE"、commit 時は SHA、range 時は "from..to"
+    pub target_ref: String,      // uncommitted 時は "WORKTREE"、commit 時は解決済み 40 桁 SHA、range 時は "<from_sha>..<to_sha>"
     pub summary: DiffFileSummary,
     pub unified_diff: String,
     pub old_content: Option<String>, // Split ビュー・ハイライト用（上限 1MB）
@@ -140,7 +143,7 @@ pub struct SearchMatch {
     pub path: String,
     pub line: Option<usize>,     // mode == Grep の場合 1-based 行番号
     pub column: Option<usize>,   // mode == Grep の場合 1-based 列番号
-    pub line_text: Option<String>,
+    pub line_text: Option<String>, // mode == Grep の場合（最大 512 文字に UTF-8 境界で切り詰め）
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +155,28 @@ pub enum ExternalEditor {
 }
 ```
 
-### 2.2 将来 LSP 拡張予約型（Phase 4 予約・実装なし）
+#### Git 状態コードと `FileStatus` の対応・エッジケース
+
+| Git 出力コード（`status --porcelain=v1 -z --untracked-files=all` / `diff --name-status -z`） | `FileStatus` | 備考 |
+| :---- | :---- | :---- |
+| `M` | `M` | Modified |
+| `A` | `A` | Added |
+| `D` | `D` | Deleted |
+| `R`（`R000`〜`R100`） | `R` | Renamed（`old_path` に元パスを格納） |
+| `C`（`C000`〜`C100`） | `C` | Copied（`old_path` に元パスを格納） |
+| `T` | `T` | TypeChange（ファイル種別変更） |
+| `UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`, `U` | `U` | Unmerged（マージ・リベース競合中） |
+| `??` | `Untracked`（`"?"`） | 未追跡ファイル |
+
+* **`-z` 形式の Rename / Copy パースと未追跡ディレクトリ展開**:
+  * `git status --porcelain=v1 -z --untracked-files=all` を常時使用し、未追跡ディレクトリ配下のファイルも個別に展開する（`dirty_count`・疑似 diff 生成の整合性確保）。大量の未追跡ファイルによる I/O 枯渇を防ぐため、Untracked の処理上限は `MAX_UNTRACKED_FILES = 1000` 件とする（超過分は安全に切り捨てる）。
+  * `git status --porcelain=v1 -z --untracked-files=all` の `R` / `C` エントリは `XY path\0orig_path\0` の 2 フィールドで出力される（1 つ目が新パス、2 つ目が `old_path`）。
+  * `git diff --name-status -z` の `R` / `C` エントリは `R100\0old_path\0new_path\0` の 3 フィールドで出力される。
+* **`Uncommitted` 一覧の組み立て**: 追跡ファイルは `git diff HEAD --name-status -z`（Staged + Unstaged を 1 回で統合、同一パスは 1 件）、未追跡ファイルは `status` の `??` エントリから作り、パスで重複排除して 1 つの一覧にする。`commit` は第 1 親との比較（`<sha>^1..<sha>`、マージコミットも第 1 親）、`range` は 2 点比較（`git diff <from_sha> <to_sha>`）とする。
+* **HEAD 未作成（空リポジトリ）の `Uncommitted` diff**: `HEAD` が解決できない場合は Git の空ツリーハッシュ（`4b825dc642cb6eb9a060e54bf8d69288fbee4904`）との比較＋Untracked 統合として扱う。
+* **`.bare` エントリの除外**: `git worktree list --porcelain` に含まれる `bare` 属性エントリは `RepoContext.bare_dir` / `is_bare` の判定にのみ使用し、`RepoContext.worktrees` 一覧からは除外する。
+
+### 2.2 将来 LSP 拡張予約型（MVP 外の将来拡張予約・実装なし）
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +202,11 @@ pub struct LspServerConfig {
   * Windows: `%LOCALAPPDATA%\nod\state\<repo_root_sha256_16>.json`
   * Linux: `$XDG_DATA_HOME/nod/state/<repo_root_sha256_16>.json`（未設定時は `~/.local/share/nod/state/<repo_root_sha256_16>.json`）
 * **書き込み方式**: 同一ディレクトリ内に一時ファイルを作成 → `sync_all()` → `rename()` によるアトミック書き込み（Windows の共有違反エラー時は短時間リトライ）。
+* **破損・競合・削除ポリシー**:
+  * JSON パース失敗または `version != 1` の場合は、破損ファイルを同一ディレクトリ内の `<file>.bak` へ退避（ベストエフォート）した上で空の状態から安全復旧する。
+  * 同一プロセス内の並行 `set_file_viewed` は Core の `ViewedService` が `std::sync::Mutex` で「読み込み → 変更 → GC → 保存」を直列化し、更新消失を防ぐ（`ViewedStore` は load / save のみ）。
+  * 複数インスタンスからの同時書き込みはアトミック書き込みによりファイル破損を防ぎ、最後の書き込みが勝つ（Last-Write-Wins）ことを許容する。
+  * `set_file_viewed(..., viewed = false)` の場合は該当キーを `entries` マップから削除する（肥大化防止）。
 * **JSON スキーマ**:
 
 ```json
@@ -200,7 +229,7 @@ pub struct LspServerConfig {
 
 ### 2.4 Tauri IPC コマンド & イベント仕様
 
-* `get_repo_context(repo_path: Option<String>) -> Result<RepoContext, AppError>`
+* `get_repo_context() -> Result<RepoContext, AppError>`（CLI 起動時に確定・検証済みの起動リポジトリに固定し、WebView 側から任意パスを開けないようにする。worktree 一覧・`dirty_count`・`viewed_count` は呼び出しごとに再計算する。他コマンドの `worktree_id` も呼び出しごとに `RepoService::resolve_worktree` で解決し、不在は `AppError::NotFound`）
 * `list_worktree_commits(worktree_id: String) -> Result<Vec<CommitInfo>, AppError>`
 * `list_worktree_diff(worktree_id: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<Vec<DiffFileSummary>, AppError>`
 * `get_diff_file_detail(worktree_id: String, path: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<DiffDetail, AppError>`
@@ -210,28 +239,45 @@ pub struct LspServerConfig {
 * `search_worktrees(query: SearchQuery) -> Result<Vec<SearchMatch>, AppError>`
 * `open_in_external_editor(worktree_id: String, path: Option<String>, editor: ExternalEditor) -> Result<(), AppError>`
 * **PTY ターミナル IPC**:
-  * `pty_spawn(worktree_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`session_id` 返却）
+  * `pty_spawn(worktree_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`session_id` 返却。同時セッション数上限 `MAX_PTY_SESSIONS = 16`）
   * `pty_write(session_id: String, data: Vec<u8>) -> Result<(), AppError>`
   * `pty_resize(session_id: String, cols: u16, rows: u16) -> Result<(), AppError>`
   * `pty_close(session_id: String) -> Result<(), AppError>`
-  * Tauri Events: `pty-output://{session_id}`（`Vec<u8>` チャンク）/ `pty-exit://{session_id}`（終了通知）
+  * Tauri Events: `pty-output://{session_id}`（`Vec<u8>` チャンク）/ `pty-exit://{session_id}`（終了通知・1 セッションにつき最大 1 回のみ配信）
+
+* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results` 等）および戻り値は serde 定義どおり snake_case とする。
+
+#### スコープ別 `target_ref` / `base_ref` の受け渡しと正規化ルール
+
+| `scope` | `list_worktree_diff` / `get_diff_file_detail` の引数 | 正規化後の `DiffDetail.target_ref` / `viewed` キー | `set_file_viewed` の `target_ref` 検証 |
+| :---- | :---- | :---- | :---- |
+| `uncommitted` | `target_ref` / `base_ref` 省略可（無視） | `"WORKTREE"` | `"WORKTREE"` 完全一致のみ許可 |
+| `commit` | `target_ref` 必須（単一 ref 検証後 `rev-parse` で 40 桁 SHA に解決） | `"<40桁小文字hex>"` | 40 桁 hex SHA（小文字正規化）のみ許可 |
+| `range` | `base_ref`（`from`）と `target_ref`（`to`）の双方必須（各々を単一 ref 検証後 `rev-parse` で 40 桁 SHA に解決） | `"<from_sha>..<to_sha>"` | `"<40桁hex>..<40桁hex>"`（小文字正規化）のみ許可 |
 
 ## 3. バリデーション・セキュリティ制約
 
 * **許可される入力形式**:
-  * `path` / `dir`: worktree ルートからの相対パス（空文字または `/` 区切り）。
-  * `target_ref` / `base_ref`: Git の安全なリビジョン表現のみ許可（`-` で始まる文字列はオプションインジェクション防止のため即拒否、`..` や空白・制御文字を含まないこと。`range` の場合は `from` と `to` を個別検証）。
+  * `path` / `dir`: worktree ルートからの相対パス（空文字または `/` 区切り）。`..` の判定はパス要素単位（`Component::ParentDir`）で行い、`foo..bar` のようなファイル名は誤拒否しない。バックスラッシュ `\` はクロスプラットフォームのトラバーサル回避防止のため拒否する。
+  * 単一 Git ref（`list_worktree_diff` / `get_diff_file_detail` の `target_ref`, `base_ref`）: `-` 始まり不可、`..`・空白・制御文字・NUL 文字を含まないこと。`commit` / `range` では `git rev-parse --verify <ref>^{commit}` で 40 桁 SHA に解決してから使用する。
+  * `set_file_viewed`: `worktree_id` が実在すること（不在は `AppError::NotFound`）。`path` は上記の相対パス規則（要素単位 `..`・絶対パス・`\`・NUL・`.git` / `.bare` 拒否）を満たすこと（違反は `AppError::PathOutOfBounds`。削除ファイルを扱うためファイル実在は要求しない）。`target_ref` は上表のスコープ別形式に一致すること。`content_hash` は 64 桁の小文字 hex 文字列であること（不一致は `AppError::InvalidInput`）。
   * `SearchQuery.pattern`: 空文字不可、最大 512 バイト。`max_results` は 0 指定時に 200、上限 1000 にクランプ。
-  * `pty_spawn` / `pty_resize`: `cols` / `rows` は `1..=1000` の範囲にクランプ（0 は拒否または 1 に補正）。
+  * `pty_spawn` / `pty_resize`: `cols` / `rows` は常に `1..=1000` の範囲にクランプする（`0` は `1`、`1001` 以上は `1000` に補正）。
 * **拒否する入力**:
-  * パストラバーサル（`..` を含むパス、絶対パス、UNC パス、NUL 文字 `\0` を含むパス、シンボリックリンク解決後に `worktree.path` 外へ出るパス）→ `AppError::PathOutOfBounds`。
-  * `-` で始まる Git ref 引数（例: `--exec=...`）→ `AppError::InvalidInput`。
-  * 許可リスト外の `editor` 指定 → デシリアライズまたは `AppError::InvalidInput` で拒否。
-  * 存在しない `worktree_id` / `session_id` → `AppError::NotFound`。
+  * パストラバーサル（`Component::ParentDir` としての `..`、絶対パス、UNC パス、`\` 区切り、NUL 文字 `\0`、パス要素に `.git` または `.bare`（大小文字無視、および Windows の末尾ドット/空白トリム後の `.git.` / `.git ` / `.bare.` や 8.3 短縮名 `GIT~1` 等の別名を含む）を含むパス、シンボリックリンク解決後に `worktree.path` 外へ出るパス）→ `AppError::PathOutOfBounds`。
+  * `-` で始まる Git ref 引数（例: `--exec=...`）や不正な `target_ref` / `content_hash` → `AppError::InvalidInput`。
+  * 許可リスト外（`code` / `cursor` / `zed` 以外）の `editor` 指定 → デシリアライズまたは `AppError::InvalidInput` で拒否。
+  * 存在しない `worktree_id`、および `pty_write` / `pty_resize` における存在しないまたは終了済みの `session_id` → `AppError::NotFound`。
+  * PTY 同時セッション数上限（`MAX_PTY_SESSIONS = 16`）超過時の `pty_spawn` → `AppError::Pty`。
+* **シンボリックリンク・隠しファイル・`.gitignore` の扱い**:
+  * **差分・ハッシュ対象（`list_worktree_diff` / `get_diff_file_detail`）**: Git と同じく `symlink_metadata` でリンクをたどらず、`read_link` で取得したリンク先パス文字列を内容として扱う。worktree 外を指す未追跡・追跡中 symlink があっても `list_worktree_diff` 全体は失敗させず、外部ファイルの中身も絶対に読まない。一方、`read_worktree_file` で worktree 外を指す symlink が直接指定された場合は `path_guard` で個別に `AppError::PathOutOfBounds` を返す。
+  * **隠しファイル（`.` 始まり）**: 検索（`ignore::WalkBuilder::hidden(false)`）およびツリー表示（`worktree_fs`）の双方で**含める**（`.github/` 等を対象とするため）。ただし `.git` / `.bare`（大小文字無視・Windows 別名含む）は常に除外・拒否する。
+  * **`.gitignore` 対象**: 検索（`searcher`）は `git_ignore(true)` で `.gitignore` 対象を除外して高速性を保つ。ツリー表示（`worktree_fs`）は `.git` / `.bare` および symlink を除いたディレクトリ直下の全エントリを表示する。
 * **サイズ・バイナリ保護**:
   * 先頭 8KB（8,192 バイト）以内に `0x00` を含む場合は `is_binary = true` とし、本文読み込み・全文検索・Split コンテンツをスキップする。
   * `read_worktree_file` のテキスト上限は **2MB**（2,097,152 バイト）。超過時は UTF-8 文字境界で切り詰め `truncated = true`。
   * `DiffDetail` の `old_content` / `new_content` 上限は各 **1MB**（1,048,576 バイト）。超過時は切り詰め `truncated = true`。
+  * `SearchMatch.line_text` の上限は **512 文字**（UTF-8 文字境界で切り詰め、minified ファイル等による巨大 IPC 応答を防ぐ）。
 
 ## 4. 状態遷移・処理フロー
 
@@ -239,25 +285,30 @@ pub struct LspServerConfig {
 
 | 状態 | 条件 | 期待される挙動 |
 | :---- | :---- | :---- |
-| 未確認 (`viewed = false`) | 初期状態、またはユーザーがチェック解除 | UI に未確認として表示。`viewed_count` に含めない。 |
+| 未確認 (`viewed = false`) | 初期状態、またはユーザーがチェック解除（エントリ削除） | UI に未確認として表示。`viewed_count` に含めない。 |
 | 確認済み (`viewed = true`) | ユーザーがチェックし、`content_hash` と共に永続化 | UI に確認済みとして表示。次回読み込み時も `content_hash` 一致なら維持。 |
 | Stale Reset (`viewed = false`) | 永続化済み `content_hash` != 現在の `content_hash` | 自動的に `viewed = false` として返却。再編集を人間に通知する。 |
-| GC 削除 | `now_unix - updated_at_unix > 7 * 86400` | 次回ストア保存時にエントリを破棄する。 |
+| GC 削除 | `now_unix - updated_at_unix >= 7 * 86400`（604,800 秒以上） | 次回ストア保存時にエントリを破棄する（604,799 秒は保持、604,800 秒は削除）。`updated_at_unix` は `viewed = true` 設定時のみ更新し、ハッシュ一致による参照時には更新しない（7 日間操作されていない古い記録を確実に掃除する意図した仕様）。 |
 
-### 4.2 デフォルトブランチ解決フォールバック
+### 4.2 デフォルトブランチ解決とコミット一覧取得ルール
 
-1. `git symbolic-ref refs/remotes/origin/HEAD` からブランチ名を抽出
-2. ローカルブランチ `main` が存在すれば `main`
-3. ローカルブランチ `master` が存在すれば `master`
-4. `git for-each-ref --format=%(refname:short) refs/heads` の先頭ブランチ
-5. 上記いずれも存在しない場合（初期空リポジトリ）は空文字とし、`merge-base` 取得をスキップ
+1. **デフォルトブランチ解決フォールバック**:
+   1. `git symbolic-ref refs/remotes/origin/HEAD` からブランチ名を抽出（`refs/remotes/origin/<branch>` → `default_branch = "<branch>"`、merge-base 計算用 ref は `origin/<branch>` を優先使用）
+   2. ローカルブランチ `main` が存在すれば `main`（merge-base 計算用 ref は `main`）
+   3. ローカルブランチ `master` が存在すれば `master`（merge-base 計算用 ref は `master`）
+   4. `git for-each-ref --format=%(refname:short) refs/heads` の先頭ブランチ（merge-base 計算用 ref はそのブランチ名）
+   5. 上記いずれも存在しない場合（初期空リポジトリ）は空文字とし、`merge-base` 取得をスキップ
+2. **コミット一覧の取得・並び順・フォールバック**:
+   * `HEAD` が存在しない空リポジトリ時は空配列 `[]` を返す。
+   * `git merge-base <merge_base_ref> HEAD` が解決でき、かつ `merge_base != HEAD` の場合は `git log --reverse <merge_base>..HEAD` で分岐点直後から `HEAD` へ向かう**古い順（昇順）**に返す。
+   * `merge-base` が未解決の場合、またはデフォルトブランチ上の worktree 等で `merge_base == HEAD`（`<merge_base>..HEAD` が空）の場合は、直近 50 件フォールバック（`git log -n 50 --reverse HEAD`、同じく**古い順（昇順）**）を返す。
 
 ### 4.3 PTY セッション状態遷移
 
 | 状態 | 条件 | 期待される挙動 |
 | :---- | :---- | :---- |
-| `Running` | `pty_spawn` 成功 | 検証済み `worktree.path` を `cwd` としてシェル起動。読み取りスレッドが `pty-output://{id}` を配信。 |
-| `Closed` | `pty_close` 呼び出し、シェル自発終了、またはアプリ `RunEvent::Exit` | 子プロセスへ終了要求（`kill`）→ `wait` 回収 → マップから削除 → `pty-exit://{id}` 通知。二重クローズは冪等に成功扱い。 |
+| `Running` | `pty_spawn` 成功（同時数上限 `MAX_PTY_SESSIONS = 16` 内） | 検証済み `worktree.path` を `cwd` としてシェル起動。読み取りスレッドが `pty-output://{id}` を配信。 |
+| `Closed` | `pty_close` 呼び出し、シェル自発終了、またはアプリ `RunEvent::Exit` | 子プロセスへ終了要求（`kill`）→ `wait` 回収 → マップから削除 → `AtomicBool` で排他制御し `pty-exit://{id}` を最大 1 回のみ通知。`pty_close` は未存在・終了済み `session_id` に対しても冪等に `Ok(())` を返す（一方、`pty_write` / `pty_resize` は `AppError::NotFound` を返す）。 |
 
 ## 5. エラー方針・終了コード
 

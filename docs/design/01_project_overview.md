@@ -29,7 +29,7 @@
 | | `viewed` 進捗管理 | worktree・スコープ・パス・`content_hash` に紐づくローカル JSON アトミック永続化。再編集時の Stale Reset、7 日経過エントリの GC。 |
 | | ファイル閲覧・高速検索 | 全ファイルツリー閲覧・全文プレビュー。`ignore` クレートによる並列ファイル名検索・コード全文検索（単一 worktree / 全 worktree 横断、大文字小文字区別、正規表現）。 |
 | | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従。フロントエンドは Vanilla JS 製の軽量ターミナル（基本 ANSI カラー・入出力・リサイズ・スクロール対応、外部依存なし）。 |
-| | 外部エディタ起動 | 許可リスト制（`code` / `cursor` / `zed` 等）による指定 worktree / ファイルの外部エディタ起動。 |
+| | 外部エディタ起動 | 許可リスト制（`code` / `cursor` / `zed` の 3 種のみ）による検証済み絶対パスでの外部エディタ起動。 |
 | | 将来拡張予約 | `LspLocation` / `LspServerConfig` / `LspManager` トレイトの型定義予約のみ（実プロセス起動なし）。 |
 | | 対象環境 | macOS / Windows 11 / Linux（XDG 状態パス、`$SHELL` / `/bin/sh` フォールバック対応）。 |
 | **Out-of-Scope** | やらないこと | LSP サーバーの実起動（定義ジャンプ・ホバー・補完・リファクタリング）、ステップ実行デバッガ、GitHub PR API とのリモート同期、独自プラグイン／マーケットプレイス、Node.js ビルドツールチェーン依存、`xterm.js` の初期同梱（必要時に後日セルフホスト追加）。 |
@@ -50,5 +50,5 @@
 * **完了条件（受け入れ基準）**:
   - [ ] Cargo workspace 構成（`crates/nod-core` + `src-tauri`）で `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべて通過する。
   - [ ] `crates/nod-core/clippy.toml` および `src-tauri/tests/architecture.rs` により 3 層アーキテクチャの依存方向が機械検査されている。
-  - [ ] `.bare` リポジトリ + 複数 worktree 環境で、worktree 検出 → Uncommitted diff（Untracked 含む）→ `viewed` 永続化・Stale Reset → コミット履歴・範囲 diff → worktree 指定検索 → 外部エディタ検証 → PTY 対話実行の一連の動作が自動テストで検証されている。
+  - [ ] `.bare` リポジトリ + 複数 worktree 環境で、worktree 検出 → Uncommitted diff（Untracked 含む）→ `viewed` 永続化・Stale Reset → コミット履歴・範囲 diff → worktree 指定検索 → 外部エディタ検証（テスト用モック注入）→ PTY 対話実行の一連の動作が自動テストで検証されている。
   - [ ] パストラバーサル、シンボリックリンク脱出、未許可エディタ起動、バイナリ・巨大ファイル（2MB 超）が安全に拒否・保護される。

@@ -4,10 +4,15 @@
 
 ## 1. 技術スタック・前提
 
-* **プリセット**: `minimal`（Tauri v2 + Cargo workspace 構成のため、`.reifu.jsonc` の検証コマンドでワークスペース全体の fmt / clippy / test を実行する）
-* **言語 / ランタイム**: Rust（2021 edition）+ Tauri v2（macOS WKWebView / Windows WebView2 / Linux WebKitGTK）
-* **フロントエンド**: Vanilla JS（ES2022）+ CSS + HTML（Node.js / npm ビルド不要、`tauri.conf.json` の `frontendDist: "../ui"` で直接配信）
-* **主要クレート**: `serde`, `serde_json`, `thiserror`, `sha2`, `regex`（Core）/ `tauri` v2, `tokio`, `ignore`, `portable-pty`, `dirs`（Presentation / Infra）
+* **プリセット**: `minimal`（`.reifu.jsonc` の `hooks.verify_command` は空のままとし、Cargo の検証コマンド `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` は各フェーズの完了条件および CI で直接実行する。二重実行を避けるため同じ検査を重ねない）
+* **言語 / ランタイム**: Rust（2021 edition、MSRV `rust-version = "1.77.2"` 以上 — Windows `.cmd` 引数エスケープ脆弱性 CVE-2024-24576 修正済み標準ライブラリを必須化）+ Tauri v2（macOS WKWebView / Windows WebView2 / Linux WebKitGTK）。バイナリ名は `src-tauri/Cargo.toml` の `[[bin]] name = "nod"`（または `package.name = "nod"`）で `nod` とする。ライブラリターゲットはバイナリ名との出力ファイル衝突を避けるため `[lib] name = "nod_lib"`、デスクトップ専用でビルド時間を抑えるため `crate-type = ["rlib"]` のみ（`cdylib` / `staticlib` はモバイル対応時まで付けない）とし、`tests/` の結合テストから使う `app`・`infra`・`commands` モジュールは `lib.rs` で `pub mod` 公開する。
+* **Linux ビルド前提パッケージ**: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`（または `libappindicator3-dev`）, `librsvg2-dev`, `patchelf`, `pkg-config`, `build-essential`（未導入環境では Tauri ビルドが失敗するため事前に導入する）
+* **フロントエンド**: Vanilla JS（ES2022）+ CSS + HTML（Node.js / npm ビルド不要、`tauri.conf.json` の `frontendDist: "../ui"` および `app.withGlobalTauri: true` で `window.__TAURI__` を直接利用）
+* **主要クレート**:
+  * Core (`crates/nod-core`): `serde`, `serde_json`, `thiserror`, `sha2`, `regex`
+  * Presentation / Infra (`src-tauri`): `tauri` v2, `tokio`, `ignore`, `portable-pty`, `dirs`, `dunce`（Windows `\\?\` 除去付きパス正規化）, `uuid`（`v4`、`session_id` 生成）
+  * CLI 引数パース: `nod [path]` / `--help` / `--version` のみと単純なため、`clap` 等の外部クレートは導入せず手書きの純粋パーサーで実装する
+  * テスト専用 (`dev-dependencies`): `tempfile`
 * **リンター / フォーマッター**: `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings`
 * **データストア**: ローカル JSON ファイル（`<app_data>/nod/state/<repo_hash>.json`、アトミック書き込み）
 * **テストフレームワーク**: Rust 標準 `cargo test --workspace`（単体テスト + 実 `.bare` / worktree 結合テスト + セキュリティテスト + アーキテクチャ依存検査）
@@ -18,7 +23,15 @@
 
 依存方向は常に一方向とする：
 **Presentation（`ui/`・`src-tauri/src/commands/`・`main.rs`） → Core（`crates/nod-core`） ← Infra（`src-tauri/src/infra/`）**
-（オーケストレーション層として `src-tauri/src/app.rs` が Core と Infra を束ねる `AppState` / サービス組立を担う）
+（`src-tauri/src/app.rs` は第 4 層ではなく、Core のサービスへ Infra 実装を注入して束ねる薄い DI 配線 / Composition Root のみに限定する。`viewed_count` 集計・Stale Reset 突合・Range diff 組み立て・コミット 50 件フォールバック等の業務判断・ユースケース手順はすべて `crates/nod-core/src/features/*/service.rs` に置き、必要な I/O は Core が定義する最小限の**同期ポートトレイト（`Send + Sync`）**経由で受け取る。Tauri IPC コマンド層は `async fn` とし、ブロッキング処理は `tauri::async_runtime::spawn_blocking` でオフロードする。Core 内の機能間依存は `repo` → `diff` → `viewed` の一方向のみ許可し循環依存を禁止する）
+
+**機能間依存とポート配置の具体ルール（循環防止）**:
+
+* Git ポートは機能ごとに分ける：`repo/port.rs` の `RepoGitPort`（`worktree list`・`status`（`dirty_count` 用）・`symbolic-ref`・`show-ref` / `for-each-ref`・`merge-base`・`log`）と、`diff/port.rs` の `DiffGitPort`（`status`・`diff`・`show`・`rev-parse --verify`）。Infra の `GitRunner` が両方を実装する。`diff` は `repo` の型・ポート・関数を一切 import しない。
+* 単一 Git ref 検証（`-` 始まり・`..`・空白・制御文字・NUL 拒否）は利用者である `diff` に置く（`repo` は Git 自身が返したブランチ名しか扱わないため不要）。
+* `worktree_id` → `WorktreeInfo` の解決は `RepoService::resolve_worktree(id) -> Result<WorktreeInfo, AppError>`（毎回 `worktree list` を取り直し、未存在は `AppError::NotFound`）に一本化する。`diff` / `search` / `editor` / `terminal` の各サービスは `worktree_id` ではなく解決済みの `WorktreeInfo`（または正規化済み `path`）を引数に受け取る。`app.rs` の `NodService` は「`resolve_worktree` → 対象サービス呼び出し」の条件分岐を含まない委譲のみ行う（`search` の `"all"` は `RepoService` が返す全 worktree 一覧をそのまま `SearchService` へ渡す）。
+* `get_repo_context()` は起動時に確定したリポジトリルートのみを固定し、worktree 一覧・`dirty_count`・`viewed_count` は呼び出しごとに再計算する（UI の更新ボタンで新規 worktree が見えるようにするため）。
+* `editor/port.rs` の `EditorPort` は `resolve_target(worktree_path, rel_path: Option<&str>) -> Result<String, AppError>`（Infra で `path_guard` + `dunce::canonicalize`、`\\?\` なし絶対パスを返す）と `launch(editor, abs_path)` の 2 メソッドとし、`editor` が `diff` の `WorktreeFsPort` に依存しないようにする。
 
 ```text
 [1層目: Presentation]
@@ -29,34 +42,42 @@
         ▼
 [2層目: Core — crates/nod-core]  ★ clippy.toml で OS/FS/Process/Stdout を機械禁止
   crates/nod-core/src/features/
-    ├── repo/     (model.rs, service.rs)  worktree パース・ID算出・デフォルトブランチ解決
-    ├── diff/     (model.rs, service.rs)  Unified/Untracked diff生成・バイナリ判定・切り詰め・hash
-    ├── viewed/   (model.rs, service.rs)  Stale Reset 判定・7日 GC・状態マージ
-    ├── search/   (model.rs, service.rs)  クエリ検証・上限クランプ・結果整形
-    ├── terminal/ (model.rs, service.rs)  シェル選択ロジック・リサイズ境界検証
-    ├── editor/   (model.rs, service.rs)  許可エディタ識別子検証・起動引数生成
-    └── lsp/      (model.rs, service.rs)  将来拡張用 LspLocation / LspServerConfig / LspManager 予約
-  crates/nod-core/src/shared/             2機能以上が使う基盤のみ
+    ├── repo/     (model.rs, port.rs, service.rs)  RepoGitPort・worktree パース・ID算出・resolve_worktree・デフォルトブランチ解決・50件フォールバック・viewed_count集計
+    ├── diff/     (model.rs, port.rs, service.rs)  DiffGitPort/WorktreeFsPort・単一ref検証・Uncommitted/Commit/Range diff組立・Untracked疑似diff・バイナリ判定・切り詰め・hash・Stale Reset突合
+    ├── viewed/   (model.rs, port.rs, service.rs)  Stale Reset 判定・7日 GC・Mutex による読み込み→変更→GC→保存の直列化
+    ├── search/   (model.rs, port.rs, service.rs)  クエリ検証・上限クランプ・結果整形
+    ├── terminal/ (model.rs, service.rs)           シェル選択ロジック（OsKind・$SHELL 値・has_pwsh を引数で受領）・リサイズ境界クランプ（1..=1000）
+    ├── editor/   (model.rs, port.rs, service.rs)  許可エディタ識別子検証・起動引数生成
+    └── lsp/      (model.rs, service.rs)           将来拡張用 LspLocation / LspServerConfig / LspManager 予約
+  crates/nod-core/src/shared/                      2機能以上が使う基盤のみ
     ├── error.rs  (AppError)
-    ├── clock.rs  (Clock トレイト・偽時計)
-    └── hash.rs   (SHA-256 ユーティリティ)
+    ├── clock.rs  (Clock トレイト・FakeClock・純粋 RFC3339 整形)
+    ├── hash.rs   (SHA-256 ユーティリティ)
+    └── rel_path.rs (I/O なしの相対パス構文検証: 要素単位 `..`・絶対/UNC・`\`・NUL・`.git`/`.bare` と Windows 別名。viewed・diff・Infra path_guard が共用)
         ▲
-        │  受動的な I/O・外部プロセス実行のみ（業務判断を書かない）
+        │  Core のポートトレイトを実装する受動的な I/O・外部プロセス実行のみ（業務判断を書かない）
 [3層目: Infra — src-tauri/src/infra/]
-  path_guard.rs       worktree 配下検証・シンボリックリンク脱出防止
+  clock.rs            SystemClock（SystemTime による Clock トレイト実装）
+  path_guard.rs       worktree 配下検証・.git/.bare 拒否・シンボリックリンク脱出防止
   atomic_fs.rs        一時ファイル + sync_all + rename（Windows リトライ付）
-  git_runner.rs       GIT_OPTIONAL_LOCKS=0 / core.quotepath=false / タイムアウト付 Git 実行
-  viewed_repo.rs      ローカル JSON 読み書き（atomic_fs 利用）
-  searcher.rs         ignore クレートによる並列ファイル名・全文検索
-  pty_manager.rs      portable-pty による PTY/ConPTY 管理・確実終了回収
-  editor_launcher.rs  許可リスト検証済みエディタの非同期起動
+  git_runner.rs       RepoGitPort / DiffGitPort 実装（GIT_OPTIONAL_LOCKS=0 / core.quotepath=false / タイムアウト付）
+  worktree_fs.rs      WorktreeFsPort 実装（follow_links(false) ツリー閲覧・ファイル読取）
+  viewed_repo.rs      ViewedStore 実装（load/save のみ。ローカル JSON 読み書き・破損時 .bak 退避。GC・ロックは持たない）
+  searcher.rs         SearchPort 実装（ignore クレート並列検索・follow_links(false)）
+  pty_manager.rs      portable-pty による PTY/ConPTY 管理・上限 16・確実終了回収・pwsh 有無検出
+  editor_launcher.rs  EditorPort 実装（許可リスト検証済みエディタの非同期起動）
 ```
 
 ### 依存方向の機械検査（`04_architecture_rules.md` §5-B）
 
 1. **`crates/nod-core/Cargo.toml`**: `tauri`, `tokio`, `portable-pty`, `ignore`, `dirs` 等の UI・I/O クレートを依存に含めない。
-2. **`crates/nod-core/clippy.toml`**: `disallowed-methods` / `disallowed-types` / `disallowed-macros` で `std::fs::*`, `std::process::Command`, `std::net::*`, `std::io::stdout`, `std::io::stderr`, `println!`, `eprintln!`, `print!`, `std::time::SystemTime::now` を禁止する（`cargo clippy --workspace --all-targets -- -D warnings` で自動検出）。
-3. **`src-tauri/tests/architecture.rs`**: Presentation 層（`src-tauri/src/commands/`）のソースコードに `std::fs` や `std::process::Command`、`tokio::process::Command` が直接書かれていないことを検証する補助テスト。
+2. **`crates/nod-core/clippy.toml`**: `disallowed-methods` / `disallowed-types` / `disallowed-macros` で `std::fs` 系、`std::process::Command`、`std::net` 系、`std::io::stdout`、`std::io::stderr`、`std::env::var` / `std::env::var_os` / `std::env::current_dir`、`println!`、`eprintln!`、`print!`、`std::time::SystemTime::now` を禁止する（`cargo clippy --workspace --all-targets -- -D warnings` で自動検出）。clippy の禁止パスはワイルドカード（`std::fs::*`）を解釈しないため、`std::fs::read` / `read_to_string` / `write` / `read_dir` / `metadata` / `symlink_metadata` / `read_link` / `canonicalize` / `create_dir_all` / `remove_file` / `rename` 等の関数と `std::fs::File` / `OpenOptions` / `ReadDir`、`std::net::TcpStream` / `TcpListener` / `UdpSocket` 等の型を個別に列挙し、マクロは `std::println` / `std::eprintln` / `std::print` / `std::eprint` / `std::dbg` の完全パスで書く。
+3. **`src-tauri/tests/architecture.rs`**: 以下を機械検証するテスト。
+   * Presentation 層（`src-tauri/src/commands/` 配下および `src-tauri/src/main.rs`）のソースコードに `std::fs`、`std::process::Command`、`tokio::process::Command` が直接書かれていないこと（CLI のパス存在確認・リポジトリ検出も Infra 経由で行う）。
+   * ルート `Cargo.toml` の `rust-version`（`1.77.2` 以上）、`src-tauri/Cargo.toml` のバイナリ名 `nod`（`[[bin]] name = "nod"` または `package.name = "nod"`）、および `crates/nod-core/clippy.toml` の必須禁止ルール（`std::fs`, `std::process::Command`, `std::net`, `println!`, `std::time::SystemTime::now` 等）が存在すること。
+   * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` のみであること）を JSON パースで検証すること。
+   * Phase 3 以降、`src-tauri/src/lib.rs` の `generate_handler!` に全 13 個の IPC コマンド名がすべて登録されていること。
+   * Phase 4a 以降、`ui/app.js` の `invoke("<name>"` / `invoke('<name>'` で呼ぶコマンド名がすべて 13 個の登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が使われていないこと（Node.js なしで IPC 名ずれと XSS 経路を機械検出するため）。
 
 ## 3. ディレクトリ構成
 
@@ -73,12 +94,20 @@ nod/
 │   │   ├── 02_data_modeling.md
 │   │   ├── 03_architecture.md
 │   │   └── 04_architecture_rules.md
+│   ├── lessons/
+│   │   └── spec_review.md            # 仕様・設計レビューから抽出した再現性のある学び
 │   └── specs/
 │       ├── 000_source_spec.md
 │       └── 001_initial_mvp.md
 ├── prompts/
-│   └── phases/
-│       └── 01_*.md 〜 NN_*.md
+│   └── phases/                       # 7 フェーズ構成（01a〜04b）
+│       ├── 01a_workspace_and_core_base.md
+│       ├── 01b_core_diff_search_terminal_editor.md
+│       ├── 02a_security_git_viewed_infra.md
+│       ├── 02b_search_editor_service_integration.md
+│       ├── 03_pty_and_tauri_ipc.md
+│       ├── 04a_ui_diff_search_and_e2e.md
+│       └── 04b_ui_terminal_docs_and_verify.md
 ├── ui/                               # Tauri frontendDist（ビルド不要）
 │   ├── index.html                    # 3ペイン構成（Worktree/File一覧・Diff/Fileビューア・統合ターミナル）
 │   ├── app.js                        # Tauri IPC 連携・Diff/検索/軽量ターミナルUI
@@ -93,35 +122,39 @@ nod/
 │           │   ├── mod.rs
 │           │   ├── error.rs
 │           │   ├── clock.rs
-│           │   └── hash.rs
+│           │   ├── hash.rs
+│           │   └── rel_path.rs
 │           └── features/
 │               ├── mod.rs
-│               ├── repo/             # model.rs, service.rs
-│               ├── diff/             # model.rs, service.rs
-│               ├── viewed/           # model.rs, service.rs
-│               ├── search/           # model.rs, service.rs
+│               ├── repo/             # model.rs, port.rs, service.rs
+│               ├── diff/             # model.rs, port.rs, service.rs
+│               ├── viewed/           # model.rs, port.rs, service.rs
+│               ├── search/           # model.rs, port.rs, service.rs
 │               ├── terminal/         # model.rs, service.rs
-│               ├── editor/           # model.rs, service.rs
+│               ├── editor/           # model.rs, port.rs, service.rs
 │               └── lsp/              # model.rs, service.rs (予約のみ)
 └── src-tauri/                        # 【1層目: Presentation + 3層目: Infra】
-    ├── Cargo.toml
-    ├── tauri.conf.json               # ウィンドウ設定・CSP・frontendDist: "../ui"
+    ├── Cargo.toml                    # [[bin]] name = "nod"
+    ├── tauri.conf.json               # identifier・withGlobalTauri: true・CSP・frontendDist: "../ui"
+    ├── icons/                        # Tauri ビルド必須アイコン（32x32.png, 128x128.png, icon.png, icon.ico）
     ├── capabilities/
-    │   └── default.json              # Tauri v2 最小権限 Capabilities
+    │   └── default.json              # Tauri v2 最小権限 Capabilities（event listen/unlisten・window のみ）
     ├── build.rs
     ├── src/
     │   ├── main.rs                   # CLI 引数解析・終了コード制御・Tauri 起動
     │   ├── lib.rs                    # AppState 構築・IPC 登録・RunEvent::Exit フック
-    │   ├── app.rs                    # Core と Infra を束ねるユースケース調停
+    │   ├── app.rs                    # Core サービスへ Infra を DI 配線する薄い Composition Root
     │   ├── commands/                 # 【1層目】Tauri IPC ハンドラ（薄型）
     │   │   ├── mod.rs
     │   │   ├── git_cmds.rs
     │   │   └── pty_cmds.rs
-    │   └── infra/                    # 【3層目】I/O・OS・外部プロセス
+    │   └── infra/                    # 【3層目】I/O・OS・外部プロセス（Core ポート実装）
     │       ├── mod.rs
+    │       ├── clock.rs              # SystemClock
     │       ├── path_guard.rs
     │       ├── atomic_fs.rs
     │       ├── git_runner.rs
+    │       ├── worktree_fs.rs
     │       ├── viewed_repo.rs
     │       ├── searcher.rs
     │       ├── pty_manager.rs
@@ -136,30 +169,56 @@ nod/
 ## 4. セキュリティ境界・環境差異
 
 * **Tauri v2 Capabilities & CSP**:
-  * `tauri.conf.json` の CSP で外部ドメインへのネットワーク通信（`connect-src 'self'`, `script-src 'self'`, `img-src 'self' data:`）を制限し、不要な Tauri プラグイン権限を付与しない。
-* **ファイル操作境界（`infra/path_guard.rs`）**:
-  * すべてのファイル読み取り・ツリー取得・差分詳細取得で、対象パスを `canonicalize`（未存在ファイル時は存在する最も近い親ディレクトリを `canonicalize` して残余を結合）し、正規化済み `worktree.path` の配下であることを `starts_with` で検証する。
+  * `tauri.conf.json` に `identifier`（例: `"dev.nod.app"`）と `app.withGlobalTauri: true` を設定し、CSP で外部ドメインへのネットワーク通信（`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:`）を制限する。`connect-src` の `ipc:`（macOS / Linux）と `http://ipc.localhost`（Windows）は Tauri v2 の IPC カスタムプロトコル用で、欠けると IPC が CSP で拒否され `postMessage` 方式へ劣化フォールバックするため必須とする。
+  * ウィンドウはラベル `main` を 1 つだけ定義し、`src-tauri/capabilities/default.json` は `"windows": ["main"]` を対象に、PTY イベント購読とウィンドウ基本操作に必要な最小権限のみを明示する：`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` の 3 つのみ（`core:event:default` 等の emit 権限を含む包括権限や、外部ネットワーク・FS・Shell プラグイン権限は一切付与しない）。アプリ独自の `#[tauri::command]` は Tauri v2 の既定で許可されるため、`tauri_build::Attributes::app_manifest` によるコマンド権限定義は行わない（行うと全コマンドに個別許可が必要になる）。
+  * `src-tauri/icons/` の PNG は **8bit RGBA**（カラータイプ 6）で作成する（RGB・グレースケール・パレット PNG は `tauri::generate_context!` がコンパイルエラーにする）。`icon.ico` も有効な ICO 形式とする。
+* **リポジトリ境界**:
+  * 対象リポジトリは CLI 起動時（`nod [path]`）に検証・確定し、`get_repo_context()` は引数なしで起動リポジトリのみを返す（WebView から任意ディスクパスを開けない）。
+* **ファイル操作境界（`infra/path_guard.rs` / `worktree_fs.rs` / `searcher.rs`）**:
+  * 相対パス検証では `\` 区切り・NUL 文字・絶対パス・`Component::ParentDir`（`..` 要素単位。`foo..bar` のようなファイル名は許可）・パス要素に `.git` または `.bare`（大文字小文字無視、および Windows の末尾ドット/空白トリム後の `.git.` / `.git ` / `.bare.` や 8.3 短縮名 `GIT~1` 等の別名を含む）を含むパスを `AppError::PathOutOfBounds` で即拒否する。
+  * ファイル読み取り（`read_worktree_file`）・ツリー取得・エディタ起動パス検証では、対象パスを `dunce::canonicalize`（未存在ファイル時は存在する最も近い親ディレクトリを `dunce::canonicalize` して残余を結合）で正規化し、正規化済み `worktree.path` の配下であることを `starts_with` で検証する。
+  * **差分・ハッシュ算出におけるシンボリックリンク非追跡**: `list_worktree_diff` / `get_diff_file_detail` で作業ツリーのファイルを読む際は `std::fs::symlink_metadata` でリンクをたどらず、シンボリックリンクであれば `std::fs::read_link` のリンク先パス文字列を内容として扱う（Git と同一仕様。worktree 外を指す symlink があっても diff 一覧全体は失敗させず、外部ファイルの中身も読まない。`read_worktree_file` で直接開いた場合のみ個別に `PathOutOfBounds` で拒否する）。
+  * **隠しファイルと `.gitignore`**: `searcher.rs`（`ignore::WalkBuilder`）は `follow_links(false)`・`hidden(false)`（`.github/` 等の隠しファイルを含める）・`git_ignore(true)`（`.gitignore` 対象を除外）とし、`.git` / `.bare` は必ず除外する。`worktree_fs.rs`（ツリー取得）は `follow_links(false)` とし、`.git` / `.bare` および symlink を除いたディレクトリ直下の全エントリ（隠しファイル含む）を返す。
 * **Git 実行境界（`infra/git_runner.rs`）**:
-  * シェルを経由せず `tokio::process::Command::new("git")` で引数を配列渡しする（コマンドインジェクション防止）。
+  * Core ポートが同期トレイトであるため、シェルを経由せず `std::process::Command::new("git")` で引数を配列渡しする（コマンドインジェクション防止）。
   * ref 引数は `-` 始まりを拒否し、ファイルパス引数の前には `--` セパレータを必ず挟む。
-  * 環境変数 `GIT_OPTIONAL_LOCKS=0` と引数 `-c core.quotepath=false` を常時付与し、出力の `\r\n` を `\n` に正規化する。
-  * タイムアウトを設定可能（デフォルト単発 5 秒、検索/ログ 10 秒）とし、テストでは短い値でタイムアウト動作を検証する。
+  * ユーザー設定やリポジトリ設定による出力破壊・任意フック実行を防ぐため、以下を常時付与する：
+    * **共通環境変数**: `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`
+    * **共通引数**: `-c core.quotepath=false -c diff.noprefix=false -c core.fsmonitor=false`
+    * **`git status`**: 必ず `status --porcelain=v1 -z --untracked-files=all` を付与し、未追跡ディレクトリ配下のファイルも個別に展開する（Untracked 処理上限 `MAX_UNTRACKED_FILES = 1000`）。
+    * **diff 系コマンド**: 必ず `--no-ext-diff --no-textconv --no-color -M` を付与する（`diff.external`・textconv・ANSI カラー・`diff.renames` 設定差異によるパース破壊と `content_hash` 変化を防止）。
+    * **`git log` 系コマンド**: 必ず `--no-color` と NUL 区切りを明示した `--format` を付与する。
+  * `\r\n` → `\n` の LF 正規化は**メタデータ出力（`worktree list --porcelain`, `status`, `log`, `rev-parse`, `merge-base`, `for-each-ref`, `symbolic-ref`）に限定**し、`git show`（blob 本文）および `git diff`（差分本文）は生のバイト列のまま扱い CRLF 変更や `content_hash` を壊さない。
+  * タイムアウトを設定可能（デフォルト単発 5 秒、検索/ログ 10 秒）とし、待機スレッド（`std::thread::spawn` + チャネル `recv_timeout` 等）で制限時間を監視し、超過時は子プロセスを `kill` + `wait` 回収して `AppError::Timeout` を返す。テストでは不安定な 1ms タイムアウトを避け、**テスト用に stdin を `Stdio::piped()` で開いたまま保持するコマンド実行（例: `git cat-file --batch`）を注入**して確実にブロックさせ、100ms タイムアウトで `AppError::Timeout` と子プロセス回収を決定論的に検証する。
 * **外部エディタ境界（`infra/editor_launcher.rs`）**:
-  * `ExternalEditor` enum（`Code` / `Cursor` / `Zed`）からのみ実行バイナリ名を決定し、ユーザー入力文字列を直接コマンド名にしない。
+  * `ExternalEditor` enum（`Code` / `Cursor` / `Zed` の 3 種のみ）からのみ実行バイナリ名を決定し、ユーザー入力文字列を直接コマンド名にしない。引数として渡すパスは `path_guard` で検証済みかつ `dunce::canonicalize` 済み（`\\?\` なし）の絶対パスに限定する。
+  * **Windows `.cmd` 安全起動（CVE-2024-24576 / BatBadBut 対策）**:
+    * ワークスペースで `rust-version = "1.77.2"` 以上を必須とする。
+    * 実行バイナリ探索は `PATH` 上の許可リスト対応 `.exe` / `.cmd`（例: `code.exe`, `code.cmd`, `cursor.exe`, `cursor.cmd`, `zed.exe`, `zed.cmd`）のみに限定し、`.exe` を優先する。`cmd /C` を自前で組み立てない。
+    * 渡すパスに `cmd.exe` のメタ文字（`%`, `^`, `&`, `|`, `"`, `<`, `>`, `!`, `\r`, `\n`）が含まれる場合は起動を拒否し、`AppError::InvalidInput` を返す。
+  * 起動処理は `EditorPort` トレイトで抽象化し、テスト時はモック実装を注入して実エディタを起動せずに検証する。
 * **OS 差異の吸収（macOS / Windows 11 / Linux）**:
   * **状態保存先**: macOS `~/Library/Application Support/nod/state/`、Windows `%LOCALAPPDATA%\nod\state\`、Linux `$XDG_DATA_HOME/nod/state/`（未設定時 `~/.local/share/nod/state/`）。
-  * **シェル起動**: macOS は `$SHELL`（フォールバック `/bin/zsh`）、Linux は `$SHELL`（フォールバック `/bin/sh`）、Windows は `pwsh.exe`（フォールバック `powershell.exe`）。
-  * **パス表現**: ドメインモデル上の相対パスは常に `/` 区切りに正規化する。
+  * **シェル起動**: macOS は `$SHELL`（フォールバック `/bin/zsh`）、Linux は `$SHELL`（フォールバック `/bin/sh`）、Windows は `pwsh.exe`（フォールバック `powershell.exe`）。Windows における `pwsh.exe` の `PATH` 上の存在確認は I/O のため Infra（`pty_manager.rs`）で行い、判定結果（`has_pwsh: bool`）のみを Core（`features/terminal/service.rs`）へ渡す。同様に `$SHELL` の読み取り（`std::env::var`）と OS 判定（`cfg!(target_os)`）も Infra で行い、Core は `OsKind`・`shell_env: Option<String>`・`has_pwsh` を引数で受け取る純粋関数とする（全 OS の分岐を任意の OS 上で単体テストできるようにするため）。
+  * **パス表現・正規化手順**:
+    * ドメインモデル上の相対パスは常に `/` 区切りに正規化する。
+    * 絶対パス（`RepoContext.root_dir`, `bare_dir`, `WorktreeInfo.path` 等）は Infra 層で `dunce::canonicalize` により Windows の `\\?\` プレフィックスを外し、区切り文字を `/` に統一し、Windows ドライブ文字（`c:/...` 等）を大文字（`C:/...`）に揃え、ルート以外の末尾 `/` を除去した文字列へ統一する。Core の `worktree_id` 計算は、この正規化済み文字列のみを入力とする。
   * **アトミック書き込み**: Windows の一時ファイルリネーム時の共有違反（`PermissionDenied` 等）に対し、短いバックオフで最大 3 回リトライする。
-  * **PTY 終了**: 起動時 `cwd` は検証済み `worktree.path` に固定する（起動後の対話シェル内での `cd` はシェル仕様上の範囲として許容）。セッションクローズおよび `RunEvent::Exit` で全子プロセスを `kill` + `wait` してゾンビプロセスを残さない。
+  * **PTY 終了・上限**: 同時セッション数上限は `MAX_PTY_SESSIONS = 16`。起動時 `cwd` は検証済み `worktree.path` に固定する（起動後の対話シェル内での `cd` はシェル仕様上の範囲として許容）。セッションクローズおよび `RunEvent::Exit` で全子プロセスを `kill` + `wait` してゾンビプロセスを残さず、`pty-exit://{id}` は 1 セッションにつき最大 1 回のみ発火させる。
 
 ## 5. テスト戦略
 
 1. **単体テスト（`crates/nod-core`）**:
    * `worktree list --porcelain` パース、Untracked 疑似 Unified Diff 生成、バイナリ判定・2MB 切り詰め、`viewed` の Stale Reset / 7 日 GC（偽時計 `FakeClock` 使用）、検索クエリ検証、エディタ許可リスト検証を I/O なしで高速にテストする。
 2. **結合・セキュリティテスト（`src-tauri/tests/`）**:
-   * 一時ディレクトリに実 `git init --bare` + 複数 `git worktree add` フィクスチャを構築し、Uncommitted（Staged / Unstaged / Untracked 含む）・Commit・Range の差分、viewed 永続化と再編集後の Stale Reset、worktree 指定/横断検索、`path_guard` の `..` およびシンボリックリンク脱出拒否、`-` 始まり ref 拒否、PTY の入出力・リサイズ・終了回収を検証する。
+   * 一時ディレクトリに実 `git init --bare -b main` + 複数 `git worktree add` フィクスチャを構築し、Uncommitted（Staged / Unstaged / Untracked 含む）・Commit・Range の差分、viewed 永続化と再編集後の Stale Reset、worktree 指定/横断検索、`path_guard` の `..` およびシンボリックリンク脱出拒否、`-` 始まり ref 拒否、PTY の入出力・リサイズ・終了回収を検証する。
+   * **テスト用 Git 環境の隔離（必須）**: 結合テスト・E2E テストの Git フィクスチャ作成ヘルパーでは、開発者のローカル git 設定（`commit.gpgsign`, `init.defaultBranch`, `user.name` 未設定, hooks 等）の影響を遮断するため、以下を必ず固定する：
+     * `GIT_CONFIG_GLOBAL` にテスト用の一時空ファイルを指定
+     * `GIT_CONFIG_NOSYSTEM=1` を設定
+     * `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`（例示用の値: `"Test User"`, `"test@example.com"`）を設定
+     * `git init -b main` / `git init --bare -b main` を明示指定し、必要に応じ `-c core.hooksPath=`（空ディレクトリ等）で hooks を無効化
    * **実時間を待たない**: 時計・GC・タイムアウトは差し替え可能にし、1 テスト数秒以内で完結させる。
+   * **ユーザーデータを汚さない**: `viewed_repo` の保存先ベースディレクトリは結合・E2E テストで必ず `tempfile` の一時ディレクトリを注入し、実ユーザーの OS データディレクトリへ書き込まない。
 3. **アーキテクチャ検査**:
    * `cargo clippy --workspace --all-targets -- -D warnings`（`crates/nod-core/clippy.toml` 有効）および `src-tauri/tests/architecture.rs` により、依存違反を自動検知する。
 4. **完了検証コマンド**:
@@ -172,4 +231,8 @@ nod/
 * `2026-12-03`: **Cargo workspace（`crates/nod-core` + `src-tauri`）を採用** — `04_architecture_rules.md` §5-B に従い、Core 層への OS / FS / UI 依存混入を `Cargo.toml` と `clippy.toml` でコンパイル・Lint 時に確実に防止するため。
 * `2026-12-03`: **フロントエンドは Node.js ビルド不要の Vanilla JS + 軽量ターミナルを採用** — ビルドツールチェーンを Rust のみに限定して環境依存を最小化するため。フル TUI（`xterm.js` セルフホスト同梱等）は MVP 後の拡張余地として残す。
 * `2026-12-03`: **対象 OS に Linux を追加** — 開発・CI 環境（Linux）でのビルド・結合テスト・PTY 検証を一貫して実行できるようにするため（XDG 状態パスと `/bin/sh` フォールバックを明文化）。
-* `2026-12-03`: **`open_in_external_editor` を許可リスト制で MVP に含める** — 任意コマンド実行リスクを防ぎつつ、レビュー中に気になった箇所をすぐ慣れたエディタで開ける実用性を確保するため。
+* `2026-12-03`: **`open_in_external_editor` を許可リスト制で MVP に含める** — 任意コマンド実行リスクを防ぎつつ、レビュー中に気になった箇所をすぐ慣れたエディタで開ける実用性を確保するため。許可リストは `Code` / `Cursor` / `Zed` の 3 種に統一し、`EditorPort` 経由でテスト可能にする。
+* `2026-12-03`: **Core ポートトレイト導入と `app.rs` の薄い DI 配線化** — 3 層規約を厳守し、業務ロジック（`viewed_count` 集計・Stale Reset・Range diff 組立・50 件フォールバック）が `clippy.toml` 対象外の `src-tauri/src/app.rs` へ漏れて第 4 層化することを防ぐため。
+* `2026-12-03`: **Core ポートは同期トレイト（`Send + Sync`）、`git_runner` は `std::process::Command` + 待機スレッド、コマンド層は `spawn_blocking` を採用** — Core クレートに `tokio` を依存させず、かつ Tauri の非同期コマンド内で `block_on` による panic やワーカースレッド飢餓を防ぐため。トレイトオブジェクト（`Arc<dyn ...>`）での DI 配線もシンプルに保てる。
+* `2026-12-03`: **Git ポートを `RepoGitPort` / `DiffGitPort` に分割し、`worktree_id` 解決を `RepoService::resolve_worktree` に一本化** — `repo` → `diff`（`viewed_count` 集計）と `diff` → `repo`（Git ポート・ref 検証・worktree 解決）の循環依存を防ぐため。`diff` / `search` / `editor` / `terminal` は解決済み `WorktreeInfo` を受け取る。
+* `2026-12-03`: **`viewed` の GC と読み込み→変更→保存の直列化は Core の `ViewedService`（`std::sync::Mutex`）が担い、`ViewedStore`（Infra）は load/save と破損時 `.bak` 退避のみ** — 並行 `set_file_viewed`（`spawn_blocking` で並列実行される）の更新消失を防ぎ、GC という業務判断を Infra に置かないため。
