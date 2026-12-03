@@ -12,6 +12,12 @@
       "at": "2026-12-03T08:14:33Z",
       "source": "run",
       "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+    },
+    "02a_security_git_viewed_infra": {
+      "status": "completed",
+      "at": "2026-12-03T08:29:00Z",
+      "source": "run",
+      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
     }
   }
 }
