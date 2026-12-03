@@ -15,3 +15,7 @@ BLOCKED_REPORT.md
 .env
 .env.*
 
+
+# Rust build output
+/target/
+/src-tauri/gen/

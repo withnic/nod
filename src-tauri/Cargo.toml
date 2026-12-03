@@ -1,0 +1,33 @@
+[package]
+name = "nod"
+description = "Lightweight native code review editor for parallel Git worktrees"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "nod_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "nod"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nod-core = { path = "../crates/nod-core" }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+ignore = "0.4"
+portable-pty = "0.9"
+dirs = "6"
+dunce = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

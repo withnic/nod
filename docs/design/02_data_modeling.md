@@ -174,7 +174,13 @@ pub enum ExternalEditor {
   * `git diff --name-status -z` の `R` / `C` エントリは `R100\0old_path\0new_path\0` の 3 フィールドで出力される。
 * **`Uncommitted` 一覧の組み立て**: 追跡ファイルは `git diff HEAD --name-status -z`（Staged + Unstaged を 1 回で統合、同一パスは 1 件）、未追跡ファイルは `status` の `??` エントリから作り、パスで重複排除して 1 つの一覧にする。`commit` は第 1 親との比較（`<sha>^1..<sha>`、マージコミットも第 1 親）、`range` は 2 点比較（`git diff <from_sha> <to_sha>`）とする。
 * **HEAD 未作成（空リポジトリ）の `Uncommitted` diff**: `HEAD` が解決できない場合は Git の空ツリーハッシュ（`4b825dc642cb6eb9a060e54bf8d69288fbee4904`）との比較＋Untracked 統合として扱う。
-* **`.bare` エントリの除外**: `git worktree list --porcelain` に含まれる `bare` 属性エントリは `RepoContext.bare_dir` / `is_bare` の判定にのみ使用し、`RepoContext.worktrees` 一覧からは除外する。
+* **`.bare` エントリの除外**: `git worktree list --porcelain` に含まれる `bare` 属性エントリは `RepoContext.bare_dir` / `is_bare` の判定にのみ使用し、`RepoContext.worktrees` 一覧からは除外する。`prunable` 属性エントリ（ディレクトリが消えた worktree）も `status` が実行できないため一覧・`resolve_worktree` の対象から除外する。`HEAD` 行が全桁 `0`（コミット未作成）の場合は `head_sha = ""` とする。
+* **`WorktreeInfo` の補足（Phase 1a 実装で確定）**:
+  * `is_main` はデフォルトブランチ（`RepoContext.default_branch`）をチェックアウトしている worktree を `true` とする（`.bare` 構成には Git 上の main worktree が存在しないため、ブランチで判定する）。
+  * `name` は正規化済みパスの末尾ディレクトリ名、detached 時の `branch` は `HEAD@<先頭7桁>`（コミット未作成なら `HEAD`）。
+  * `git worktree list` が返す絶対パスは Core の純粋関数 `features::repo::model::normalize_abs_path`（`\\?\` 除去・`\`→`/`・ドライブ文字大文字・末尾 `/` 除去）で文字列正規化してから `worktree_id` を算出する。Infra も `dunce::canonicalize` 後に同じ関数を通して表記を揃える。
+* **`git log` の出力契約**: `RepoGitPort::log` は `--no-color -z --format=%H%x00%h%x00%an%x00%at%x00%P%x00%s`（`features::repo::model::LOG_FORMAT`）で実行し、Core は 6 フィールド単位の NUL 区切りトークン列としてパースする（末尾 NUL の有無はどちらも許容）。`authored_at` は `%at`（UNIX 秒）から `shared::clock::unix_to_rfc3339` で生成し、`is_merge` は親が 2 つ以上のとき `true`。
+* **`DiffScopeType` の置き場所**: 機能間依存が `diff` → `viewed` の一方向のため、`DiffScopeType` は `features/viewed/model.rs` に定義し `diff` から参照する。
 
 ### 2.2 将来 LSP 拡張予約型（MVP 外の将来拡張予約・実装なし）
 
@@ -260,7 +266,8 @@ pub struct LspServerConfig {
 * **許可される入力形式**:
   * `path` / `dir`: worktree ルートからの相対パス（空文字または `/` 区切り）。`..` の判定はパス要素単位（`Component::ParentDir`）で行い、`foo..bar` のようなファイル名は誤拒否しない。バックスラッシュ `\` はクロスプラットフォームのトラバーサル回避防止のため拒否する。
   * 単一 Git ref（`list_worktree_diff` / `get_diff_file_detail` の `target_ref`, `base_ref`）: `-` 始まり不可、`..`・空白・制御文字・NUL 文字を含まないこと。`commit` / `range` では `git rev-parse --verify <ref>^{commit}` で 40 桁 SHA に解決してから使用する。
-  * `set_file_viewed`: `worktree_id` が実在すること（不在は `AppError::NotFound`）。`path` は上記の相対パス規則（要素単位 `..`・絶対パス・`\`・NUL・`.git` / `.bare` 拒否）を満たすこと（違反は `AppError::PathOutOfBounds`。削除ファイルを扱うためファイル実在は要求しない）。`target_ref` は上表のスコープ別形式に一致すること。`content_hash` は 64 桁の小文字 hex 文字列であること（不一致は `AppError::InvalidInput`）。
+  * 相対パス構文検証（`shared/rel_path.rs`）は上記に加え、空要素（`a//b`・末尾 `/`）、`.` 要素、Windows で `.`/`..` に縮退するドット・空白のみの要素（`.. ` 等）、ドライブ指定（`C:x`）、NTFS 代替データストリーム別名（`.git::$INDEX_ALLOCATION`）も `AppError::PathOutOfBounds` で拒否する（`viewed` キーの表記ゆれ防止と Windows 別名対策）。
+  * `set_file_viewed`: `worktree_id` が実在すること（不在は `AppError::NotFound`。実在確認は呼び出し側の `RepoService::resolve_worktree` が行い、`ViewedService` は 16 桁小文字 hex 形式のみ検証して不正は `AppError::InvalidInput`）。`path` が空文字（worktree ルート）の場合は `AppError::InvalidInput`。`path` は上記の相対パス規則（要素単位 `..`・絶対パス・`\`・NUL・`.git` / `.bare` 拒否）を満たすこと（違反は `AppError::PathOutOfBounds`。削除ファイルを扱うためファイル実在は要求しない）。`target_ref` は上表のスコープ別形式に一致すること。`content_hash` は 64 桁の小文字 hex 文字列であること（不一致は `AppError::InvalidInput`）。
   * `SearchQuery.pattern`: 空文字不可、最大 512 バイト。`max_results` は 0 指定時に 200、上限 1000 にクランプ。
   * `pty_spawn` / `pty_resize`: `cols` / `rows` は常に `1..=1000` の範囲にクランプする（`0` は `1`、`1001` 以上は `1000` に補正）。
 * **拒否する入力**:
@@ -314,7 +321,7 @@ pub struct LspServerConfig {
 
 ### 5.1 構造化エラー型（`AppError`）
 
-IPC でフロントエンドへシリアライズ可能な構造化エラーとして返す（内部パスや機密を含めない）。
+IPC でフロントエンドへシリアライズ可能な構造化エラーとして返す（内部パスや機密を含めない）。JSON 形式は `{"kind": "<バリアント名>", "message": "<詳細>"}`（serde の `tag = "kind", content = "message"`）。
 
 | バリアント | 用途 |
 | :---- | :---- |

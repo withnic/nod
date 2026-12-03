@@ -1,0 +1,15 @@
+[package]
+name = "nod-core"
+description = "nod pure domain layer (no UI / OS / I/O dependencies)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Core must stay free of UI / OS / I/O crates (tauri, tokio, portable-pty, ignore,
+# dirs, dunce, uuid, ...). See docs/design/03_architecture.md section 2.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+sha2 = "0.10"

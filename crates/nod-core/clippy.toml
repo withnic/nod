@@ -1,0 +1,66 @@
+# Core layer I/O ban (docs/design/04_architecture_rules.md section 5-B).
+# clippy does not expand wildcards such as `std::fs::*`, so every item is listed.
+
+disallowed-methods = [
+    # std::fs
+    { path = "std::fs::read", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::read_to_string", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::write", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::read_dir", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::metadata", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::symlink_metadata", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::read_link", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::canonicalize", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::create_dir", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::create_dir_all", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::remove_file", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::remove_dir", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::remove_dir_all", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::rename", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::copy", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::hard_link", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::set_permissions", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::File::open", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::File::create", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::OpenOptions::open", reason = "Core must not touch the file system; use a port" },
+    # std::process
+    { path = "std::process::Command::new", reason = "Core must not spawn processes; use a port" },
+    # std::io (stdout / stderr)
+    { path = "std::io::stdout", reason = "Core must not write to stdout" },
+    { path = "std::io::stderr", reason = "Core must not write to stderr" },
+    # std::env
+    { path = "std::env::var", reason = "Core must not read the environment; pass values in" },
+    { path = "std::env::var_os", reason = "Core must not read the environment; pass values in" },
+    { path = "std::env::vars", reason = "Core must not read the environment; pass values in" },
+    { path = "std::env::current_dir", reason = "Core must not read the environment; pass values in" },
+    # std::net
+    { path = "std::net::TcpStream::connect", reason = "Core must not use the network" },
+    { path = "std::net::TcpListener::bind", reason = "Core must not use the network" },
+    { path = "std::net::UdpSocket::bind", reason = "Core must not use the network" },
+    # time
+    { path = "std::time::SystemTime::now", reason = "Use the Clock trait (shared::clock)" },
+    { path = "std::time::Instant::now", reason = "Use the Clock trait (shared::clock)" },
+]
+
+disallowed-types = [
+    { path = "std::fs::File", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::OpenOptions", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::ReadDir", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::DirEntry", reason = "Core must not touch the file system; use a port" },
+    { path = "std::fs::Metadata", reason = "Core must not touch the file system; use a port" },
+    { path = "std::process::Command", reason = "Core must not spawn processes; use a port" },
+    { path = "std::process::Child", reason = "Core must not spawn processes; use a port" },
+    { path = "std::net::TcpStream", reason = "Core must not use the network" },
+    { path = "std::net::TcpListener", reason = "Core must not use the network" },
+    { path = "std::net::UdpSocket", reason = "Core must not use the network" },
+    { path = "std::io::Stdout", reason = "Core must not write to stdout" },
+    { path = "std::io::Stderr", reason = "Core must not write to stderr" },
+]
+
+disallowed-macros = [
+    { path = "std::println", reason = "Core must not write to stdout" },
+    { path = "std::print", reason = "Core must not write to stdout" },
+    { path = "std::eprintln", reason = "Core must not write to stderr" },
+    { path = "std::eprint", reason = "Core must not write to stderr" },
+    { path = "std::dbg", reason = "Core must not write to stderr" },
+]

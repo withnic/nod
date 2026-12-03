@@ -1,0 +1,757 @@
+//! Repository use cases: worktree discovery / resolution, default branch
+//! resolution and commit listing.
+
+use std::sync::Arc;
+
+use super::model::{
+    normalize_abs_path, CommitInfo, DefaultBranch, LogSpec, RepoContext, WorktreeEntry,
+    WorktreeInfo, LOG_FIELD_COUNT, MAX_UNTRACKED_FILES, RECENT_COMMIT_LIMIT,
+};
+use super::port::RepoGitPort;
+use crate::shared::clock::{unix_to_rfc3339, Clock};
+use crate::shared::error::AppError;
+use crate::shared::hash::short_hash16;
+
+const ORIGIN_HEAD_PREFIX: &str = "refs/remotes/origin/";
+const BRANCH_REF_PREFIX: &str = "refs/heads/";
+const SHORT_SHA_LEN: usize = 7;
+
+pub struct RepoService {
+    git: Arc<dyn RepoGitPort>,
+    clock: Arc<dyn Clock>,
+    root_dir: String,
+    git_dir: String,
+}
+
+impl RepoService {
+    /// `root_dir` / `git_dir` are the launch repository root and its `.git`
+    /// (or `.bare`) directory, fixed and validated by Infra at CLI start-up.
+    pub fn new(
+        git: Arc<dyn RepoGitPort>,
+        clock: Arc<dyn Clock>,
+        root_dir: impl Into<String>,
+        git_dir: impl Into<String>,
+    ) -> Self {
+        Self {
+            git,
+            clock,
+            root_dir: normalize_abs_path(&root_dir.into()),
+            git_dir: normalize_abs_path(&git_dir.into()),
+        }
+    }
+
+    /// Recomputes the repository context (worktrees, dirty counts) on every call.
+    ///
+    /// `viewed_count` is always `0` here; it is filled in once the `diff`
+    /// feature is available (Phase 1b).
+    pub fn get_repo_context(&self) -> Result<RepoContext, AppError> {
+        let entries = parse_worktree_list(&self.git.worktree_list()?);
+        let bare_entry = entries.iter().find(|e| e.is_bare);
+        let is_bare = bare_entry.is_some();
+        let bare_dir = bare_entry
+            .map(|e| normalize_abs_path(&e.path))
+            .unwrap_or_else(|| self.git_dir.clone());
+        let default_branch = self.resolve_default_branch()?;
+        let worktrees = listable(&entries)
+            .map(|entry| self.build_worktree_info(entry, &default_branch))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(RepoContext {
+            root_dir: self.root_dir.clone(),
+            bare_dir,
+            is_bare,
+            default_branch: default_branch.name,
+            worktrees,
+        })
+    }
+
+    /// Resolves `worktree_id` against a fresh `git worktree list`.
+    pub fn resolve_worktree(&self, worktree_id: &str) -> Result<WorktreeInfo, AppError> {
+        let entries = parse_worktree_list(&self.git.worktree_list()?);
+        let entry = listable(&entries)
+            .find(|e| worktree_id_for(&normalize_abs_path(&e.path)) == worktree_id)
+            .ok_or_else(|| AppError::NotFound(format!("worktree {worktree_id}")))?;
+        let default_branch = self.resolve_default_branch()?;
+        self.build_worktree_info(entry, &default_branch)
+    }
+
+    /// Commits of the worktree in ascending (oldest first) order.
+    ///
+    /// * no `HEAD` yet -> `[]`
+    /// * merge-base resolved and `!= HEAD` -> `<merge_base>..HEAD`
+    /// * otherwise -> the latest [`RECENT_COMMIT_LIMIT`] commits
+    pub fn list_worktree_commits(&self, worktree_id: &str) -> Result<Vec<CommitInfo>, AppError> {
+        let worktree = self.resolve_worktree(worktree_id)?;
+        if worktree.head_sha.is_empty() {
+            return Ok(Vec::new());
+        }
+        let spec = if !worktree.base_commit_sha.is_empty()
+            && worktree.base_commit_sha != worktree.head_sha
+        {
+            LogSpec::Range {
+                base_sha: worktree.base_commit_sha.clone(),
+            }
+        } else {
+            LogSpec::Recent {
+                limit: RECENT_COMMIT_LIMIT,
+            }
+        };
+        parse_log(&self.git.log(&worktree.path, &spec)?)
+    }
+
+    /// Default branch: `origin/HEAD` -> `main` -> `master` -> first local branch -> none.
+    pub fn resolve_default_branch(&self) -> Result<DefaultBranch, AppError> {
+        if let Some(origin_head) = self.git.origin_head()? {
+            if let Some(name) = origin_head.trim().strip_prefix(ORIGIN_HEAD_PREFIX) {
+                if !name.is_empty() {
+                    return Ok(DefaultBranch {
+                        name: name.to_string(),
+                        merge_base_ref: format!("origin/{name}"),
+                    });
+                }
+            }
+        }
+        for candidate in ["main", "master"] {
+            if self.git.local_branch_exists(candidate)? {
+                return Ok(local_default(candidate));
+            }
+        }
+        Ok(self
+            .git
+            .local_branches()?
+            .into_iter()
+            .map(|b| b.trim().to_string())
+            .find(|b| !b.is_empty())
+            .map(|b| local_default(&b))
+            .unwrap_or_default())
+    }
+
+    fn build_worktree_info(
+        &self,
+        entry: &WorktreeEntry,
+        default_branch: &DefaultBranch,
+    ) -> Result<WorktreeInfo, AppError> {
+        let path = normalize_abs_path(&entry.path);
+        let head_sha = entry.head.clone().unwrap_or_default();
+        let branch = display_branch(entry);
+        let base_commit_sha = if head_sha.is_empty() || default_branch.merge_base_ref.is_empty() {
+            String::new()
+        } else {
+            self.git
+                .merge_base(&path, &default_branch.merge_base_ref)?
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let dirty_count = count_dirty(&self.git.status(&path)?);
+        Ok(WorktreeInfo {
+            id: worktree_id_for(&path),
+            name: dir_name(&path),
+            is_main: !default_branch.name.is_empty()
+                && entry.branch_ref.as_deref().and_then(short_branch)
+                    == Some(default_branch.name.as_str()),
+            path,
+            branch,
+            head_sha,
+            base_commit_sha,
+            is_locked: entry.is_locked,
+            dirty_count,
+            viewed_count: 0,
+            updated_at: unix_to_rfc3339(self.clock.now_unix()),
+        })
+    }
+}
+
+/// `worktree_id` from an already normalised absolute path.
+pub fn worktree_id_for(normalized_path: &str) -> String {
+    short_hash16(normalized_path.as_bytes())
+}
+
+/// Parses `git worktree list --porcelain`. Bare entries are kept (the caller
+/// uses them for `is_bare` / `bare_dir` only).
+pub fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<WorktreeEntry> = None;
+    for raw_line in output.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            entries.extend(current.take());
+            continue;
+        }
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        if key == "worktree" {
+            entries.extend(current.take());
+            current = Some(WorktreeEntry {
+                path: value.to_string(),
+                ..WorktreeEntry::default()
+            });
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        match key {
+            "HEAD" => {
+                entry.head = (!value.is_empty() && !value.bytes().all(|b| b == b'0'))
+                    .then(|| value.to_string());
+            }
+            "branch" => entry.branch_ref = Some(value.to_string()),
+            "bare" => entry.is_bare = true,
+            "detached" => entry.is_detached = true,
+            "locked" => entry.is_locked = true,
+            "prunable" => entry.is_prunable = true,
+            _ => {}
+        }
+    }
+    entries.extend(current);
+    entries
+}
+
+/// Number of dirty files in `git status --porcelain=v1 -z --untracked-files=all`
+/// output. Untracked entries are capped at [`MAX_UNTRACKED_FILES`].
+pub fn count_dirty(status_z: &str) -> usize {
+    let mut tokens = status_z.split('\0');
+    let mut tracked = 0usize;
+    let mut untracked = 0usize;
+    while let Some(token) = tokens.next() {
+        if token.len() < 4 {
+            continue;
+        }
+        let xy = &token.as_bytes()[..2];
+        if xy == b"??" {
+            untracked += 1;
+            continue;
+        }
+        if xy == b"!!" {
+            continue;
+        }
+        tracked += 1;
+        if xy.contains(&b'R') || xy.contains(&b'C') {
+            // Rename / copy entries carry the original path as the next token.
+            tokens.next();
+        }
+    }
+    tracked + untracked.min(MAX_UNTRACKED_FILES)
+}
+
+/// Parses `git log -z --format=<LOG_FORMAT>` output.
+pub fn parse_log(output: &str) -> Result<Vec<CommitInfo>, AppError> {
+    let body = output.trim_end_matches('\n');
+    if body.trim_matches(['\0', '\n']).is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tokens: Vec<&str> = body.split('\0').collect();
+    // `--format` is a terminator under `-z`, so a trailing NUL yields one empty token.
+    if tokens.len() % LOG_FIELD_COUNT == 1 && tokens.last() == Some(&"") {
+        tokens.pop();
+    }
+    if tokens.len() % LOG_FIELD_COUNT != 0 {
+        return Err(AppError::GitCommandFailed(
+            "unexpected git log output".to_string(),
+        ));
+    }
+    tokens
+        .chunks(LOG_FIELD_COUNT)
+        .map(|f| {
+            let sha = f[0].trim_start_matches('\n').to_string();
+            let authored_unix: i64 = f[3].trim().parse().map_err(|_| {
+                AppError::GitCommandFailed("unexpected git log timestamp".to_string())
+            })?;
+            Ok(CommitInfo {
+                short_sha: f[1].to_string(),
+                author: f[2].to_string(),
+                authored_at: unix_to_rfc3339(authored_unix),
+                is_merge: f[4].split_whitespace().count() > 1,
+                subject: f[5].to_string(),
+                sha,
+            })
+        })
+        .collect()
+}
+
+fn listable(entries: &[WorktreeEntry]) -> impl Iterator<Item = &WorktreeEntry> {
+    // Bare entries are not worktrees; prunable ones have no directory left.
+    entries.iter().filter(|e| !e.is_bare && !e.is_prunable)
+}
+
+fn local_default(name: &str) -> DefaultBranch {
+    DefaultBranch {
+        name: name.to_string(),
+        merge_base_ref: name.to_string(),
+    }
+}
+
+fn short_branch(branch_ref: &str) -> Option<&str> {
+    branch_ref.strip_prefix(BRANCH_REF_PREFIX)
+}
+
+fn display_branch(entry: &WorktreeEntry) -> String {
+    if let Some(branch_ref) = entry.branch_ref.as_deref() {
+        return short_branch(branch_ref).unwrap_or(branch_ref).to_string();
+    }
+    match entry.head.as_deref() {
+        Some(head) => format!("HEAD@{}", &head[..head.len().min(SHORT_SHA_LEN)]),
+        None => "HEAD".to_string(),
+    }
+}
+
+fn dir_name(normalized_path: &str) -> String {
+    normalized_path
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or(normalized_path)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::clock::FakeClock;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    #[derive(Default)]
+    struct FakeGit {
+        worktree_list: String,
+        status: HashMap<String, String>,
+        origin_head: Option<String>,
+        branches: Vec<String>,
+        merge_bases: HashMap<(String, String), String>,
+        log_output: String,
+        merge_base_calls: Mutex<Vec<(String, String)>>,
+        log_calls: Mutex<Vec<(String, LogSpec)>>,
+    }
+
+    impl RepoGitPort for FakeGit {
+        fn worktree_list(&self) -> Result<String, AppError> {
+            Ok(self.worktree_list.clone())
+        }
+        fn status(&self, worktree_path: &str) -> Result<String, AppError> {
+            Ok(self.status.get(worktree_path).cloned().unwrap_or_default())
+        }
+        fn origin_head(&self) -> Result<Option<String>, AppError> {
+            Ok(self.origin_head.clone())
+        }
+        fn local_branch_exists(&self, name: &str) -> Result<bool, AppError> {
+            Ok(self.branches.iter().any(|b| b == name))
+        }
+        fn local_branches(&self) -> Result<Vec<String>, AppError> {
+            Ok(self.branches.clone())
+        }
+        fn merge_base(
+            &self,
+            worktree_path: &str,
+            base_ref: &str,
+        ) -> Result<Option<String>, AppError> {
+            self.merge_base_calls
+                .lock()
+                .unwrap()
+                .push((worktree_path.to_string(), base_ref.to_string()));
+            Ok(self
+                .merge_bases
+                .get(&(worktree_path.to_string(), base_ref.to_string()))
+                .cloned())
+        }
+        fn log(&self, worktree_path: &str, spec: &LogSpec) -> Result<String, AppError> {
+            self.log_calls
+                .lock()
+                .unwrap()
+                .push((worktree_path.to_string(), spec.clone()));
+            Ok(self.log_output.clone())
+        }
+    }
+
+    fn service(git: FakeGit) -> (RepoService, Arc<FakeGit>) {
+        let git = Arc::new(git);
+        let svc = RepoService::new(
+            git.clone(),
+            Arc::new(FakeClock::new(1_735_689_600)),
+            "/repo",
+            "/repo/.bare",
+        );
+        (svc, git)
+    }
+
+    fn bare_layout_list() -> String {
+        format!(
+            "worktree /repo/.bare\nbare\n\n\
+             worktree /repo/main\nHEAD {SHA_A}\nbranch refs/heads/main\n\n\
+             worktree /repo/feat\nHEAD {SHA_B}\nbranch refs/heads/feat/auth\n\n"
+        )
+    }
+
+    #[test]
+    fn parses_porcelain_with_bare_detached_locked_and_prunable() {
+        let output = format!(
+            "worktree /repo/.bare\r\nbare\r\n\r\n\
+             worktree /repo/main\nHEAD {SHA_A}\nbranch refs/heads/main\n\n\
+             worktree /repo/det\nHEAD {SHA_B}\ndetached\n\n\
+             worktree /repo/lock\nHEAD {SHA_C}\nbranch refs/heads/wip\nlocked reason text\n\n\
+             worktree /repo/gone\nHEAD {SHA_C}\ndetached\nprunable gitdir file points to non-existent location\n"
+        );
+        let entries = parse_worktree_list(&output);
+        assert_eq!(entries.len(), 5);
+        assert!(entries[0].is_bare);
+        assert_eq!(entries[0].path, "/repo/.bare");
+        assert_eq!(entries[0].head, None);
+
+        assert_eq!(entries[1].path, "/repo/main");
+        assert_eq!(entries[1].head.as_deref(), Some(SHA_A));
+        assert_eq!(entries[1].branch_ref.as_deref(), Some("refs/heads/main"));
+        assert!(!entries[1].is_detached && !entries[1].is_locked);
+
+        assert!(entries[2].is_detached);
+        assert_eq!(entries[2].branch_ref, None);
+
+        assert!(entries[3].is_locked);
+        assert_eq!(entries[3].branch_ref.as_deref(), Some("refs/heads/wip"));
+
+        assert!(entries[4].is_prunable);
+    }
+
+    #[test]
+    fn porcelain_zero_head_means_no_commit_and_paths_with_spaces_are_kept() {
+        let output = format!(
+            "worktree /repo/my tree\nHEAD {}\nbranch refs/heads/main\n",
+            "0".repeat(40)
+        );
+        let entries = parse_worktree_list(&output);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "/repo/my tree");
+        assert_eq!(entries[0].head, None);
+    }
+
+    #[test]
+    fn worktree_id_is_stable_16_hex_from_normalized_path() {
+        let id = worktree_id_for("/repo/main");
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(id, worktree_id_for("/repo/main"));
+        assert_ne!(id, worktree_id_for("/repo/feat"));
+        assert_eq!(id, short_hash16(b"/repo/main"));
+        // Windows variants normalise to the same string and thus the same id.
+        assert_eq!(
+            worktree_id_for(&normalize_abs_path(r"\\?\c:\work\repo\")),
+            worktree_id_for(&normalize_abs_path("C:/work/repo"))
+        );
+    }
+
+    #[test]
+    fn normalizes_absolute_path_strings() {
+        assert_eq!(normalize_abs_path(r"\\?\c:\a\b"), "C:/a/b");
+        assert_eq!(normalize_abs_path("c:/a/b/"), "C:/a/b");
+        assert_eq!(normalize_abs_path("C:/"), "C:/");
+        assert_eq!(normalize_abs_path("/"), "/");
+        assert_eq!(normalize_abs_path("/home/u/repo//"), "/home/u/repo");
+    }
+
+    #[test]
+    fn repo_context_excludes_bare_entry_and_counts_dirty_files() {
+        let mut status = HashMap::new();
+        status.insert(
+            "/repo/feat".to_string(),
+            " M src/a.rs\0R  new.rs\0old.rs\0?? notes.txt\0A  added.rs\0".to_string(),
+        );
+        let (svc, _) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            status,
+            branches: vec!["feat/auth".into(), "main".into()],
+            ..FakeGit::default()
+        });
+        let ctx = svc.get_repo_context().unwrap();
+        assert!(ctx.is_bare);
+        assert_eq!(ctx.bare_dir, "/repo/.bare");
+        assert_eq!(ctx.root_dir, "/repo");
+        assert_eq!(ctx.default_branch, "main");
+        assert_eq!(ctx.worktrees.len(), 2);
+
+        let main = &ctx.worktrees[0];
+        assert_eq!(main.name, "main");
+        assert_eq!(main.branch, "main");
+        assert!(main.is_main);
+        assert_eq!(main.dirty_count, 0);
+        assert_eq!(main.id, worktree_id_for("/repo/main"));
+        assert_eq!(main.updated_at, "2025-01-01T00:00:00Z");
+
+        let feat = &ctx.worktrees[1];
+        assert_eq!(feat.branch, "feat/auth");
+        assert!(!feat.is_main);
+        assert_eq!(feat.dirty_count, 4);
+        assert_eq!(feat.viewed_count, 0);
+    }
+
+    #[test]
+    fn repo_context_for_regular_repository_uses_git_dir() {
+        let (svc, _) = service(FakeGit {
+            worktree_list: format!("worktree /repo\nHEAD {SHA_A}\nbranch refs/heads/master\n\n"),
+            branches: vec!["master".into()],
+            ..FakeGit::default()
+        });
+        let ctx = svc.get_repo_context().unwrap();
+        assert!(!ctx.is_bare);
+        assert_eq!(ctx.bare_dir, "/repo/.bare");
+        assert_eq!(ctx.default_branch, "master");
+        assert_eq!(ctx.worktrees.len(), 1);
+    }
+
+    #[test]
+    fn detached_and_locked_worktree_info() {
+        let (svc, _) = service(FakeGit {
+            worktree_list: format!(
+                "worktree /repo/det\nHEAD {SHA_B}\ndetached\nlocked\n\n\
+                 worktree /repo/gone\nHEAD {SHA_C}\ndetached\nprunable stale\n\n"
+            ),
+            ..FakeGit::default()
+        });
+        let ctx = svc.get_repo_context().unwrap();
+        assert_eq!(ctx.worktrees.len(), 1, "prunable worktree is excluded");
+        let wt = &ctx.worktrees[0];
+        assert_eq!(wt.branch, "HEAD@bbbbbbb");
+        assert!(wt.is_locked);
+        assert!(!wt.is_main);
+        assert_eq!(ctx.default_branch, "");
+        assert_eq!(wt.base_commit_sha, "");
+    }
+
+    #[test]
+    fn dirty_count_caps_untracked_entries() {
+        let mut status = String::from("UU conflict.rs\0 T link\0");
+        for i in 0..1_005 {
+            status.push_str(&format!("?? u{i}.txt\0"));
+        }
+        assert_eq!(count_dirty(&status), 2 + MAX_UNTRACKED_FILES);
+        assert_eq!(count_dirty(""), 0);
+    }
+
+    #[test]
+    fn resolve_worktree_finds_entry_or_not_found() {
+        let (svc, _) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            branches: vec!["main".into()],
+            ..FakeGit::default()
+        });
+        let id = worktree_id_for("/repo/feat");
+        let wt = svc.resolve_worktree(&id).unwrap();
+        assert_eq!(wt.path, "/repo/feat");
+        assert_eq!(wt.head_sha, SHA_B);
+
+        let bare_id = worktree_id_for("/repo/.bare");
+        assert!(matches!(
+            svc.resolve_worktree(&bare_id),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            svc.resolve_worktree("0000000000000000"),
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn default_branch_prefers_origin_head_and_uses_origin_ref_for_merge_base() {
+        let mut merge_bases = HashMap::new();
+        merge_bases.insert(
+            ("/repo/feat".to_string(), "origin/develop".to_string()),
+            SHA_C.to_string(),
+        );
+        let (svc, git) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            origin_head: Some("refs/remotes/origin/develop\n".into()),
+            branches: vec!["main".into(), "master".into()],
+            merge_bases,
+            ..FakeGit::default()
+        });
+        let db = svc.resolve_default_branch().unwrap();
+        assert_eq!(db.name, "develop");
+        assert_eq!(db.merge_base_ref, "origin/develop");
+
+        let wt = svc
+            .resolve_worktree(&worktree_id_for("/repo/feat"))
+            .unwrap();
+        assert_eq!(wt.base_commit_sha, SHA_C);
+        let calls = git.merge_base_calls.lock().unwrap();
+        assert!(calls.iter().all(|(_, r)| r == "origin/develop"));
+    }
+
+    #[test]
+    fn default_branch_fallback_order() {
+        let cases: [(Vec<&str>, &str); 4] = [
+            (vec!["zeta", "master", "main"], "main"),
+            (vec!["zeta", "master"], "master"),
+            (vec!["zeta", "alpha"], "zeta"),
+            (vec![], ""),
+        ];
+        for (branches, expected) in cases {
+            let (svc, _) = service(FakeGit {
+                origin_head: None,
+                branches: branches.iter().map(|s| s.to_string()).collect(),
+                ..FakeGit::default()
+            });
+            let db = svc.resolve_default_branch().unwrap();
+            assert_eq!(db.name, expected, "branches {branches:?}");
+            assert_eq!(db.merge_base_ref, expected);
+        }
+    }
+
+    #[test]
+    fn origin_head_with_unexpected_ref_falls_back_to_local() {
+        let (svc, _) = service(FakeGit {
+            origin_head: Some("refs/heads/odd".into()),
+            branches: vec!["master".into()],
+            ..FakeGit::default()
+        });
+        assert_eq!(svc.resolve_default_branch().unwrap().name, "master");
+    }
+
+    fn log_line(sha: &str, subject: &str, time: i64, parents: &str) -> String {
+        format!(
+            "{sha}\0{}\0Test User\0{time}\0{parents}\0{subject}\0",
+            &sha[..7]
+        )
+    }
+
+    #[test]
+    fn commits_use_merge_base_range_in_ascending_order() {
+        let mut merge_bases = HashMap::new();
+        merge_bases.insert(
+            ("/repo/feat".to_string(), "main".to_string()),
+            SHA_A.to_string(),
+        );
+        let log_output = format!(
+            "{}{}",
+            log_line(SHA_C, "first", 1_735_689_600, SHA_A),
+            log_line(
+                SHA_B,
+                "second: merge",
+                1_735_689_660,
+                &format!("{SHA_C} {SHA_A}")
+            )
+        );
+        let (svc, git) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            branches: vec!["main".into()],
+            merge_bases,
+            log_output,
+            ..FakeGit::default()
+        });
+        let commits = svc
+            .list_worktree_commits(&worktree_id_for("/repo/feat"))
+            .unwrap();
+        assert_eq!(
+            git.log_calls.lock().unwrap().as_slice(),
+            &[(
+                "/repo/feat".to_string(),
+                LogSpec::Range {
+                    base_sha: SHA_A.to_string()
+                }
+            )]
+        );
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].sha, SHA_C);
+        assert_eq!(commits[0].short_sha, "ccccccc");
+        assert_eq!(commits[0].subject, "first");
+        assert_eq!(commits[0].author, "Test User");
+        assert_eq!(commits[0].authored_at, "2025-01-01T00:00:00Z");
+        assert!(!commits[0].is_merge);
+        assert_eq!(commits[1].subject, "second: merge");
+        assert!(commits[1].is_merge);
+    }
+
+    #[test]
+    fn commits_fall_back_to_recent_50_when_merge_base_equals_head() {
+        let mut merge_bases = HashMap::new();
+        merge_bases.insert(
+            ("/repo/main".to_string(), "main".to_string()),
+            SHA_A.to_string(),
+        );
+        let (svc, git) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            branches: vec!["main".into()],
+            merge_bases,
+            log_output: log_line(SHA_A, "init", 0, ""),
+            ..FakeGit::default()
+        });
+        let commits = svc
+            .list_worktree_commits(&worktree_id_for("/repo/main"))
+            .unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            git.log_calls.lock().unwrap()[0].1,
+            LogSpec::Recent { limit: 50 }
+        );
+    }
+
+    #[test]
+    fn commits_fall_back_to_recent_50_when_merge_base_unresolved() {
+        let (svc, git) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            branches: vec!["main".into()],
+            ..FakeGit::default()
+        });
+        svc.list_worktree_commits(&worktree_id_for("/repo/feat"))
+            .unwrap();
+        assert_eq!(
+            git.log_calls.lock().unwrap()[0].1,
+            LogSpec::Recent { limit: 50 }
+        );
+    }
+
+    #[test]
+    fn commits_of_empty_repository_are_empty_without_git_log() {
+        let (svc, git) = service(FakeGit {
+            worktree_list: format!(
+                "worktree /repo\nHEAD {}\nbranch refs/heads/main\n\n",
+                "0".repeat(40)
+            ),
+            ..FakeGit::default()
+        });
+        let id = worktree_id_for("/repo");
+        assert_eq!(svc.list_worktree_commits(&id).unwrap(), Vec::new());
+        assert!(git.log_calls.lock().unwrap().is_empty());
+        assert!(git.merge_base_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn commits_for_unknown_worktree_are_not_found() {
+        let (svc, _) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            ..FakeGit::default()
+        });
+        assert!(matches!(
+            svc.list_worktree_commits("ffffffffffffffff"),
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn parse_log_rejects_malformed_output() {
+        assert!(matches!(
+            parse_log("abc\0def\0"),
+            Err(AppError::GitCommandFailed(_))
+        ));
+        assert_eq!(parse_log("").unwrap(), Vec::new());
+        assert_eq!(parse_log("\n").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn parse_log_accepts_separator_or_terminator_and_empty_subject() {
+        let without_trailing_nul = format!("{SHA_A}\0aaaaaaa\0Test User\00\0\0");
+        let commits = parse_log(&without_trailing_nul).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "");
+        let with_trailing_nul = format!("{without_trailing_nul}\0");
+        assert_eq!(parse_log(&with_trailing_nul).unwrap(), commits);
+    }
+
+    #[test]
+    fn worktree_ids_are_unique_per_path() {
+        let (svc, _) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            ..FakeGit::default()
+        });
+        let ctx = svc.get_repo_context().unwrap();
+        let ids: HashSet<_> = ctx.worktrees.iter().map(|w| w.id.clone()).collect();
+        assert_eq!(ids.len(), ctx.worktrees.len());
+    }
+}

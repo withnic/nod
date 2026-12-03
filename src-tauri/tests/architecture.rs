@@ -1,0 +1,312 @@
+//! Architecture and configuration checks (docs/design/04_architecture_rules.md 5-B).
+//!
+//! * Presentation (`src/commands/**`, `src/main.rs`) must not use the file
+//!   system or spawn processes directly. This is a text-based approximation;
+//!   the Core crate is checked precisely by `crates/nod-core/clippy.toml`.
+//! * Workspace / Tauri configuration invariants.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+fn tauri_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn workspace_root() -> PathBuf {
+    tauri_dir()
+        .parent()
+        .expect("src-tauri has a parent directory")
+        .to_path_buf()
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&read(path))
+        .unwrap_or_else(|e| panic!("{} is not valid JSON: {e}", path.display()))
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Minimal TOML reader: `(section header, key) -> raw value` for `key = value` lines.
+/// Array-of-tables headers such as `[[bin]]` get an index suffix (`[[bin]]#0`).
+fn toml_keys(source: &str) -> Vec<(String, String, String)> {
+    let mut section = String::new();
+    let mut counters: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for raw in source.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with("[[") {
+            let n = counters.entry(line.to_string()).or_insert(0);
+            section = format!("{line}#{n}");
+            *n += 1;
+        } else if line.starts_with('[') {
+            section = line.to_string();
+        } else if let Some((key, value)) = line.split_once('=') {
+            out.push((
+                section.clone(),
+                key.trim().to_string(),
+                value.trim().trim_matches('"').to_string(),
+            ));
+        }
+    }
+    out
+}
+
+fn parse_version(v: &str) -> (u64, u64, u64) {
+    let mut parts = v
+        .split('.')
+        .map(|p| p.parse::<u64>().expect("numeric version"));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+#[test]
+fn presentation_layer_has_no_direct_fs_or_process_access() {
+    let mut files = Vec::new();
+    rust_files(&tauri_dir().join("src").join("commands"), &mut files);
+    files.push(tauri_dir().join("src").join("main.rs"));
+    let forbidden = [
+        "std::fs",
+        "std::process::Command",
+        "tokio::process::Command",
+        "process::Command",
+    ];
+    let mut violations = Vec::new();
+    for file in &files {
+        let source = read(file);
+        for pattern in forbidden {
+            if source.contains(pattern) {
+                violations.push(format!("{} uses {pattern}", file.display()));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "violations: {violations:#?}");
+}
+
+#[test]
+fn workspace_rust_version_is_at_least_1_77_2() {
+    let keys = toml_keys(&read(&workspace_root().join("Cargo.toml")));
+    let version = keys
+        .iter()
+        .find(|(s, k, _)| s == "[workspace.package]" && k == "rust-version")
+        .map(|(_, _, v)| v.clone())
+        .expect("[workspace.package] rust-version is set");
+    assert!(
+        parse_version(&version) >= (1, 77, 2),
+        "rust-version {version} < 1.77.2"
+    );
+
+    let members = keys
+        .iter()
+        .find(|(s, k, _)| s == "[workspace]" && k == "members")
+        .map(|(_, _, v)| v.clone())
+        .expect("workspace members");
+    assert!(members.contains("crates/nod-core") && members.contains("src-tauri"));
+}
+
+#[test]
+fn binary_is_named_nod_and_lib_is_rlib_nod_lib() {
+    let keys = toml_keys(&read(&tauri_dir().join("Cargo.toml")));
+    let get = |section: &str, key: &str| {
+        keys.iter()
+            .filter(|(s, k, _)| s.starts_with(section) && k == key)
+            .map(|(_, _, v)| v.clone())
+            .collect::<Vec<_>>()
+    };
+    let package_named_nod = get("[package]", "name").iter().any(|v| v == "nod");
+    let bin_named_nod = get("[[bin]]", "name").iter().any(|v| v == "nod");
+    assert!(
+        package_named_nod || bin_named_nod,
+        "binary must be named `nod`"
+    );
+    assert_eq!(get("[lib]", "name"), vec!["nod_lib".to_string()]);
+    assert_eq!(get("[lib]", "crate-type"), vec!["[\"rlib\"]".to_string()]);
+    assert!(
+        keys.iter()
+            .any(|(s, k, v)| s == "[package]" && k == "rust-version.workspace" && v == "true"),
+        "src-tauri must inherit rust-version"
+    );
+}
+
+#[test]
+fn core_crate_has_no_io_dependencies() {
+    let keys = toml_keys(&read(&workspace_root().join("crates/nod-core/Cargo.toml")));
+    let forbidden = [
+        "tauri",
+        "tokio",
+        "portable-pty",
+        "ignore",
+        "dirs",
+        "dunce",
+        "uuid",
+    ];
+    for (section, key, _) in &keys {
+        if section.contains("dependencies") {
+            assert!(
+                !forbidden.contains(&key.as_str()),
+                "nod-core must not depend on {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn core_clippy_toml_bans_io_apis() {
+    let clippy = read(&workspace_root().join("crates/nod-core/clippy.toml"));
+    for section in [
+        "disallowed-methods",
+        "disallowed-types",
+        "disallowed-macros",
+    ] {
+        assert!(clippy.contains(section), "missing {section}");
+    }
+    let required = [
+        "std::fs::read",
+        "std::fs::read_to_string",
+        "std::fs::write",
+        "std::fs::read_dir",
+        "std::fs::metadata",
+        "std::fs::symlink_metadata",
+        "std::fs::read_link",
+        "std::fs::canonicalize",
+        "std::fs::create_dir_all",
+        "std::fs::remove_file",
+        "std::fs::rename",
+        "std::fs::File",
+        "std::fs::OpenOptions",
+        "std::fs::ReadDir",
+        "std::process::Command",
+        "std::net::TcpStream",
+        "std::net::TcpListener",
+        "std::net::UdpSocket",
+        "std::io::stdout",
+        "std::io::stderr",
+        "std::env::var",
+        "std::env::var_os",
+        "std::env::current_dir",
+        "std::time::SystemTime::now",
+        "std::println",
+        "std::eprintln",
+        "std::print",
+        "std::eprint",
+        "std::dbg",
+    ];
+    for path in required {
+        assert!(
+            clippy.contains(&format!("\"{path}\"")),
+            "clippy.toml must ban {path}"
+        );
+    }
+    assert!(
+        !clippy.contains("::*\""),
+        "clippy does not expand wildcards; list items individually"
+    );
+}
+
+#[test]
+fn tauri_conf_is_valid() {
+    let conf = read_json(&tauri_dir().join("tauri.conf.json"));
+    let identifier = conf["identifier"].as_str().unwrap_or("");
+    assert!(!identifier.trim().is_empty(), "identifier must be set");
+    assert_eq!(conf["build"]["frontendDist"], "../ui");
+    assert_eq!(conf["app"]["withGlobalTauri"], true);
+
+    let windows = conf["app"]["windows"].as_array().expect("app.windows");
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["label"], "main");
+
+    let csp = conf["app"]["security"]["csp"].as_str().expect("csp string");
+    let directives: BTreeMap<&str, Vec<&str>> = csp
+        .split(';')
+        .filter_map(|d| {
+            let mut parts = d.split_whitespace();
+            parts.next().map(|name| (name, parts.collect()))
+        })
+        .collect();
+    let expect = |name: &str, sources: &[&str]| {
+        let actual = directives
+            .get(name)
+            .unwrap_or_else(|| panic!("csp lacks {name}"));
+        for s in sources {
+            assert!(actual.contains(s), "csp {name} lacks {s}");
+        }
+    };
+    expect("default-src", &["'self'"]);
+    expect("script-src", &["'self'"]);
+    expect("style-src", &["'self'"]);
+    expect("connect-src", &["'self'", "ipc:", "http://ipc.localhost"]);
+    expect("img-src", &["'self'"]);
+    assert!(
+        !directives["script-src"].contains(&"'unsafe-inline'"),
+        "script-src must not allow inline scripts"
+    );
+}
+
+#[test]
+fn bundle_icons_exist_and_pngs_are_rgba() {
+    let conf = read_json(&tauri_dir().join("tauri.conf.json"));
+    let icons = conf["bundle"]["icon"].as_array().expect("bundle.icon");
+    assert!(!icons.is_empty());
+    let mut has_ico = false;
+    for icon in icons {
+        let rel = icon.as_str().expect("icon path string");
+        let path = tauri_dir().join(rel);
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("icon {rel} missing: {e}"));
+        if rel.ends_with(".png") {
+            assert!(bytes.len() > 26, "{rel} too short");
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "{rel} not a PNG");
+            assert_eq!(&bytes[12..16], b"IHDR", "{rel} lacks IHDR");
+            assert_eq!(bytes[24], 8, "{rel} must be 8-bit");
+            assert_eq!(bytes[25], 6, "{rel} must be RGBA (color type 6)");
+        } else if rel.ends_with(".ico") {
+            has_ico = true;
+            assert!(bytes.len() > 6, "{rel} too short");
+            assert_eq!(&bytes[..4], [0, 0, 1, 0], "{rel} not an ICO");
+            assert!(u16::from_le_bytes([bytes[4], bytes[5]]) > 0, "{rel} empty");
+        }
+    }
+    assert!(has_ico, "bundle.icon must include a Windows .ico");
+}
+
+#[test]
+fn capabilities_grant_only_minimal_permissions() {
+    let cap = read_json(&tauri_dir().join("capabilities").join("default.json"));
+    assert_eq!(cap["windows"], serde_json::json!(["main"]));
+    let perms = cap["permissions"].as_array().expect("permissions array");
+    let actual: BTreeSet<String> = perms
+        .iter()
+        .map(|p| {
+            p.as_str()
+                .unwrap_or_else(|| panic!("permission must be a plain identifier: {p}"))
+                .to_string()
+        })
+        .collect();
+    assert_eq!(actual.len(), perms.len(), "duplicate permissions");
+    let expected: BTreeSet<String> = [
+        "core:event:allow-listen",
+        "core:event:allow-unlisten",
+        "core:window:default",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(actual, expected);
+}
