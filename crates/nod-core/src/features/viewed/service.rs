@@ -1,5 +1,6 @@
 //! `viewed` use cases: validation, set / lookup with Stale Reset, 7-day GC.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::model::{
@@ -105,6 +106,38 @@ impl ViewedService {
             .is_some_and(|e| e.viewed && e.content_hash == content_hash))
     }
 
+    /// `path -> content_hash` of every viewed record of one
+    /// `(worktree_id, scope, target_ref)`. Callers compare the hashes with the
+    /// current ones (equal -> viewed, otherwise Stale Reset). Never writes.
+    pub fn viewed_hashes(
+        &self,
+        worktree_id: &str,
+        scope: DiffScopeType,
+        target_ref: &str,
+    ) -> Result<HashMap<String, String>, AppError> {
+        validate_worktree_id(worktree_id)?;
+        let target_ref = normalize_target_ref(scope, target_ref)?;
+        let mut guard = self.lock();
+        if guard.is_none() {
+            *guard = Some(self.load_fresh()?);
+        }
+        Ok(guard
+            .as_ref()
+            .map(|doc| {
+                doc.entries
+                    .values()
+                    .filter(|e| {
+                        e.viewed
+                            && e.worktree_id == worktree_id
+                            && e.scope == scope
+                            && e.target_ref == target_ref
+                    })
+                    .map(|e| (e.path.clone(), e.content_hash.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<ViewedDocument>> {
         // A panic while holding the lock leaves at worst a stale cache; the
         // next write reloads from the store anyway.
@@ -132,11 +165,7 @@ fn validated_key(
     target_ref: &str,
     path: &str,
 ) -> Result<ValidatedKey, AppError> {
-    if !is_lower_hex(worktree_id, WORKTREE_ID_LEN) {
-        return Err(AppError::InvalidInput(
-            "worktree_id must be 16 lowercase hex characters".to_string(),
-        ));
-    }
+    validate_worktree_id(worktree_id)?;
     validate_rel_path(path)?;
     if path.is_empty() {
         return Err(AppError::InvalidInput("path must not be empty".to_string()));
@@ -146,6 +175,16 @@ fn validated_key(
         key: entry_key(worktree_id, scope, &target_ref, path),
         target_ref,
     })
+}
+
+fn validate_worktree_id(worktree_id: &str) -> Result<(), AppError> {
+    if is_lower_hex(worktree_id, WORKTREE_ID_LEN) {
+        Ok(())
+    } else {
+        Err(AppError::InvalidInput(
+            "worktree_id must be 16 lowercase hex characters".to_string(),
+        ))
+    }
 }
 
 /// `<worktree_id>::<scope>::<target_ref>::<relative_path>`
@@ -572,6 +611,42 @@ mod tests {
         assert_eq!(saved.version, 1);
         assert_eq!(saved.repo_root, "/repo");
         assert_eq!(saved.entries.len(), 1);
+    }
+
+    #[test]
+    fn viewed_hashes_filters_by_worktree_scope_and_target_ref() {
+        let (svc, store, _) = setup();
+        let other = "ffffffffffffffff";
+        let range = format!("{}..{}", sha('a'), sha('b'));
+        let marks: [(&str, DiffScopeType, &str, &str); 4] = [
+            (WT, DiffScopeType::Uncommitted, "WORKTREE", "a.rs"),
+            (WT, DiffScopeType::Uncommitted, "WORKTREE", "b.rs"),
+            (other, DiffScopeType::Uncommitted, "WORKTREE", "a.rs"),
+            (WT, DiffScopeType::Range, &range, "a.rs"),
+        ];
+        for (wt, scope, target, path) in marks {
+            svc.set_viewed(wt, scope, target, path, &h(path), true)
+                .unwrap();
+        }
+        let hashes = svc
+            .viewed_hashes(WT, DiffScopeType::Uncommitted, "WORKTREE")
+            .unwrap();
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(hashes["a.rs"], h("a.rs"));
+        // Upper-case SHAs are normalised like `set_viewed` does.
+        let upper = range.to_uppercase();
+        let ranged = svc.viewed_hashes(WT, DiffScopeType::Range, &upper).unwrap();
+        assert_eq!(ranged.keys().collect::<Vec<_>>(), vec!["a.rs"]);
+        assert!(matches!(
+            svc.viewed_hashes("bad", DiffScopeType::Uncommitted, "WORKTREE"),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            svc.viewed_hashes(WT, DiffScopeType::Commit, "HEAD"),
+            Err(AppError::InvalidInput(_))
+        ));
+        // Lookup never writes.
+        assert_eq!(store.saves.load(Ordering::SeqCst), 4);
     }
 
     #[test]

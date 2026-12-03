@@ -92,8 +92,8 @@ pub const LOG_FIELD_COUNT: usize = 6;
 /// Commits listed by the fallback when no merge-base range is usable.
 pub const RECENT_COMMIT_LIMIT: usize = 50;
 
-/// Untracked entries counted / processed per worktree at most.
-pub const MAX_UNTRACKED_FILES: usize = 1000;
+/// Untracked entries counted / processed per worktree at most (owned by `diff`).
+pub use crate::features::diff::model::MAX_UNTRACKED_FILES;
 
 /// Normalises an absolute path string without I/O: strips the Windows
 /// verbatim prefix (`\\?\`), converts `\` to `/`, upper-cases the drive letter

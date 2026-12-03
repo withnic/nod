@@ -180,6 +180,14 @@ pub enum ExternalEditor {
   * `name` は正規化済みパスの末尾ディレクトリ名、detached 時の `branch` は `HEAD@<先頭7桁>`（コミット未作成なら `HEAD`）。
   * `git worktree list` が返す絶対パスは Core の純粋関数 `features::repo::model::normalize_abs_path`（`\\?\` 除去・`\`→`/`・ドライブ文字大文字・末尾 `/` 除去）で文字列正規化してから `worktree_id` を算出する。Infra も `dunce::canonicalize` 後に同じ関数を通して表記を揃える。
 * **`git log` の出力契約**: `RepoGitPort::log` は `--no-color -z --format=%H%x00%h%x00%an%x00%at%x00%P%x00%s`（`features::repo::model::LOG_FORMAT`）で実行し、Core は 6 フィールド単位の NUL 区切りトークン列としてパースする（末尾 NUL の有無はどちらも許容）。`authored_at` は `%at`（UNIX 秒）から `shared::clock::unix_to_rfc3339` で生成し、`is_merge` は親が 2 つ以上のとき `true`。
+* **`diff` / `search` / `editor` の補足（Phase 1b 実装で確定）**:
+  * `DiffGitPort` は `status` / `rev_parse_commit(rev)`（`rev-parse --verify <rev>^{commit}`、未解決は `None`）/ `diff(DiffSpec)`（`from`・`to`（`None` = 作業ツリー）・出力種別 `NameStatus` / `Numstat` / `Patch`・`--` 以降の pathspec）/ `show(rev, path)`（不在は `None`）の 4 メソッド。`additions` / `deletions` と Git 側のバイナリ判定は `diff --numstat -z`（Rename は `a\td\t\0old\0new\0`、バイナリは `-\t-`）から得る。
+  * `commit` の第 1 親は `rev_parse_commit("<sha>^1")` で解決し、`None`（ルートコミット）なら空ツリーと比較する。単一 ref 検証を通った ref が解決できない場合は `AppError::NotFound`、`rev-parse` 出力が 40 桁 hex でない場合は `AppError::GitCommandFailed`。
+  * 変更後内容が取れない追跡ファイル（削除、または競合中で作業ツリーに無い `U` 等）の `content_hash` は単一ファイル patch（Rename / Copy は元パスと新パスの両 pathspec）のバイト列から算出する。`status` 取得後に消えた Untracked ファイルは一覧から除外する。
+  * `DiffDetail.unified_diff` も `read_worktree_file` と同じ 2MB で UTF-8 境界切り詰めし、切り詰め時は `truncated = true`。`is_binary` の場合は `old_content` / `new_content` を返さない。
+  * `viewed_count` は `get_repo_context()` でのみ集計する（`resolve_worktree` は全 IPC 呼び出しの前に走るため集計せず `0` を返す）。集計は `ViewedService::viewed_hashes` で記録のあるパスだけを対象にハッシュを計算し、記録が無い worktree では Git を呼ばない。
+  * 検索の照合は Core が `regex` でコンパイルした `SearchRequest.matcher`（リテラル指定時はエスケープ、`case_sensitive = false` で大小文字無視）を `SearchPort` に渡して Infra と Core の解釈を一致させる。`file` モードは worktree 相対パスに照合する。
+  * 外部エディタの起動先パス検証（絶対パス・`\\?\` なし・NUL と `cmd.exe` メタ文字の拒否）は OS を問わず Core の `EditorService` で行う（`EditorPort` をモックしても検証されるようにするため）。
 * **`DiffScopeType` の置き場所**: 機能間依存が `diff` → `viewed` の一方向のため、`DiffScopeType` は `features/viewed/model.rs` に定義し `diff` から参照する。
 
 ### 2.2 将来 LSP 拡張予約型（MVP 外の将来拡張予約・実装なし）

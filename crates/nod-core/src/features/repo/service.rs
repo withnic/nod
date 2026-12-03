@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use super::model::{
     normalize_abs_path, CommitInfo, DefaultBranch, LogSpec, RepoContext, WorktreeEntry,
-    WorktreeInfo, LOG_FIELD_COUNT, MAX_UNTRACKED_FILES, RECENT_COMMIT_LIMIT,
+    WorktreeInfo, LOG_FIELD_COUNT, RECENT_COMMIT_LIMIT,
 };
 use super::port::RepoGitPort;
+use crate::features::diff::model::parse_status_z;
+use crate::features::diff::DiffService;
 use crate::shared::clock::{unix_to_rfc3339, Clock};
 use crate::shared::error::AppError;
 use crate::shared::hash::short_hash16;
@@ -18,6 +20,7 @@ const SHORT_SHA_LEN: usize = 7;
 
 pub struct RepoService {
     git: Arc<dyn RepoGitPort>,
+    diff: Arc<DiffService>,
     clock: Arc<dyn Clock>,
     root_dir: String,
     git_dir: String,
@@ -26,24 +29,27 @@ pub struct RepoService {
 impl RepoService {
     /// `root_dir` / `git_dir` are the launch repository root and its `.git`
     /// (or `.bare`) directory, fixed and validated by Infra at CLI start-up.
+    /// `diff` aggregates `viewed_count` (`repo` -> `diff` -> `viewed`).
     pub fn new(
         git: Arc<dyn RepoGitPort>,
+        diff: Arc<DiffService>,
         clock: Arc<dyn Clock>,
         root_dir: impl Into<String>,
         git_dir: impl Into<String>,
     ) -> Self {
         Self {
             git,
+            diff,
             clock,
             root_dir: normalize_abs_path(&root_dir.into()),
             git_dir: normalize_abs_path(&git_dir.into()),
         }
     }
 
-    /// Recomputes the repository context (worktrees, dirty counts) on every call.
-    ///
-    /// `viewed_count` is always `0` here; it is filled in once the `diff`
-    /// feature is available (Phase 1b).
+    /// Recomputes the repository context (worktrees, `dirty_count`,
+    /// `viewed_count`) on every call. `viewed_count` counts uncommitted-scope
+    /// files whose viewed record still matches the current `content_hash`
+    /// (Stale Reset entries are not counted).
     pub fn get_repo_context(&self) -> Result<RepoContext, AppError> {
         let entries = parse_worktree_list(&self.git.worktree_list()?);
         let bare_entry = entries.iter().find(|e| e.is_bare);
@@ -52,9 +58,12 @@ impl RepoService {
             .map(|e| normalize_abs_path(&e.path))
             .unwrap_or_else(|| self.git_dir.clone());
         let default_branch = self.resolve_default_branch()?;
-        let worktrees = listable(&entries)
+        let mut worktrees = listable(&entries)
             .map(|entry| self.build_worktree_info(entry, &default_branch))
             .collect::<Result<Vec<_>, _>>()?;
+        for wt in &mut worktrees {
+            wt.viewed_count = self.diff.count_viewed_uncommitted(&wt.id, &wt.path)?;
+        }
         Ok(RepoContext {
             root_dir: self.root_dir.clone(),
             bare_dir,
@@ -65,6 +74,9 @@ impl RepoService {
     }
 
     /// Resolves `worktree_id` against a fresh `git worktree list`.
+    ///
+    /// Called before every worktree-scoped command, so it skips the
+    /// `viewed_count` aggregation (always `0` here; see [`Self::get_repo_context`]).
     pub fn resolve_worktree(&self, worktree_id: &str) -> Result<WorktreeInfo, AppError> {
         let entries = parse_worktree_list(&self.git.worktree_list()?);
         let entry = listable(&entries)
@@ -206,30 +218,10 @@ pub fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
 }
 
 /// Number of dirty files in `git status --porcelain=v1 -z --untracked-files=all`
-/// output. Untracked entries are capped at [`MAX_UNTRACKED_FILES`].
+/// output. Untracked entries are capped at
+/// [`MAX_UNTRACKED_FILES`](crate::features::diff::model::MAX_UNTRACKED_FILES).
 pub fn count_dirty(status_z: &str) -> usize {
-    let mut tokens = status_z.split('\0');
-    let mut tracked = 0usize;
-    let mut untracked = 0usize;
-    while let Some(token) = tokens.next() {
-        if token.len() < 4 {
-            continue;
-        }
-        let xy = &token.as_bytes()[..2];
-        if xy == b"??" {
-            untracked += 1;
-            continue;
-        }
-        if xy == b"!!" {
-            continue;
-        }
-        tracked += 1;
-        if xy.contains(&b'R') || xy.contains(&b'C') {
-            // Rename / copy entries carry the original path as the next token.
-            tokens.next();
-        }
-    }
-    tracked + untracked.min(MAX_UNTRACKED_FILES)
+    parse_status_z(status_z).len()
 }
 
 /// Parses `git log -z --format=<LOG_FORMAT>` output.
@@ -304,7 +296,12 @@ fn dir_name(normalized_path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::diff::model::DiffEntryContent;
+    use crate::features::diff::service::fakes::{FakeDiffGit, FakeFs};
+    use crate::features::repo::model::MAX_UNTRACKED_FILES;
+    use crate::features::viewed::{DiffScopeType, ViewedService};
     use crate::shared::clock::FakeClock;
+    use crate::shared::hash::sha256_hex;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
@@ -364,14 +361,26 @@ mod tests {
     }
 
     fn service(git: FakeGit) -> (RepoService, Arc<FakeGit>) {
+        let (svc, git, _, _) = service_with_diff(git, FakeDiffGit::default(), FakeFs::default());
+        (svc, git)
+    }
+
+    fn service_with_diff(
+        git: FakeGit,
+        diff_git: FakeDiffGit,
+        fs: FakeFs,
+    ) -> (RepoService, Arc<FakeGit>, Arc<FakeFs>, Arc<ViewedService>) {
         let git = Arc::new(git);
+        let (diff, _, fs, viewed) =
+            crate::features::diff::service::fakes::diff_service(diff_git, fs);
         let svc = RepoService::new(
             git.clone(),
+            Arc::new(diff),
             Arc::new(FakeClock::new(1_735_689_600)),
             "/repo",
             "/repo/.bare",
         );
-        (svc, git)
+        (svc, git, fs, viewed)
     }
 
     fn bare_layout_list() -> String {
@@ -753,5 +762,95 @@ mod tests {
         let ctx = svc.get_repo_context().unwrap();
         let ids: HashSet<_> = ctx.worktrees.iter().map(|w| w.id.clone()).collect();
         assert_eq!(ids.len(), ctx.worktrees.len());
+    }
+
+    #[test]
+    fn repo_context_aggregates_viewed_count_with_stale_reset() {
+        let mut status = HashMap::new();
+        let feat_status = " M a.rs\0 M b.rs\0?? new.txt\0".to_string();
+        status.insert("/repo/feat".to_string(), feat_status.clone());
+        let mut diff_git = FakeDiffGit::default().rev("/repo/feat", "HEAD", SHA_B);
+        diff_git.status.insert("/repo/feat".into(), feat_status);
+        diff_git
+            .name_status
+            .insert((SHA_B.into(), None), "M\0a.rs\0M\0b.rs\0".into());
+        let fs = FakeFs::default()
+            .file("/repo/feat", "a.rs", b"a1")
+            .file("/repo/feat", "b.rs", b"b1")
+            .file("/repo/feat", "new.txt", b"n1");
+        let (svc, _, fs, viewed) = service_with_diff(
+            FakeGit {
+                worktree_list: bare_layout_list(),
+                status,
+                branches: vec!["main".into()],
+                ..FakeGit::default()
+            },
+            diff_git,
+            fs,
+        );
+        let feat_id = worktree_id_for("/repo/feat");
+        let main_id = worktree_id_for("/repo/main");
+        for (path, content) in [("a.rs", "a1"), ("b.rs", "b1"), ("new.txt", "n1")] {
+            viewed
+                .set_viewed(
+                    &feat_id,
+                    DiffScopeType::Uncommitted,
+                    "WORKTREE",
+                    path,
+                    &sha256_hex(content.as_bytes()),
+                    true,
+                )
+                .unwrap();
+        }
+        // A commit-scope record must not count towards the uncommitted progress.
+        viewed
+            .set_viewed(
+                &feat_id,
+                DiffScopeType::Commit,
+                SHA_B,
+                "c.rs",
+                &sha256_hex(b"c"),
+                true,
+            )
+            .unwrap();
+
+        let ctx = svc.get_repo_context().unwrap();
+        let count = |ctx: &RepoContext, id: &str| {
+            ctx.worktrees
+                .iter()
+                .find(|w| w.id == id)
+                .unwrap()
+                .viewed_count
+        };
+        assert_eq!(count(&ctx, &feat_id), 3);
+        assert_eq!(count(&ctx, &main_id), 0);
+        assert_eq!(
+            ctx.worktrees
+                .iter()
+                .find(|w| w.id == feat_id)
+                .unwrap()
+                .dirty_count,
+            3
+        );
+
+        // Re-editing a file resets its viewed state and the count drops.
+        fs.put("/repo/feat", "a.rs", DiffEntryContent::File(b"a2".to_vec()));
+        let ctx = svc.get_repo_context().unwrap();
+        assert_eq!(count(&ctx, &feat_id), 2);
+
+        // Unmarking removes it as well.
+        viewed
+            .set_viewed(
+                &feat_id,
+                DiffScopeType::Uncommitted,
+                "WORKTREE",
+                "new.txt",
+                &sha256_hex(b"n1"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(count(&svc.get_repo_context().unwrap(), &feat_id), 1);
+        // `resolve_worktree` does not aggregate.
+        assert_eq!(svc.resolve_worktree(&feat_id).unwrap().viewed_count, 0);
     }
 }

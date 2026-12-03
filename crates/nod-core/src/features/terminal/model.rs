@@ -1,0 +1,37 @@
+//! Terminal domain model.
+
+/// Maximum number of concurrent PTY sessions.
+pub const MAX_PTY_SESSIONS: usize = 16;
+
+/// Smallest accepted `cols` / `rows`.
+pub const MIN_PTY_DIMENSION: u16 = 1;
+
+/// Largest accepted `cols` / `rows`.
+pub const MAX_PTY_DIMENSION: u16 = 1000;
+
+/// macOS default shell when `$SHELL` is unset or empty.
+pub const MACOS_FALLBACK_SHELL: &str = "/bin/zsh";
+
+/// Linux default shell when `$SHELL` is unset or empty.
+pub const LINUX_FALLBACK_SHELL: &str = "/bin/sh";
+
+/// Preferred Windows shell (when found on `PATH`).
+pub const WINDOWS_PWSH: &str = "pwsh.exe";
+
+/// Windows fallback shell.
+pub const WINDOWS_POWERSHELL: &str = "powershell.exe";
+
+/// Host operating system, determined by Infra (`cfg!(target_os)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsKind {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+/// Clamped PTY size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+}
