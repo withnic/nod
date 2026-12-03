@@ -1,16 +1,96 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>nod</title>
-    <link rel="stylesheet" href="style.css" />
-  </head>
-  <body>
-    <main class="placeholder">
-      <h1>nod</h1>
-      <p id="status">Loading...</p>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nod</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="brand">nod</div>
+    <span id="repo-path"></span>
+    <div class="toolbar">
+      <button id="find-file" type="button">Find file <kbd>⌘/Ctrl P</kbd></button>
+      <button id="find-text" type="button">Find in files <kbd>⌘/Ctrl ⇧ F</kbd></button>
+      <button id="terminal-toggle" type="button" aria-expanded="false" aria-controls="terminal-pane">Terminal</button>
+    </div>
+  </header>
+  <div class="workspace" id="workspace">
+    <aside class="sidebar" aria-label="Repository navigation">
+      <section class="worktrees">
+        <header class="section-bar">
+          <h2>Worktrees</h2>
+          <button id="refresh" type="button">Refresh</button>
+        </header>
+        <div id="worktrees"></div>
+      </section>
+      <section class="scope" aria-label="Diff scope">
+        <label for="scope">Scope</label>
+        <select id="scope" disabled>
+          <option value="uncommitted">Uncommitted</option>
+          <option value="commit">Commit</option>
+          <option value="range">Range</option>
+        </select>
+        <label id="base-control" hidden>From <select id="base-ref"></select></label>
+        <label id="target-control" hidden><span id="target-label">Commit</span> <select id="target-ref"></select></label>
+      </section>
+      <div class="tabs" role="group" aria-label="File lists">
+        <button id="changed-tab" type="button" aria-pressed="true">Changed Files</button>
+        <button id="all-tab" type="button" aria-pressed="false">All Files</button>
+      </div>
+      <div id="changed-actions" class="section-bar">
+        <span id="changed-count"></span>
+        <button id="mark-all" type="button" disabled>Mark all viewed</button>
+      </div>
+      <div id="file-list" class="file-list"></div>
+    </aside>
+    <main class="viewer">
+      <header class="viewer-bar">
+        <div id="viewer-path">Review</div>
+        <div class="toolbar">
+          <div id="diff-modes" class="segments" role="group" aria-label="Diff layout" hidden>
+            <button id="unified" type="button" aria-pressed="true">Unified</button>
+            <button id="split" type="button" aria-pressed="false">Split</button>
+          </div>
+          <select id="editor" aria-label="External editor">
+            <option value="code">VS Code</option>
+            <option value="cursor">Cursor</option>
+            <option value="zed">Zed</option>
+          </select>
+          <button id="open-editor" type="button" disabled>Open</button>
+        </div>
+      </header>
+      <div id="warning" class="warning" role="status" hidden></div>
+      <div id="viewer-content" class="viewer-content"><p class="empty">Select a file to review.</p></div>
     </main>
-    <script src="app.js"></script>
-  </body>
+    <section id="terminal-pane" aria-label="Terminal" hidden>
+      <div id="terminal-resize" role="separator" aria-label="Terminal height" aria-orientation="horizontal"
+        aria-valuemin="0" aria-valuemax="100" aria-valuenow="40" tabindex="0"></div>
+      <div id="terminal-tabs"></div>
+      <div id="terminal-content"></div>
+    </section>
+  </div>
+  <footer id="status" role="status">Loading repository…</footer>
+  <dialog id="search" aria-labelledby="search-title">
+    <form id="search-form" role="search">
+      <header class="section-bar">
+        <h2 id="search-title">Find file</h2>
+        <button id="close-search" type="button">Close</button>
+      </header>
+      <div class="search-input">
+        <input id="pattern" type="search" aria-label="Search pattern" required autofocus>
+        <button type="submit">Search</button>
+      </div>
+      <div class="search-options">
+        <select id="search-worktree" aria-label="Search worktree"></select>
+        <label><input id="case-sensitive" type="checkbox"> Match case</label>
+        <label><input id="regex" type="checkbox"> Regex</label>
+      </div>
+    </form>
+    <div id="search-status" role="status"></div>
+    <div id="search-results"></div>
+  </dialog>
+</body>
 </html>

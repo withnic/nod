@@ -207,6 +207,12 @@ nod/
   * **PTY 終了・上限**: 同時セッション数上限は `MAX_PTY_SESSIONS = 16`。起動時 `cwd` は検証済み `worktree.path` に固定する（起動後の対話シェル内での `cd` はシェル仕様上の範囲として許容）。セッションクローズおよび `RunEvent::Exit` で全子プロセスを `kill` + `wait` してゾンビプロセスを残さず、`pty-exit://{id}` は 1 セッションにつき最大 1 回のみ発火させる。
     * PTY の子プロセスの状態確認と回収をセッション登録簿のロックで直列化する。読み取りは専用スレッド、書き込みはセッションごとのロックで行うため、入出力待ちの間も子プロセスを終了できる。メインウィンドウ破棄およびアプリ終了時は登録簿への新規登録を停止してから全セッションを回収する。
 
+### WebView の選択状態とターミナル連携
+
+* `ui/app.js` が選択中の worktree・タブ・ファイルと取得結果を保持する。コミットと範囲のセレクタには解決済み SHA を格納し、`viewed` 更新にはそのスコープの正規化キーと一覧の内容ハッシュを渡す。更新後の一覧と進捗は IPC から再取得する。
+* Unified と Split は同じ Git パッチを使う。Split はハンク内で削除と追加を左右に対応させ、表示するパッチを UTF-8 境界で 1 MiB に制限する。
+* 起動時の初期選択と異なる worktree への切替時に、`window` が `nod:worktree-changed` を通知する。`event.detail.worktree` は選択中の `WorktreeInfo`、選択可能な worktree が無い場合は `null`。Phase 4b は `#terminal-pane` 内の `#terminal-tabs` と `#terminal-content` を使い、`#terminal-toggle` での開閉と `#terminal-resize` での高さ変更に連動できる。
+
 ## 5. テスト戦略
 
 1. **単体テスト（`crates/nod-core`）**:

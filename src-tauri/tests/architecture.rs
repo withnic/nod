@@ -306,18 +306,23 @@ fn capabilities_grant_only_minimal_permissions() {
     assert_eq!(actual, expected);
 }
 
-#[test]
-fn all_ipc_commands_are_registered() {
+fn registered_ipc_commands() -> Vec<String> {
     let source = read(&tauri_dir().join("src/lib.rs"));
     let (_, handler) = source
         .split_once("tauri::generate_handler![")
         .expect("IPC handler");
     let (handler, _) = handler.split_once(']').expect("end of IPC handler");
-    let commands: Vec<_> = handler
+    handler
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .collect();
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn all_ipc_commands_are_registered() {
+    let commands = registered_ipc_commands();
     let expected = [
         "git_cmds::get_repo_context",
         "git_cmds::list_worktree_commits",
@@ -335,7 +340,59 @@ fn all_ipc_commands_are_registered() {
     ];
     assert_eq!(commands.len(), expected.len());
     assert_eq!(
-        commands.into_iter().collect::<BTreeSet<_>>(),
+        commands.iter().map(String::as_str).collect::<BTreeSet<_>>(),
         expected.into_iter().collect()
     );
+}
+
+#[test]
+fn frontend_invokes_only_registered_commands() {
+    let source = read(&workspace_root().join("ui/app.js"));
+    let commands = registered_ipc_commands();
+    assert_eq!(commands.len(), 13);
+    let registered: BTreeSet<_> = commands
+        .iter()
+        .map(|name| name.rsplit("::").next().expect("command name"))
+        .collect();
+
+    let mut calls = 0;
+    for (index, _) in source.match_indices("invoke") {
+        if source[..index].ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$')) {
+            continue;
+        }
+        let rest = source[index + "invoke".len()..].trim_start();
+        let Some(args) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let literal = args.trim_start();
+        let quote = literal
+            .chars()
+            .next()
+            .filter(|ch| matches!(ch, '\'' | '"'))
+            .expect("invoke command must be a quoted literal");
+        let (name, _) = literal[1..]
+            .split_once(quote)
+            .expect("end of IPC command literal");
+        assert!(registered.contains(name), "unknown IPC command: {name}");
+        calls += 1;
+    }
+    assert!(calls > 0, "no frontend IPC calls found");
+}
+
+#[test]
+fn frontend_uses_no_raw_html_sinks() {
+    for entry in fs::read_dir(workspace_root().join("ui")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "js") {
+            let source = read(&path);
+            for sink in [
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+            ] {
+                assert!(!source.contains(sink), "{} uses {sink}", path.display());
+            }
+        }
+    }
 }
