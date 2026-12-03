@@ -14,10 +14,10 @@
 
 ## 2. セキュリティ・ファイル基盤（Infra）
 
-- [ ] `[自動テスト]` `path_guard` が `dunce::canonicalize`（`\\?\` 除去・`/` 統一・ドライブ文字大文字統一）を用いてパスを正規化し、`Component::ParentDir`（`..`）・絶対パス・`\` 区切り・NUL 文字・`.git` / `.bare` 配下（Windows の `.git.` / `.git ` / `GIT~1` 別名含む）・シンボリックリンク脱出を `AppError::PathOutOfBounds` で拒否し、`foo..bar` 等の正当なファイル名は許可する
+- [x] `[自動テスト]` `path_guard` が `dunce::canonicalize`（`\\?\` 除去・`/` 統一・ドライブ文字大文字統一）を用いてパスを正規化し、`Component::ParentDir`（`..`）・絶対パス・`\` 区切り・NUL 文字・`.git` / `.bare` 配下（Windows の `.git.` / `.git ` / `GIT~1` 別名含む）・シンボリックリンク脱出を `AppError::PathOutOfBounds` で拒否し、`foo..bar` 等の正当なファイル名は許可する
 - [ ] `[自動テスト]` `searcher` およびツリー取得が `follow_links(false)` で動作し、worktree 外を指す symlink をたどらない。また差分・ハッシュ算出では `symlink_metadata` + `read_link` によりリンクをたどらず、未追跡の worktree 外 symlink があっても `list_worktree_diff` が成功して外部ファイルの中身が出ない（`read_worktree_file` 直接指定時は `PathOutOfBounds` で個別拒否）
-- [ ] `[自動テスト]` `atomic_fs` が同一ディレクトリ内一時ファイル + `sync_all()` + `rename()`（Windows リトライ付）でアトミック保存できる
-- [ ] `[自動テスト]` `git_runner` が `std::process::Command` + 待機スレッドタイムアウトで動作し、共通で `GIT_OPTIONAL_LOCKS=0`・`GIT_TERMINAL_PROMPT=0`・`-c core.quotepath=false -c diff.noprefix=false -c core.fsmonitor=false` を付与し、`status` に `--untracked-files=all`、diff 系に `--no-ext-diff --no-textconv --no-color -M`、`log` 系に `--no-color` と NUL 区切り `--format` を付与し、LF 正規化をメタデータ出力のみに限定（blob / diff 本文は生バイト保持）する。`color.ui=always` / `diff.external` 設定リポジトリでの出力安定性、`-` 始まり ref 拒否、stdin を `Stdio::piped()` で開いたまま保持する決定論的タイムアウト＆子プロセス回収、`git` 実行不能時のエラー返却を検証できる
+- [x] `[自動テスト]` `atomic_fs` が同一ディレクトリ内一時ファイル + `sync_all()` + `rename()`（Windows リトライ付）でアトミック保存できる
+- [x] `[自動テスト]` `git_runner` が `std::process::Command` + 待機スレッドタイムアウトで動作し、共通で `GIT_OPTIONAL_LOCKS=0`・`GIT_TERMINAL_PROMPT=0`・`-c core.quotepath=false -c diff.noprefix=false -c core.fsmonitor=false` を付与し、`status` に `--untracked-files=all`、diff 系に `--no-ext-diff --no-textconv --no-color -M`、`log` 系に `--no-color` と NUL 区切り `--format` を付与し、LF 正規化をメタデータ出力のみに限定（blob / diff 本文は生バイト保持）する。`color.ui=always` / `diff.external` 設定リポジトリでの出力安定性、`-` 始まり ref 拒否、stdin を `Stdio::piped()` で開いたまま保持する決定論的タイムアウト＆子プロセス回収、`git` 実行不能時のエラー返却を検証できる
 
 ## 3. リポジトリ・Worktree・コミット・差分機能
 
@@ -34,8 +34,8 @@
 - [ ] `[自動テスト]` `content_hash` が `uncommitted` では作業ツリーのバイト列（symlink はリンク先パス文字列）、`commit` / `range` では `git show <to_sha>:<path>` の blob 生バイト列から算出される
 - [ ] `[自動テスト]` 複数スレッドから並行に `set_file_viewed` を呼んでも、全エントリが保存され更新が消失しない（`ViewedService` の `Mutex` 直列化）
 - [ ] `[自動テスト]` ファイル再編集により `content_hash` が変化した場合、`viewed` が自動的に `false` へリセットされる（Stale Reset）
-- [ ] `[自動テスト]` `Clock` トレイト（`FakeClock`）を用いたテストで、604,799 秒は保持・604,800 秒（7 日以上）は次回保存時に GC 削除されることを実時間待ちなしで検証できる
-- [ ] `[自動テスト]` 破損 JSON または非互換 `version` の `viewed` ファイル読み込み時に `.bak` へ退避し、空状態から安全復旧する
+- [x] `[自動テスト]` `Clock` トレイト（`FakeClock`）を用いたテストで、604,799 秒は保持・604,800 秒（7 日以上）は次回保存時に GC 削除されることを実時間待ちなしで検証できる
+- [x] `[自動テスト]` 破損 JSON または非互換 `version` の `viewed` ファイル読み込み時に `.bak` へ退避し、空状態から安全復旧する
 
 ## 5. ファイル閲覧・高速検索・外部エディタ起動
 

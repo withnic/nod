@@ -1,0 +1,161 @@
+//! Path normalisation and worktree boundary enforcement.
+//!
+//! * [`normalize_path`] - `dunce::canonicalize` (no `\\?\`), `/` separators,
+//!   upper-case drive letter, no trailing `/` (Core `normalize_abs_path`).
+//!   Every absolute path handed to Core (launch path, `git worktree list`
+//!   paths, `worktree_id` input) goes through it.
+//! * [`resolve_in_worktree`] - syntactic checks are delegated to Core
+//!   `shared::rel_path::validate_rel_path`; this module only adds the I/O
+//!   based symlink escape check.
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use nod_core::features::repo::model::normalize_abs_path;
+use nod_core::shared::rel_path::{is_reserved_component, validate_rel_path};
+use nod_core::AppError;
+
+/// Canonicalises an existing path and returns its normalised string form.
+pub fn normalize_path(path: &Path) -> Result<String, AppError> {
+    let canonical = dunce::canonicalize(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => AppError::NotFound("path does not exist".to_string()),
+        _ => io_error("failed to resolve path", &e),
+    })?;
+    path_to_normalized_string(&canonical)
+}
+
+/// Normalises the string form of `path` without touching the file system.
+pub fn path_to_normalized_string(path: &Path) -> Result<String, AppError> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| AppError::InvalidInput("path is not valid UTF-8".to_string()))?;
+    Ok(normalize_abs_path(s))
+}
+
+/// Resolves `rel_path` (worktree relative, `/` separated, `""` = root) inside
+/// `worktree_path` and returns the canonical absolute path.
+///
+/// Rejects with [`AppError::PathOutOfBounds`] everything `validate_rel_path`
+/// rejects (NUL, `\`, absolute / UNC, `..` components, `.git` / `.bare` and
+/// Windows aliases) plus symlinks that resolve outside the worktree or into
+/// its Git metadata. A not yet existing path is resolved through its nearest
+/// existing ancestor.
+pub fn resolve_in_worktree(worktree_path: &str, rel_path: &str) -> Result<PathBuf, AppError> {
+    validate_rel_path(rel_path)?;
+    let root = dunce::canonicalize(worktree_path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => AppError::NotFound("worktree directory".to_string()),
+        _ => io_error("failed to resolve worktree", &e),
+    })?;
+    if rel_path.is_empty() {
+        return Ok(root);
+    }
+    let resolved = canonicalize_lenient(&root.join(rel_path))?;
+    let inner = resolved
+        .strip_prefix(&root)
+        .map_err(|_| out_of_bounds("path escapes the worktree"))?;
+    for component in inner.components() {
+        match component {
+            Component::Normal(name) => {
+                if name.to_str().map_or(true, is_reserved_component) {
+                    return Err(out_of_bounds("git metadata directory is not allowed"));
+                }
+            }
+            _ => return Err(out_of_bounds("path escapes the worktree")),
+        }
+    }
+    Ok(resolved)
+}
+
+/// `dunce::canonicalize` that tolerates a missing tail: the nearest existing
+/// ancestor is canonicalised and the missing components are appended.
+/// An existing entry that cannot be canonicalised (dangling or looping
+/// symlink) is rejected because its target cannot be checked.
+fn canonicalize_lenient(path: &Path) -> Result<PathBuf, AppError> {
+    let mut existing = path.to_path_buf();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                let canonical = dunce::canonicalize(&existing)
+                    .map_err(|_| out_of_bounds("unresolvable symlink"))?;
+                return Ok(missing
+                    .iter()
+                    .rev()
+                    .fold(canonical, |acc, name| acc.join(name)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = existing
+                    .file_name()
+                    .ok_or_else(|| out_of_bounds("path escapes the worktree"))?
+                    .to_os_string();
+                missing.push(name);
+                if !existing.pop() {
+                    return Err(out_of_bounds("path escapes the worktree"));
+                }
+            }
+            Err(e) => return Err(io_error("failed to inspect path", &e)),
+        }
+    }
+}
+
+fn out_of_bounds(reason: &str) -> AppError {
+    AppError::PathOutOfBounds(reason.to_string())
+}
+
+fn io_error(context: &str, e: &io::Error) -> AppError {
+    AppError::Io(format!("{context}: {}", e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_canonicalises_existing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let via_dot = dir.path().join("sub").join("..").join("sub");
+        let normalized = normalize_path(&via_dot).unwrap();
+        assert!(normalized.ends_with("/sub"), "{normalized}");
+        assert!(!normalized.contains('\\'));
+        assert!(!normalized.starts_with("//?/"));
+        assert_eq!(normalized, normalize_path(&dir.path().join("sub")).unwrap());
+    }
+
+    #[test]
+    fn normalize_path_reports_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            normalize_path(&dir.path().join("missing")),
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn resolves_existing_and_missing_paths_inside_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = normalize_path(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), b"fn main() {}").unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        assert_eq!(resolve_in_worktree(&wt, "").unwrap(), root);
+        assert_eq!(
+            resolve_in_worktree(&wt, "src/main.rs").unwrap(),
+            root.join("src").join("main.rs")
+        );
+        assert_eq!(
+            resolve_in_worktree(&wt, "new/dir/file.txt").unwrap(),
+            root.join("new").join("dir").join("file.txt")
+        );
+    }
+
+    #[test]
+    fn missing_worktree_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone");
+        assert!(matches!(
+            resolve_in_worktree(missing.to_str().unwrap(), "a"),
+            Err(AppError::NotFound(_))
+        ));
+    }
+}
