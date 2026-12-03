@@ -574,10 +574,323 @@ async function search(event) {
   }
 }
 
+function terminalSgr(tab, parameters) {
+  if (!/^[\d;]*$/.test(parameters)) return;
+  const codes = parameters.split(";").map(Number);
+  for (let index = 0; index < codes.length; index++) {
+    const code = codes[index];
+    if (code === 0) {
+      tab.bold = false;
+      tab.foreground = tab.background = null;
+    } else if (code === 1 || code === 22) {
+      tab.bold = code === 1;
+    } else if ((code >= 30 && code <= 37) || code === 39) {
+      tab.foreground = code === 39 ? null : code - 30;
+    } else if ((code >= 40 && code <= 47) || code === 49) {
+      tab.background = code === 49 ? null : code - 40;
+    } else if (code === 38 || code === 48 || code === 58) {
+      // Consume extended color operands without treating them as independent SGR codes.
+      const mode = codes[++index];
+      if (mode !== 2 && mode !== 5) break;
+      index += mode === 2 ? 3 : 1;
+    }
+  }
+}
+
+function renderTerminalOutput(tab, text) {
+  let plain = "";
+  function flush() {
+    if (!plain) return;
+    const classes = ["terminal-text"];
+    if (tab.bold) classes.push("terminal-bold");
+    if (tab.foreground !== null) classes.push("terminal-fg-" + tab.foreground);
+    if (tab.background !== null) classes.push("terminal-bg-" + tab.background);
+    const style = classes.join(" ");
+    const last = tab.output.lastElementChild;
+    if (last?.className === style && last.textContent.length + plain.length <= 8192) {
+      last.firstChild.appendData(plain);
+    } else {
+      tab.output.append(element("span", plain, style));
+    }
+    tab.outputLength += plain.length;
+    plain = "";
+  }
+
+  // Keep incomplete control sequences in the tab's parser state across chunks.
+  for (const char of text) {
+    if (tab.escape === "string" || tab.escape === "string-escape") {
+      if (char === "\x07" || char === "\x9c" || (tab.escape === "string-escape" && char === "\\")) {
+        tab.escape = "";
+      } else {
+        tab.escape = char === "\x1b" ? "string-escape" : "string";
+      }
+    } else if (char === "\x1b") {
+      flush();
+      tab.escape = "escape";
+    } else if (tab.escape === "escape" && "[]PX^_".includes(char)) {
+      tab.escape = char === "[" ? "csi" : "string";
+      tab.parameters = "";
+    } else if (tab.escape === "escape") {
+      if (!(char >= " " && char <= "/")) tab.escape = "";
+    } else if (tab.escape === "csi") {
+      if (char >= "@" && char <= "~") {
+        if (char === "m" && tab.parameters !== null) terminalSgr(tab, tab.parameters);
+        tab.escape = "";
+      } else if (char >= " " && char <= "?" && tab.parameters !== null) {
+        tab.parameters = tab.parameters.length < 128 ? tab.parameters + char : null;
+      }
+    } else if (char === "\x9b" || char === "\x9d") {
+      flush();
+      tab.escape = char === "\x9b" ? "csi" : "string";
+      tab.parameters = "";
+    } else if (char === "\n" || char === "\t" || (char >= " " && !(char >= "\x7f" && char <= "\x9f"))) {
+      plain += char;
+    }
+  }
+  flush();
+
+  // Bound both the amount of retained text and the number of colored DOM runs.
+  while (tab.outputLength > 256 * 1024 || tab.output.childElementCount > 4096) {
+    const first = tab.output.firstElementChild;
+    tab.outputLength -= first.textContent.length;
+    first.remove();
+  }
+  tab.output.scrollTop = tab.output.scrollHeight;
+}
+
 function setupTerminalPane() {
   const pane = $("terminal-pane");
   const handle = $("terminal-resize");
   const toggle = $("terminal-toggle");
+  const newTab = $("terminal-new");
+  const tabList = $("terminal-tabs");
+  const viewport = $("terminal-content");
+  const input = $("terminal-input");
+  const feedback = $("terminal-status");
+  const encoder = new TextEncoder();
+  const tabs = [];
+  let active = null;
+  let nextTab = 0;
+
+  function dimensions() {
+    const cell = $("terminal-cell").getBoundingClientRect();
+    const clamp = count => Math.max(1, Math.min(1000, Math.floor(count)));
+    return {
+      cols: clamp((active?.output.clientWidth || viewport.clientWidth) / (cell.width / 10 || 8)),
+      rows: clamp(viewport.clientHeight / (cell.height || 18)),
+    };
+  }
+
+  function updateControls(focus = false) {
+    newTab.disabled = !invoke || !state.worktree;
+    input.disabled = active?.phase !== "running";
+    for (const tab of tabs) {
+      tab.select.setAttribute("aria-pressed", String(tab === active));
+      tab.output.hidden = tab !== active;
+      tab.close.disabled = tab.phase === "closing";
+    }
+    const message = active?.message || (!active
+      ? (state.worktree ? "Open a terminal tab for the selected worktree." : "Select a worktree to open a terminal.")
+      : "");
+    status(message, active?.isError ?? false, feedback);
+    if (focus && !pane.hidden) {
+      if (active) active.output.scrollTop = active.output.scrollHeight;
+      if (!input.disabled) input.focus({ preventScroll: true });
+      else if (active) active.select.focus({ preventScroll: true });
+      else if (!newTab.disabled) newTab.focus({ preventScroll: true });
+      else toggle.focus({ preventScroll: true });
+    }
+  }
+
+  function selectTab(tab) {
+    if (active !== tab) input.value = "";
+    active = tab;
+    updateControls(true);
+  }
+
+  function tabStatus(tab, message, isError = false) {
+    tab.message = message;
+    tab.isError = isError;
+    if (tab === active) updateControls();
+  }
+
+  async function unlistenTab(tab) {
+    await Promise.allSettled(tab.unlisten.splice(0).map(async unlisten => unlisten()));
+  }
+
+  function endTab(tab) {
+    if (tab.phase === "closing" || tab.phase === "ended") return;
+    tab.phase = "ended";
+    renderTerminalOutput(tab, tab.decoder.decode());
+    void unlistenTab(tab);
+    tabStatus(tab, "Shell exited.");
+  }
+
+  function reportOperationError(tab, error) {
+    if (tab.phase !== "running") return;
+    if (error?.kind === "NotFound") endTab(tab);
+    else tabStatus(tab, errorMessage(error), true);
+  }
+
+  async function listenTab(tab, name, callback) {
+    const unlisten = await window.__TAURI__.event.listen(name, event => {
+      if (tab.phase === "starting" || tab.phase === "running") callback(event.payload);
+    });
+    if (tab.phase === "starting" || tab.phase === "running") tab.unlisten.push(unlisten);
+    else await unlisten();
+  }
+
+  async function startTab(tab, worktreeId) {
+    try {
+      tab.sessionId = await invoke("pty_spawn", { worktreeId, ...tab.size });
+      if (tab.phase === "closing") return;
+      // Register both listeners together and wait for both before finalizing startup.
+      const listeners = await Promise.allSettled([
+        listenTab(tab, "pty-output://" + tab.sessionId,
+          bytes => renderTerminalOutput(tab, tab.decoder.decode(Uint8Array.from(bytes), { stream: true }))),
+        listenTab(tab, "pty-exit://" + tab.sessionId, () => endTab(tab)),
+      ]);
+      if (tab.phase !== "starting") return;
+      const failure = listeners.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
+      tab.phase = "running";
+      tabStatus(tab, "");
+      if (active === tab && document.activeElement === tab.select) updateControls(true);
+      void resizeTab(tab);
+    } catch (error) {
+      if (tab.phase === "closing") return;
+      tab.phase = "ended";
+      await unlistenTab(tab);
+      tabStatus(tab, errorMessage(error), true);
+      if (tab.sessionId) {
+        try {
+          await invoke("pty_close", { sessionId: tab.sessionId });
+          tab.sessionId = null;
+        } catch (closeError) {
+          tabStatus(tab, errorMessage(closeError), true);
+        }
+      }
+    }
+  }
+
+  async function closeTab(tab) {
+    if (tab.phase === "closing") return;
+    tab.phase = "closing";
+    const cleanup = unlistenTab(tab);
+    tabStatus(tab, "Closing shell…");
+    updateControls();
+    await Promise.all([tab.starting, cleanup]);
+    try {
+      if (tab.sessionId) await invoke("pty_close", { sessionId: tab.sessionId });
+    } catch (error) {
+      tab.phase = "ended";
+      tabStatus(tab, errorMessage(error), true);
+      updateControls();
+      return;
+    }
+    const index = tabs.indexOf(tab);
+    tabs.splice(index, 1);
+    tab.select.parentElement.remove();
+    observer.unobserve(tab.output);
+    tab.output.remove();
+    if (active === tab) selectTab(tabs[index] ?? tabs.at(-1) ?? null);
+    else updateControls();
+  }
+
+  function openTab() {
+    const worktree = state.worktree;
+    if (newTab.disabled || !worktree) return;
+    nextTab++;
+    const label = worktree.branch + " · " + nextTab;
+    const output = element("div", null, "terminal-output");
+    output.setAttribute("role", "region");
+    output.setAttribute("aria-label", label + " shell output");
+    const tab = {
+      output,
+      phase: "starting",
+      message: "Starting shell…",
+      size: dimensions(),
+      decoder: new TextDecoder("utf-8"),
+      escape: "",
+      parameters: "",
+      bold: false,
+      foreground: null,
+      background: null,
+      outputLength: 0,
+      unlisten: [],
+      writes: Promise.resolve(),
+    };
+    tab.select = button(label, () => selectTab(tab));
+    tab.select.title = worktree.path;
+    tab.close = button("×", () => void closeTab(tab));
+    tab.close.setAttribute("aria-label", "Close " + label);
+    const controls = element("div", null, "terminal-tab");
+    controls.append(tab.select, tab.close);
+    tabList.append(controls);
+    viewport.prepend(output);
+    observer.observe(output);
+    tabs.push(tab);
+    selectTab(tab);
+    controls.scrollIntoView({ block: "nearest", inline: "nearest" });
+    tab.starting = startTab(tab, worktree.id);
+  }
+
+  async function resizeTab(tab) {
+    if (tab.resizing || tab.phase !== "running" || pane.hidden) return;
+    tab.resizing = true;
+    try {
+      // Serialize resizes so a slow IPC cannot overwrite a newer size.
+      while (tab.phase === "running" && !pane.hidden) {
+        const size = dimensions();
+        if (size.cols === tab.size.cols && size.rows === tab.size.rows) break;
+        await invoke("pty_resize", { sessionId: tab.sessionId, ...size });
+        tab.size = size;
+      }
+    } catch (error) {
+      reportOperationError(tab, error);
+    } finally {
+      tab.resizing = false;
+    }
+  }
+
+  function sendInput(text) {
+    const tab = active;
+    if (tab?.phase !== "running" || !text) return;
+    const data = Array.from(encoder.encode(text));
+    tab.writes = tab.writes.then(async () => {
+      if (tab.phase === "running") await invoke("pty_write", { sessionId: tab.sessionId, data });
+    }).catch(error => reportOperationError(tab, error));
+  }
+
+  const keys = new Map([
+    ["Enter", "\r"], ["Backspace", "\x7f"],
+    ["ArrowUp", "\x1b[A"], ["ArrowDown", "\x1b[B"], ["ArrowRight", "\x1b[C"], ["ArrowLeft", "\x1b[D"],
+  ]);
+  input.addEventListener("keydown", event => {
+    if (event.isComposing || event.keyCode === 229 || event.metaKey || event.altKey) return;
+    const key = event.key.toLowerCase();
+    const text = event.ctrlKey
+      ? (key === "c" ? "\x03" : key === "d" ? "\x04" : undefined)
+      : keys.get(event.key);
+    if (text === undefined) return;
+    event.preventDefault();
+    sendInput(text);
+  });
+  input.addEventListener("input", event => {
+    if (event.isComposing) return;
+    sendInput(input.value.replace(/\r?\n/g, "\r"));
+    input.value = "";
+  });
+  viewport.addEventListener("click", () => {
+    if (!input.disabled && !window.getSelection()?.toString()) input.focus({ preventScroll: true });
+  });
+  newTab.addEventListener("click", openTab);
+  window.addEventListener("nod:worktree-changed", () => updateControls());
+  const observer = new ResizeObserver(() => {
+    for (const tab of tabs) void resizeTab(tab);
+  });
+  observer.observe(viewport);
+  updateControls();
 
   function setHeight(height) {
     const workspaceHeight = $("workspace").clientHeight;
@@ -593,7 +906,13 @@ function setupTerminalPane() {
   toggle.addEventListener("click", () => {
     pane.hidden = !pane.hidden;
     toggle.setAttribute("aria-expanded", String(!pane.hidden));
-    if (!pane.hidden) setHeight(parseFloat(pane.style.height) || $("workspace").clientHeight * .35);
+    if (pane.hidden) {
+      toggle.focus();
+    } else {
+      setHeight(parseFloat(pane.style.height) || $("workspace").clientHeight * .35);
+      if (!tabs.length && !newTab.disabled) openTab();
+      else updateControls(true);
+    }
   });
   let drag;
   handle.addEventListener("pointerdown", event => {

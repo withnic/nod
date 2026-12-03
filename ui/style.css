@@ -114,9 +114,61 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .remove { background: var(--remove); }
 .keyword { color: #c4a5f5; }
 .match-line { background: #383b26; }
-#terminal-pane { grid-column: 1 / -1; min-height: 0; background: var(--surface); }
+#terminal-pane {
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  background: var(--surface);
+}
 #terminal-resize { height: 8px; border-top: 1px solid var(--line); cursor: ns-resize; touch-action: none; }
 #terminal-resize:hover, #terminal-resize:focus-visible { background: #447667; }
+.terminal-bar, #terminal-tabs, .terminal-tab { display: flex; align-items: center; gap: 4px; }
+.terminal-bar { min-width: 0; padding: 0 8px 4px; }
+#terminal-new, .terminal-tab { flex: none; }
+#terminal-tabs { overflow-x: auto; }
+.terminal-tab > button:first-child { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-body { min-height: 0; padding: 4px 8px; background: var(--canvas); }
+.terminal-body:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
+#terminal-content { position: relative; height: 100%; font: 13px/18px var(--mono); tab-size: 8; }
+#terminal-cell { position: absolute; visibility: hidden; white-space: pre; }
+#terminal-input {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+}
+.terminal-output {
+  height: 100%;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.terminal-bold { font-weight: bold; }
+.terminal-fg-0 { color: #7d8590; }
+.terminal-fg-1 { color: #ff8585; }
+.terminal-fg-2 { color: #8ddb8c; }
+.terminal-fg-3 { color: #eac66e; }
+.terminal-fg-4 { color: #8aaeff; }
+.terminal-fg-5 { color: #dfa5f2; }
+.terminal-fg-6 { color: #70d9df; }
+.terminal-fg-7 { color: #f3f5f7; }
+.terminal-bg-0 { background-color: #000; }
+.terminal-bg-1 { background-color: #771e25; }
+.terminal-bg-2 { background-color: #205326; }
+.terminal-bg-3 { background-color: #64511b; }
+.terminal-bg-4 { background-color: #263d77; }
+.terminal-bg-5 { background-color: #65336d; }
+.terminal-bg-6 { background-color: #16545a; }
+.terminal-bg-7 { background-color: #686e76; }
+#terminal-status { min-height: 19px; padding-inline: 8px; color: var(--muted); font-size: 12px; }
+#terminal-status.error { color: #ffaca9; }
 #status { min-height: 24px; padding: 4px 12px; border-top: 1px solid var(--line); font-size: 12px; overflow-wrap: anywhere; }
 #status.error, #search-status.error { color: #ffaca9; }
 dialog {

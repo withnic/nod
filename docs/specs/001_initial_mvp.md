@@ -8,7 +8,7 @@
 - [x] `[自動テスト]` ルート `Cargo.toml` が Cargo workspace（`crates/nod-core`, `src-tauri`、`rust-version = "1.77.2"` 以上）として構成され、`src-tauri/Cargo.toml` に `[[bin]] name = "nod"` と `[lib] name = "nod_lib"`（`crate-type = ["rlib"]`）が設定され、`src-tauri/tests/architecture.rs` で `Cargo.toml`（`rust-version`・`[[bin]] name = "nod"`）、`tauri.conf.json`（`identifier`・`frontendDist: "../ui"`・`withGlobalTauri: true`・`connect-src` に `ipc:` / `http://ipc.localhost` を含む CSP・アイコン実在）、`capabilities/default.json`（`windows: ["main"]`、`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` のみ）が機械検証され、ビルド・テストできる
 - [x] `[自動テスト]` `crates/nod-core/clippy.toml` で `std::fs` 系（ワイルドカードでなく関数・型を個別列挙）, `std::process::Command`, `std::net` 系, `std::env::var`, `println!`, `SystemTime::now` 等の禁止ルールが設定され、`src-tauri/tests/architecture.rs` の必須エントリ検査および `cargo clippy --workspace --all-targets -- -D warnings` で検証される
 - [x] `[自動テスト]` Core 層に最小限の同期ポートトレイト（`Send + Sync`: `RepoGitPort`, `DiffGitPort`, `ViewedStore`, `WorktreeFsPort`, `SearchPort`, `EditorPort`, `Clock`）が定義され、機能間依存が `repo` → `diff` → `viewed` の一方向のみ（`diff` は `repo` を import しない）であり、業務ロジック（`resolve_worktree`・`viewed_count` 集計・Stale Reset・Range diff 組立・50 件フォールバック・`viewed` GC と更新の直列化）が `crates/nod-core/src/features/*/service.rs` の単体テストで検証されている
-- [x] `[手動確認]` `src-tauri/src/app.rs` が Core サービスへ Infra 実装を注入する薄い DI 配線のみに留まり、業務判断が漏れ出していないこと
+- [ ] `[手動確認]` `src-tauri/src/app.rs` が Core サービスへ Infra 実装を注入する薄い DI 配線のみに留まり、業務判断が漏れ出していないこと
 - [x] `[自動テスト]` `src-tauri/tests/architecture.rs` で Presentation 層（`commands/` と `main.rs`）の直接 I/O・プロセス実行が禁止されている
 - [x] `[自動テスト]` `crates/nod-core/src/features/lsp/` に将来拡張用の `LspLocation`, `LspServerConfig`, `LspManager` トレイトが予約定義されている（実プロセス起動はなし）
 

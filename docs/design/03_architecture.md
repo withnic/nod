@@ -211,7 +211,8 @@ nod/
 
 * `ui/app.js` が選択中の worktree・タブ・ファイルと取得結果を保持する。コミットと範囲のセレクタには解決済み SHA を格納し、`viewed` 更新にはそのスコープの正規化キーと一覧の内容ハッシュを渡す。更新後の一覧と進捗は IPC から再取得する。
 * Unified と Split は同じ Git パッチを使う。Split はハンク内で削除と追加を左右に対応させ、表示するパッチを UTF-8 境界で 1 MiB に制限する。
-* 起動時の初期選択と異なる worktree への切替時に、`window` が `nod:worktree-changed` を通知する。`event.detail.worktree` は選択中の `WorktreeInfo`、選択可能な worktree が無い場合は `null`。Phase 4b は `#terminal-pane` 内の `#terminal-tabs` と `#terminal-content` を使い、`#terminal-toggle` での開閉と `#terminal-resize` での高さ変更に連動できる。
+* 起動時の初期選択と異なる worktree への切替時に、`window` が `nod:worktree-changed` を通知する。`event.detail.worktree` は選択中の `WorktreeInfo`、選択可能な worktree が無い場合は `null`。統合ターミナルの新規タブは作成時の選択中 worktree で起動する。ペインを隠したり worktree を切り替えたりしても既存のセッションは継続する。
+* タブごとに UTF-8 デコーダと ANSI パーサーの状態を保持する。出力は基本 SGR を反映したテキストとして追記し、未対応のカーソル制御や OSC を読み捨てる。長時間の出力でも WebView の保持量を抑えるため、タブごとに最大 256 Ki UTF-16 コード単位かつ 4,096 個のスタイル付きテキスト要素を保持する。表示領域と等幅フォントの計測値から PTY サイズを更新する。
 
 ## 5. テスト戦略
 

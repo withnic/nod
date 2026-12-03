@@ -68,8 +68,18 @@
     <section id="terminal-pane" aria-label="Terminal" hidden>
       <div id="terminal-resize" role="separator" aria-label="Terminal height" aria-orientation="horizontal"
         aria-valuemin="0" aria-valuemax="100" aria-valuenow="40" tabindex="0"></div>
-      <div id="terminal-tabs"></div>
-      <div id="terminal-content"></div>
+      <div class="terminal-bar">
+        <button id="terminal-new" type="button" disabled>New tab</button>
+        <div id="terminal-tabs" role="group" aria-label="Terminal sessions"></div>
+      </div>
+      <div class="terminal-body">
+        <div id="terminal-content">
+          <span id="terminal-cell" aria-hidden="true">0000000000</span>
+          <textarea id="terminal-input" aria-label="Terminal input" rows="1"
+            autocapitalize="off" autocomplete="off" spellcheck="false" disabled></textarea>
+        </div>
+      </div>
+      <div id="terminal-status" role="status"></div>
     </section>
   </div>
   <footer id="status" role="status">Loading repository…</footer>
