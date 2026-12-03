@@ -1,14 +1,22 @@
 //! Security tests: worktree path boundary (`path_guard`) and option-like Git refs.
 
+mod support;
+
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use nod_core::features::diff::model::validate_single_ref;
+use nod_core::features::diff::model::{validate_single_ref, DiffScopeType, FileStatus};
 use nod_core::features::diff::port::DiffGitPort;
+use nod_core::features::editor::{model::ExternalEditor, port::EditorPort};
+use nod_core::features::search::model::{SearchMode, SearchQuery};
+use nod_core::shared::hash::sha256_hex;
 use nod_core::AppError;
+use nod_lib::infra::editor_launcher::EditorLauncher;
 use nod_lib::infra::git_runner::GitRunner;
 use nod_lib::infra::path_guard::{normalize_path, resolve_in_worktree};
+use support::GitFixture;
 use tempfile::TempDir;
 
 /// `<tmp>/wt` (the worktree, with `src/main.rs` and a `.git` dir) and
@@ -219,4 +227,211 @@ fn option_like_git_refs_are_invalid_input() {
         Err(AppError::InvalidInput(_))
     ));
     assert!(validate_single_ref("target_ref", "main").is_ok());
+}
+
+#[derive(Default)]
+struct RecordingEditor {
+    launches: Mutex<Vec<(ExternalEditor, String)>>,
+}
+
+impl EditorPort for RecordingEditor {
+    fn resolve_target(&self, path: &str, relative: Option<&str>) -> Result<String, AppError> {
+        EditorLauncher.resolve_target(path, relative)
+    }
+
+    fn launch(&self, editor: ExternalEditor, path: &str) -> Result<(), AppError> {
+        self.launches
+            .lock()
+            .unwrap()
+            .push((editor, path.to_owned()));
+        Ok(())
+    }
+}
+
+#[test]
+fn search_and_tree_hide_external_symlinks_and_metadata_aliases() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    let outside = fixture.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("outside.txt"), "search-marker").unwrap();
+    fs::write(repo.join("inside.txt"), "search-marker").unwrap();
+    symlink_dir(&outside, &repo.join("external")).unwrap();
+    for reserved in [".bare", "GIT~123"] {
+        fs::create_dir(repo.join(reserved)).unwrap();
+        fs::write(repo.join(reserved).join("outside.txt"), "search-marker").unwrap();
+    }
+    let file_link = try_symlink_file(&outside.join("outside.txt"), &repo.join("link.txt")).unwrap();
+
+    let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
+    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let tree = service.list_worktree_tree(id, None).unwrap();
+    assert_eq!(
+        tree.iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["inside.txt"]
+    );
+    assert!(matches!(
+        service.list_worktree_tree(id, Some("external")),
+        Err(AppError::PathOutOfBounds(_))
+    ));
+    for (mode, pattern) in [
+        (SearchMode::File, ".txt"),
+        (SearchMode::Grep, "search-marker"),
+    ] {
+        let results = service
+            .search_worktrees(&SearchQuery {
+                worktree_id: id.clone(),
+                pattern: pattern.to_owned(),
+                mode,
+                case_sensitive: true,
+                regex: false,
+                max_results: 10,
+            })
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, "inside.txt");
+    }
+    if file_link {
+        assert!(matches!(
+            service.read_worktree_file(id, "link.txt"),
+            Err(AppError::PathOutOfBounds(_))
+        ));
+    }
+}
+
+#[test]
+fn untracked_symlink_diff_displays_only_link_target() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    let outside = fixture.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let secret = "contents of the external dummy file";
+    fs::write(outside.join("secret.txt"), secret).unwrap();
+    let target = "../outside/secret.txt";
+    if !try_symlink_file(Path::new(target), &repo.join("link.txt")).unwrap() {
+        eprintln!("Windows file symlinks require Developer Mode or elevated privileges");
+        return;
+    }
+    let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
+    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let results = service
+        .list_worktree_diff(id, DiffScopeType::Uncommitted, None, None)
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].path, "link.txt");
+    assert_eq!(results[0].status, FileStatus::Untracked);
+    assert_eq!(results[0].content_hash, sha256_hex(target.as_bytes()));
+    let detail = service
+        .get_diff_file_detail(id, "link.txt", DiffScopeType::Uncommitted, None, None)
+        .unwrap();
+    assert_eq!(detail.new_content.as_deref(), Some(target));
+    assert!(detail.unified_diff.contains(&format!("+{target}")));
+    assert!(!detail.unified_diff.contains(secret));
+    assert!(matches!(
+        service.read_worktree_file(id, "link.txt"),
+        Err(AppError::PathOutOfBounds(_))
+    ));
+}
+
+#[test]
+fn editor_dispatches_only_allowed_editors_and_validated_absolute_paths() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    let file = repo.join("source file.txt");
+    fs::write(&file, "content").unwrap();
+    let outside = fixture.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink_dir(&outside, &repo.join("external")).unwrap();
+
+    let editor = Arc::new(RecordingEditor::default());
+    let service = fixture.service(&repo, editor.clone());
+    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let allowed = [
+        ExternalEditor::Code,
+        ExternalEditor::Cursor,
+        ExternalEditor::Zed,
+    ];
+    for candidate in allowed {
+        assert_eq!(
+            serde_json::from_value::<ExternalEditor>(serde_json::json!(candidate.program()))
+                .unwrap(),
+            candidate
+        );
+        service
+            .open_in_external_editor(id, Some("source file.txt"), candidate)
+            .unwrap();
+    }
+    assert!(serde_json::from_str::<ExternalEditor>(r#""arbitrary-editor""#).is_err());
+    for denied in ["../outside", ".git/config", "external"] {
+        assert!(matches!(
+            service.open_in_external_editor(id, Some(denied), ExternalEditor::Code),
+            Err(AppError::PathOutOfBounds(_))
+        ));
+    }
+    for character in ['%', '&', '!'] {
+        let path = format!("bad{character}file.txt");
+        fs::write(repo.join(&path), "content").unwrap();
+        assert!(matches!(
+            service.open_in_external_editor(id, Some(&path), ExternalEditor::Code),
+            Err(AppError::InvalidInput(_))
+        ));
+    }
+    // Some cmd.exe metacharacters cannot occur in Windows filenames.
+    for character in nod_core::features::editor::model::CMD_META_CHARS {
+        let path = format!("{}{character}", file.display());
+        assert!(matches!(
+            EditorLauncher.launch(ExternalEditor::Code, &path),
+            Err(AppError::InvalidInput(_))
+        ));
+    }
+    let canonical = dunce::canonicalize(&file).unwrap();
+    let launches = editor.launches.lock().unwrap();
+    assert_eq!(launches.len(), allowed.len());
+    for ((actual, path), expected) in launches.iter().zip(allowed) {
+        assert_eq!(*actual, expected);
+        assert!(Path::new(path).is_absolute());
+        assert_eq!(Path::new(path), canonical);
+        assert!(!path.starts_with(r"\\?\"));
+    }
+}
+
+#[test]
+fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::create_dir(repo.join("nested")).unwrap();
+    fs::write(repo.join("nested/keep.txt"), "visible").unwrap();
+    fs::write(repo.join("nested/hide.txt"), "ignored").unwrap();
+    fs::write(repo.join(".gitignore"), "**/hide.txt\n").unwrap();
+    let outside_rules = fixture.path().join("outside-rules");
+    fs::write(&outside_rules, "keep.txt\n").unwrap();
+    let linked = try_symlink_file(&outside_rules, &repo.join("nested/.gitignore")).unwrap();
+
+    let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
+    let id = service.get_repo_context().unwrap().worktrees.remove(0).id;
+    let query = SearchQuery {
+        worktree_id: id,
+        pattern: ".txt".to_owned(),
+        mode: SearchMode::File,
+        case_sensitive: true,
+        regex: false,
+        max_results: 10,
+    };
+    let assert_visible = || {
+        let results = service.search_worktrees(&query).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, "nested/keep.txt");
+    };
+    assert_visible();
+
+    fs::write(fixture.path().join(".gitignore"), "keep.txt\n").unwrap();
+    assert_visible();
+    if linked {
+        fs::remove_file(repo.join(".gitignore")).unwrap();
+        fs::rename(repo.join("nested/.gitignore"), repo.join(".gitignore")).unwrap();
+        let results = service.search_worktrees(&query).unwrap();
+        assert_eq!(results.len(), 2);
+    }
 }

@@ -178,7 +178,7 @@ nod/
   * 相対パス検証では `\` 区切り・NUL 文字・絶対パス・`Component::ParentDir`（`..` 要素単位。`foo..bar` のようなファイル名は許可）・パス要素に `.git` または `.bare`（大文字小文字無視、および Windows の末尾ドット/空白トリム後の `.git.` / `.git ` / `.bare.` や 8.3 短縮名 `GIT~1` 等の別名を含む）を含むパスを `AppError::PathOutOfBounds` で即拒否する。
   * ファイル読み取り（`read_worktree_file`）・ツリー取得・エディタ起動パス検証では、対象パスを `dunce::canonicalize`（未存在ファイル時は存在する最も近い親ディレクトリを `dunce::canonicalize` して残余を結合）で正規化し、正規化済み `worktree.path` の配下であることを `starts_with` で検証する。
   * **差分・ハッシュ算出におけるシンボリックリンク非追跡**: `list_worktree_diff` / `get_diff_file_detail` で作業ツリーのファイルを読む際は `std::fs::symlink_metadata` でリンクをたどらず、シンボリックリンクであれば `std::fs::read_link` のリンク先パス文字列を内容として扱う（Git と同一仕様。worktree 外を指す symlink があっても diff 一覧全体は失敗させず、外部ファイルの中身も読まない。`read_worktree_file` で直接開いた場合のみ個別に `PathOutOfBounds` で拒否する）。
-  * **隠しファイルと `.gitignore`**: `searcher.rs`（`ignore::WalkBuilder`）は `follow_links(false)`・`hidden(false)`（`.github/` 等の隠しファイルを含める）・`git_ignore(true)`（`.gitignore` 対象を除外）とし、`.git` / `.bare` は必ず除外する。`worktree_fs.rs`（ツリー取得）は `follow_links(false)` とし、`.git` / `.bare` および symlink を除いたディレクトリ直下の全エントリ（隠しファイル含む）を返す。
+  * **隠しファイルと `.gitignore`**: `searcher.rs`（`ignore::WalkBuilder`）は `follow_links(false)`・`hidden(false)`（`.github/` 等の隠しファイルを含める）・`git_ignore(true)`（`.gitignore` 対象を除外）とし、`.git` / `.bare` は必ず除外する。検索で読む無視ルールは worktree 内の通常ファイル `.gitignore` に限る。親ディレクトリのルールとシンボリックリンクのルールを除外する必要がある場合は、`ignore::gitignore` で安全なルールのみを適用する。`worktree_fs.rs`（ツリー取得）は `follow_links(false)` とし、`.git` / `.bare` および symlink を除いたディレクトリ直下の全エントリ（隠しファイル含む）を返す。
 * **Git 実行境界（`infra/git_runner.rs`）**:
   * Core ポートが同期トレイトであるため、シェルを経由せず `std::process::Command::new("git")` で引数を配列渡しする（コマンドインジェクション防止）。
   * ref 引数は `-` 始まりを拒否し、ファイルパス引数の前には `--` セパレータを必ず挟む。

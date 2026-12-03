@@ -5,7 +5,7 @@
 //! This feature never imports `repo`; callers pass the worktree id and its
 //! normalised path resolved by `RepoService::resolve_worktree`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::model::{
@@ -330,13 +330,20 @@ impl DiffService {
         )?;
         let mut entries = parse_name_status_z(&String::from_utf8_lossy(&raw));
         if rs.to.is_none() {
-            let tracked: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
-            let status = self.git.status(worktree_path)?;
-            entries.extend(
-                parse_status_z(&status)
-                    .into_iter()
-                    .filter(|e| e.status == FileStatus::Untracked && !tracked.contains(&e.path)),
-            );
+            // `git diff HEAD` can report a conflicted file as modified.
+            // Porcelain status is authoritative for unresolved index entries.
+            let tracked: HashMap<_, _> = entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (entry.path.clone(), index))
+                .collect();
+            for entry in parse_status_z(&self.git.status(worktree_path)?) {
+                match (entry.status, tracked.get(&entry.path)) {
+                    (FileStatus::U, Some(&index)) => entries[index] = entry,
+                    (FileStatus::U | FileStatus::Untracked, None) => entries.push(entry),
+                    _ => {}
+                }
+            }
         }
         Ok(entries)
     }

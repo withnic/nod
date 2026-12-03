@@ -1,0 +1,406 @@
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use nod_core::features::diff::model::{
+    DiffFileSummary, DiffScopeType, FileStatus, MAX_FILE_TEXT_BYTES, WORKTREE_TARGET_REF,
+};
+use nod_core::features::search::model::{SearchMode, SearchQuery};
+use nod_core::shared::hash::sha256_hex;
+use nod_core::AppError;
+use nod_lib::app::NodService;
+use nod_lib::infra::editor_launcher::EditorLauncher;
+use nod_lib::infra::path_guard::normalize_path;
+use nod_lib::infra::viewed_repo::ViewedRepo;
+use support::GitFixture;
+
+fn start(fixture: &GitFixture, path: &Path) -> NodService {
+    fixture.service(path, Arc::new(EditorLauncher))
+}
+
+fn changes(service: &NodService, id: &str) -> Vec<DiffFileSummary> {
+    service
+        .list_worktree_diff(id, DiffScopeType::Uncommitted, None, None)
+        .unwrap()
+}
+
+#[test]
+fn empty_normal_repository_combines_staged_and_untracked() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::create_dir(repo.join(".bare")).unwrap();
+    fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    fixture.git(&repo, &["add", "staged.txt"]);
+    fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
+
+    let service = start(&fixture, &repo);
+    let context = service.get_repo_context().unwrap();
+    assert!(!context.is_bare);
+    assert_eq!(context.root_dir, normalize_path(&repo).unwrap());
+    assert_eq!(
+        context.bare_dir,
+        normalize_path(&repo.join(".git")).unwrap()
+    );
+    let [wt] = context.worktrees.as_slice() else {
+        panic!("expected one worktree")
+    };
+    assert!(wt.head_sha.is_empty());
+    assert_eq!(wt.dirty_count, 2);
+    assert!(service.list_worktree_commits(&wt.id).unwrap().is_empty());
+    let results = changes(&service, &wt.id);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].status, FileStatus::A);
+    assert_eq!(results[1].status, FileStatus::Untracked);
+    for (path, text) in [("staged.txt", "staged\n"), ("untracked.txt", "untracked\n")] {
+        let detail = service
+            .get_diff_file_detail(&wt.id, path, DiffScopeType::Uncommitted, None, None)
+            .unwrap();
+        assert_eq!(detail.target_ref, WORKTREE_TARGET_REF);
+        assert_eq!(detail.new_content.as_deref(), Some(text));
+        assert!(detail.unified_diff.contains(&format!("+{text}")));
+    }
+    assert!(matches!(
+        service.list_worktree_tree("missing", None),
+        Err(AppError::NotFound(_))
+    ));
+}
+
+#[test]
+fn startup_requires_a_valid_repository_even_with_a_bare_named_directory() {
+    let fixture = GitFixture::new();
+    fs::create_dir(fixture.path().join(".bare")).unwrap();
+    // An invalid repository pointer prevents discovery of the enclosing checkout.
+    fs::write(fixture.path().join(".git"), "gitdir: missing\n").unwrap();
+    assert!(matches!(
+        NodService::with_dependencies(
+            fixture.path(),
+            &fixture.path().join("state"),
+            Arc::new(nod_core::shared::clock::FakeClock::new(1_700_000_000)),
+            Arc::new(EditorLauncher),
+        ),
+        Err(AppError::NotFound(_))
+    ));
+}
+
+#[test]
+fn discovers_bare_worktrees_and_refreshes_context() {
+    let fixture = GitFixture::new();
+    let bare = fixture.init(true);
+    // Seed the empty bare repository locally without remotes or network I/O.
+    let tree = fixture.git(
+        &bare,
+        &[
+            "hash-object",
+            "-w",
+            "-t",
+            "tree",
+            "--",
+            fixture.path().join("gitconfig").to_str().unwrap(),
+        ],
+    );
+    let commit = fixture.git(&bare, &["commit-tree", &tree, "-m", "Initial"]);
+    fixture.git(&bare, &["update-ref", "refs/heads/main", &commit]);
+    fixture.git(&bare, &["worktree", "add", "../main", "main"]);
+    fixture.git(
+        &bare,
+        &["worktree", "add", "-b", "review", "../review", "main"],
+    );
+
+    let service = start(&fixture, fixture.path());
+    let context = service.get_repo_context().unwrap();
+    assert!(context.is_bare);
+    assert_eq!(context.root_dir, normalize_path(fixture.path()).unwrap());
+    assert_eq!(context.bare_dir, normalize_path(&bare).unwrap());
+    assert_eq!(context.default_branch, "main");
+    assert_eq!(context.worktrees.len(), 2);
+    assert!(context
+        .worktrees
+        .iter()
+        .all(|wt| wt.head_sha == commit && wt.base_commit_sha == commit));
+    assert!(context
+        .worktrees
+        .iter()
+        .all(|wt| wt.dirty_count == 0 && wt.viewed_count == 0));
+    assert!(context
+        .worktrees
+        .iter()
+        .any(|wt| wt.branch == "main" && wt.is_main));
+    assert!(context
+        .worktrees
+        .iter()
+        .any(|wt| wt.branch == "review" && !wt.is_main));
+
+    fixture.git(&bare, &["worktree", "add", "-b", "late", "../late", "main"]);
+    let current = service.get_repo_context().unwrap();
+    assert_eq!(current.worktrees.len(), 3);
+    assert!(current.worktrees.iter().any(|wt| wt.name == "late"));
+    let linked = start(&fixture, &fixture.path().join("review"))
+        .get_repo_context()
+        .unwrap();
+    assert_eq!(linked, current);
+}
+
+#[test]
+fn lists_and_reads_all_diff_scopes_including_renames_and_conflicts() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    for path in ["conflict.txt", "old name.txt", "staged.txt", "unstaged.txt"] {
+        fs::write(repo.join(path), format!("baseline {path}\n")).unwrap();
+    }
+    fixture.git(&repo, &["add", "."]);
+    fixture.git(&repo, &["commit", "-m", "baseline"]);
+    let from = fixture.git(&repo, &["rev-parse", "HEAD"]);
+    fixture.git(&repo, &["tag", "from"]);
+
+    fixture.git(&repo, &["switch", "-c", "side"]);
+    fs::write(repo.join("conflict.txt"), "side\n").unwrap();
+    fixture.git(&repo, &["commit", "-am", "side"]);
+    fixture.git(&repo, &["switch", "main"]);
+    fs::write(repo.join("conflict.txt"), "main\n").unwrap();
+    fixture.git(&repo, &["commit", "-am", "main"]);
+    let to = fixture.git(&repo, &["rev-parse", "HEAD"]);
+    fixture.git(&repo, &["tag", "to"]);
+    assert_eq!(
+        fixture.run(&repo, &["merge", "side"]).status.code(),
+        Some(1)
+    );
+    assert!(fixture
+        .git(&repo, &["status", "--porcelain=v1"])
+        .contains("UU conflict.txt"));
+
+    fixture.git(&repo, &["mv", "old name.txt", "new name.txt"]);
+    fs::write(repo.join("staged.txt"), "index\n").unwrap();
+    fixture.git(&repo, &["add", "staged.txt"]);
+    fs::write(repo.join("unstaged.txt"), "worktree\n").unwrap();
+    fs::create_dir_all(repo.join("untracked_dir/sub")).unwrap();
+    fs::write(repo.join("untracked_dir/sub/file.txt"), "nested\n").unwrap();
+
+    let service = start(&fixture, &repo);
+    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let results = changes(&service, id);
+    let expected = [
+        ("conflict.txt", FileStatus::U, "<<<<<<< HEAD"),
+        ("new name.txt", FileStatus::R, "baseline old name.txt"),
+        ("staged.txt", FileStatus::M, "index"),
+        ("unstaged.txt", FileStatus::M, "worktree"),
+        (
+            "untracked_dir/sub/file.txt",
+            FileStatus::Untracked,
+            "nested",
+        ),
+    ];
+    assert_eq!(results.len(), expected.len());
+    for (path, status, text) in expected {
+        let summary = results.iter().find(|file| file.path == path).unwrap();
+        assert_eq!(summary.status, status, "{path}");
+        let detail = service
+            .get_diff_file_detail(id, path, DiffScopeType::Uncommitted, None, None)
+            .unwrap();
+        assert_eq!(&detail.summary, summary);
+        assert!(detail.new_content.unwrap().contains(text));
+        if status == FileStatus::R {
+            assert_eq!(summary.old_path.as_deref(), Some("old name.txt"));
+            assert!(detail.unified_diff.contains("rename from old name.txt"));
+        }
+    }
+
+    for (scope, base, reference) in [
+        (DiffScopeType::Commit, None, to.clone()),
+        (DiffScopeType::Range, Some("from"), format!("{from}..{to}")),
+    ] {
+        let files = service
+            .list_worktree_diff(id, scope, Some("to"), base)
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "conflict.txt");
+        assert_eq!(files[0].content_hash, sha256_hex(b"main\n"));
+        let detail = service
+            .get_diff_file_detail(id, "conflict.txt", scope, Some("to"), base)
+            .unwrap();
+        assert_eq!(detail.target_ref, reference);
+        assert_eq!(detail.summary, files[0]);
+        assert_eq!(
+            detail.old_content.as_deref(),
+            Some("baseline conflict.txt\n")
+        );
+        assert_eq!(detail.new_content.as_deref(), Some("main\n"));
+        assert!(detail.unified_diff.contains("+main\n"));
+    }
+    assert_eq!(to.len(), 40);
+    let commits = service.list_worktree_commits(id).unwrap();
+    assert_eq!(
+        commits.iter().map(|commit| &commit.sha).collect::<Vec<_>>(),
+        [&from, &to]
+    );
+}
+
+#[test]
+fn persists_viewed_removes_it_and_resets_after_edits() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::write(repo.join("review.txt"), "review\n").unwrap();
+    let service = start(&fixture, &repo);
+    let context = service.get_repo_context().unwrap();
+    let id = &context.worktrees[0].id;
+    let initial = changes(&service, id).remove(0);
+    let set = |service: &NodService, viewed| {
+        service
+            .set_file_viewed(
+                id,
+                DiffScopeType::Uncommitted,
+                WORKTREE_TARGET_REF,
+                "review.txt",
+                &initial.content_hash,
+                viewed,
+            )
+            .unwrap();
+    };
+    set(&service, true);
+    let reopened = start(&fixture, &repo);
+    assert!(changes(&reopened, id)[0].viewed);
+    assert_eq!(
+        reopened.get_repo_context().unwrap().worktrees[0].viewed_count,
+        1
+    );
+
+    set(&reopened, false);
+    assert!(!changes(&start(&fixture, &repo), id)[0].viewed);
+    let state = ViewedRepo::with_state_dir(fixture.path().join("state"), &context.root_dir);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.file_path()).unwrap()).unwrap();
+    assert!(saved["entries"].as_object().unwrap().is_empty());
+
+    set(&reopened, true);
+    fs::write(repo.join("review.txt"), "review edited\n").unwrap();
+    let edited = changes(&reopened, id).remove(0);
+    assert_ne!(edited.content_hash, initial.content_hash);
+    assert!(!edited.viewed);
+    assert_eq!(
+        reopened.get_repo_context().unwrap().worktrees[0].viewed_count,
+        0
+    );
+
+    for path in ["../x", ".git/config"] {
+        assert!(matches!(
+            service.set_file_viewed(
+                id,
+                DiffScopeType::Uncommitted,
+                WORKTREE_TARGET_REF,
+                path,
+                &initial.content_hash,
+                true
+            ),
+            Err(AppError::PathOutOfBounds(_))
+        ));
+    }
+    assert!(matches!(
+        service.set_file_viewed(
+            "missing",
+            DiffScopeType::Uncommitted,
+            WORKTREE_TARGET_REF,
+            "review.txt",
+            &initial.content_hash,
+            true
+        ),
+        Err(AppError::NotFound(_))
+    ));
+}
+
+#[test]
+fn browses_files_and_searches_one_or_all_worktrees() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fixture.git(&repo, &["commit", "--allow-empty", "-m", "Initial"]);
+    let other = fixture.path().join("other");
+    fixture.git(
+        &repo,
+        &["worktree", "add", "-b", "other", other.to_str().unwrap()],
+    );
+
+    fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    let line = format!("Needle42{}", "界".repeat(600));
+    fs::write(
+        repo.join(".github/workflows/ci.yml"),
+        format!("first\n{line}\n"),
+    )
+    .unwrap();
+    fs::write(other.join("ci.yml"), "Needle31\nneedle32\n").unwrap();
+    fs::write(repo.join(".gitignore"), "ignored/\n").unwrap();
+    fs::create_dir(repo.join("ignored")).unwrap();
+    fs::write(repo.join("ignored/ci.yml"), "Needle99\n").unwrap();
+    fs::write(repo.join("binary"), b"\0Needle55").unwrap();
+    let large = format!("Needle66{}界", "a".repeat(MAX_FILE_TEXT_BYTES - 9));
+    fs::write(repo.join("large.txt"), &large).unwrap();
+
+    let service = start(&fixture, &repo);
+    let context = service.get_repo_context().unwrap();
+    let wt = context
+        .worktrees
+        .iter()
+        .find(|wt| wt.name == "repo")
+        .unwrap();
+    let id = &wt.id;
+    let root = service.list_worktree_tree(id, None).unwrap();
+    assert!(root
+        .iter()
+        .any(|entry| entry.name == ".github" && entry.is_dir));
+    assert!(root
+        .iter()
+        .any(|entry| entry.name == "ignored" && entry.is_dir));
+    assert!(root.iter().all(|entry| entry.name != ".git"));
+    let workflows = service
+        .list_worktree_tree(id, Some(".github/workflows"))
+        .unwrap();
+    assert_eq!(workflows[0].path, ".github/workflows/ci.yml");
+    let file = service.read_worktree_file(id, &workflows[0].path).unwrap();
+    assert_eq!(file.language, "yaml");
+    assert_eq!(file.content, format!("first\n{line}\n"));
+    let binary = service.read_worktree_file(id, "binary").unwrap();
+    assert!(binary.is_binary && binary.content.is_empty());
+    let trimmed = service.read_worktree_file(id, "large.txt").unwrap();
+    assert!(trimmed.truncated && !trimmed.is_binary);
+    assert_eq!(trimmed.content.len(), MAX_FILE_TEXT_BYTES - 1);
+    assert!(large.starts_with(&trimmed.content));
+    assert!(matches!(
+        service.read_worktree_file(id, ".git/config"),
+        Err(AppError::PathOutOfBounds(_))
+    ));
+
+    let mut query = SearchQuery {
+        worktree_id: id.clone(),
+        pattern: "CI.YML".to_owned(),
+        mode: SearchMode::File,
+        case_sensitive: false,
+        regex: false,
+        max_results: 100,
+    };
+    let results = service.search_worktrees(&query).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].path, ".github/workflows/ci.yml");
+    assert_eq!(results[0].line, None);
+    query.worktree_id = "all".to_owned();
+    assert_eq!(service.search_worktrees(&query).unwrap().len(), 2);
+    query.pattern = "Needle[0-9]{2}".to_owned();
+    query.mode = SearchMode::Grep;
+    query.regex = true;
+    query.case_sensitive = true;
+    let results = service.search_worktrees(&query).unwrap();
+    assert_eq!(results.len(), 2);
+    let hidden = results.iter().find(|hit| hit.worktree_id == *id).unwrap();
+    assert_eq!(hidden.path, ".github/workflows/ci.yml");
+    assert_eq!((hidden.line, hidden.column), (Some(2), Some(1)));
+    let text = hidden.line_text.as_deref().unwrap();
+    assert_eq!(text.chars().count(), 512);
+    assert!(line.starts_with(text));
+    query.case_sensitive = false;
+    assert_eq!(service.search_worktrees(&query).unwrap().len(), 3);
+    query.max_results = 1;
+    assert_eq!(service.search_worktrees(&query).unwrap().len(), 1);
+    query.worktree_id.clone_from(id);
+    assert_eq!(
+        service.search_worktrees(&query).unwrap()[0].path,
+        hidden.path
+    );
+}

@@ -110,7 +110,15 @@ impl GitRunner {
     pub fn detect_repo(&self, start: &Path) -> Result<RepoLocation, AppError> {
         let start = PathBuf::from(normalize_path(start)?);
         let bare = start.join(".bare");
-        let git_dir = if bare.is_dir() {
+        let git_dir = if bare.is_dir()
+            && self
+                .run(
+                    &bare,
+                    &["--git-dir=.", "rev-parse", "--is-bare-repository"],
+                    self.timeout,
+                )
+                .map(|out| out.status.success() && metadata_text(&out.stdout).trim() == "true")?
+        {
             bare
         } else {
             let out = self.run(

@@ -8,6 +8,7 @@
 //!   `shared::rel_path::validate_rel_path`; this module only adds the I/O
 //!   based symlink escape check.
 
+use std::fs::{self, FileType};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,16 +43,18 @@ pub fn path_to_normalized_string(path: &Path) -> Result<String, AppError> {
 /// existing ancestor.
 pub fn resolve_in_worktree(worktree_path: &str, rel_path: &str) -> Result<PathBuf, AppError> {
     validate_rel_path(rel_path)?;
-    let root = dunce::canonicalize(worktree_path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => AppError::NotFound("worktree directory".to_string()),
-        _ => io_error("failed to resolve worktree", &e),
-    })?;
+    let root = canonical_worktree(worktree_path)?;
     if rel_path.is_empty() {
         return Ok(root);
     }
     let resolved = canonicalize_lenient(&root.join(rel_path))?;
+    validate_resolved_path(&root, &resolved)?;
+    Ok(resolved)
+}
+
+fn validate_resolved_path(root: &Path, resolved: &Path) -> Result<(), AppError> {
     let inner = resolved
-        .strip_prefix(&root)
+        .strip_prefix(root)
         .map_err(|_| out_of_bounds("path escapes the worktree"))?;
     for component in inner.components() {
         match component {
@@ -63,7 +66,57 @@ pub fn resolve_in_worktree(worktree_path: &str, rel_path: &str) -> Result<PathBu
             _ => return Err(out_of_bounds("path escapes the worktree")),
         }
     }
-    Ok(resolved)
+    Ok(())
+}
+
+/// Validates a Git diff path without resolving a symlink at its leaf.
+pub(crate) fn resolve_diff_entry(
+    worktree_path: &str,
+    rel_path: &str,
+) -> Result<(PathBuf, FileType), AppError> {
+    validate_rel_path(rel_path)?;
+    if rel_path.is_empty() {
+        return Err(AppError::InvalidInput("path must not be empty".to_string()));
+    }
+    let root = canonical_worktree(worktree_path)?;
+    let mut path = root.clone();
+    let mut components = rel_path.split('/').peekable();
+    while let Some(component) = components.next() {
+        // A colon inside a Windows relative path can address a drive or stream.
+        if cfg!(windows) && component.contains(':') {
+            return Err(out_of_bounds("drive or stream component is not allowed"));
+        }
+        path.push(component);
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::NotFound => AppError::NotFound(rel_path.to_string()),
+                _ => io_error("failed to inspect diff path", &err),
+            })?
+            .file_type();
+        // Check the resolved name for additional Windows short-name aliases.
+        // Inspect a symlink's parent only, since its target must not be followed.
+        #[cfg(windows)]
+        if !kind.is_symlink() {
+            let canonical = dunce::canonicalize(&path)
+                .map_err(|err| io_error("failed to resolve diff path", &err))?;
+            validate_resolved_path(&root, &canonical)?;
+        }
+        if components.peek().is_none() {
+            return Ok((path, kind));
+        }
+        if !kind.is_dir() || kind.is_symlink() {
+            break;
+        }
+    }
+    // Git has no tracked entries below a symlinked directory.
+    Err(AppError::NotFound(rel_path.to_string()))
+}
+
+fn canonical_worktree(path: &str) -> Result<PathBuf, AppError> {
+    dunce::canonicalize(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => AppError::NotFound("worktree directory".to_string()),
+        _ => io_error("failed to resolve worktree", &err),
+    })
 }
 
 /// `dunce::canonicalize` that tolerates a missing tail: the nearest existing

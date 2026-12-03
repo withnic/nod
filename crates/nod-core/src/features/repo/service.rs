@@ -73,6 +73,17 @@ impl RepoService {
         })
     }
 
+    /// Every listable worktree (bare / prunable entries excluded) from a fresh
+    /// `git worktree list`, without the `viewed_count` aggregation (always `0`).
+    /// Used as the target list of an `"all"` search.
+    pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>, AppError> {
+        let entries = parse_worktree_list(&self.git.worktree_list()?);
+        let default_branch = self.resolve_default_branch()?;
+        listable(&entries)
+            .map(|entry| self.build_worktree_info(entry, &default_branch))
+            .collect()
+    }
+
     /// Resolves `worktree_id` against a fresh `git worktree list`.
     ///
     /// Called before every worktree-scoped command, so it skips the
@@ -555,6 +566,20 @@ mod tests {
             svc.resolve_worktree("0000000000000000"),
             Err(AppError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn list_worktrees_excludes_bare_entry() {
+        let (svc, _) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            branches: vec!["main".into()],
+            ..FakeGit::default()
+        });
+        let worktrees = svc.list_worktrees().unwrap();
+        assert!(!worktrees.is_empty());
+        assert!(worktrees.iter().all(|w| !w.path.ends_with("/.bare")));
+        assert!(worktrees.iter().any(|w| w.path == "/repo/feat"));
+        assert!(worktrees.iter().all(|w| w.viewed_count == 0));
     }
 
     #[test]

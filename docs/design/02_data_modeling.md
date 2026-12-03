@@ -172,7 +172,7 @@ pub enum ExternalEditor {
   * `git status --porcelain=v1 -z --untracked-files=all` を常時使用し、未追跡ディレクトリ配下のファイルも個別に展開する（`dirty_count`・疑似 diff 生成の整合性確保）。大量の未追跡ファイルによる I/O 枯渇を防ぐため、Untracked の処理上限は `MAX_UNTRACKED_FILES = 1000` 件とする（超過分は安全に切り捨てる）。
   * `git status --porcelain=v1 -z --untracked-files=all` の `R` / `C` エントリは `XY path\0orig_path\0` の 2 フィールドで出力される（1 つ目が新パス、2 つ目が `old_path`）。
   * `git diff --name-status -z` の `R` / `C` エントリは `R100\0old_path\0new_path\0` の 3 フィールドで出力される。
-* **`Uncommitted` 一覧の組み立て**: 追跡ファイルは `git diff HEAD --name-status -z`（Staged + Unstaged を 1 回で統合、同一パスは 1 件）、未追跡ファイルは `status` の `??` エントリから作り、パスで重複排除して 1 つの一覧にする。`commit` は第 1 親との比較（`<sha>^1..<sha>`、マージコミットも第 1 親）、`range` は 2 点比較（`git diff <from_sha> <to_sha>`）とする。
+* **`Uncommitted` 一覧の組み立て**: 追跡ファイルは `git diff HEAD --name-status -z`（Staged + Unstaged を 1 回で統合、同一パスは 1 件）、未追跡ファイルは `status` の `??` エントリから作り、パスで重複排除して 1 つの一覧にする。未解決の競合は `diff HEAD` が `M` 等を返す場合もあるため、`status` の競合エントリを優先して `U` とする。`commit` は第 1 親との比較（`<sha>^1..<sha>`、マージコミットも第 1 親）、`range` は 2 点比較（`git diff <from_sha> <to_sha>`）とする。
 * **HEAD 未作成（空リポジトリ）の `Uncommitted` diff**: `HEAD` が解決できない場合は Git の空ツリーハッシュ（`4b825dc642cb6eb9a060e54bf8d69288fbee4904`）との比較＋Untracked 統合として扱う。
 * **`.bare` エントリの除外**: `git worktree list --porcelain` に含まれる `bare` 属性エントリは `RepoContext.bare_dir` / `is_bare` の判定にのみ使用し、`RepoContext.worktrees` 一覧からは除外する。`prunable` 属性エントリ（ディレクトリが消えた worktree）も `status` が実行できないため一覧・`resolve_worktree` の対象から除外する。`HEAD` 行が全桁 `0`（コミット未作成）の場合は `head_sha = ""` とする。
 * **`WorktreeInfo` の補足（Phase 1a 実装で確定）**:
