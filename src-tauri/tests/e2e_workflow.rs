@@ -250,6 +250,26 @@ fn assert_pty_workflow(cwd: &Path) {
     let deadline = Instant::now() + Duration::from_secs(4);
     let marker = b"workflow e2e_review_ok";
     let mut data = Vec::new();
+    if cfg!(windows) {
+        // ConPTY waits for the terminal emulator to report the cursor position
+        // before PowerShell can finish drawing its first prompt.
+        let mut scanned = 0;
+        while !data.windows(3).any(|part| part == b"PS ") {
+            data.extend(
+                chunks
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&data))),
+            );
+            while let Some(offset) = data[scanned..]
+                .windows(4)
+                .position(|part| part == b"\x1b[6n")
+            {
+                manager.write(&id, b"\x1b[1;1R").unwrap();
+                scanned += offset + 4;
+            }
+            scanned = scanned.max(data.len().saturating_sub(3));
+        }
+    }
     manager.write(&id, read).unwrap();
     while !data.windows(marker.len()).any(|window| window == marker) {
         data.extend(

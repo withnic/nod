@@ -75,7 +75,7 @@
 3. **`src-tauri/tests/architecture.rs`**: 以下を機械検証するテスト。
    * Presentation 層（`src-tauri/src/commands/` 配下および `src-tauri/src/main.rs`）のソースコードに `std::fs`、`std::process::Command`、`tokio::process::Command` が直接書かれていないこと（CLI のパス存在確認・リポジトリ検出も Infra 経由で行う）。
    * ルート `Cargo.toml` の `rust-version`（`1.77.2` 以上）、`src-tauri/Cargo.toml` のバイナリ名 `nod`（`[[bin]] name = "nod"` または `package.name = "nod"`）、および `crates/nod-core/clippy.toml` の必須禁止ルール（`std::fs`, `std::process::Command`, `std::net`, `println!`, `std::time::SystemTime::now` 等）が存在すること。
-   * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` のみであること）を JSON パースで検証すること。
+   * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（`core:window:default` のみであること）を JSON パースで検証すること。
    * Phase 3 以降、`src-tauri/src/lib.rs` の `generate_handler!` に全 13 個の IPC コマンド名がすべて登録されていること。
    * Phase 4a 以降、`ui/app.js` の `invoke("<name>"` / `invoke('<name>'` で呼ぶコマンド名がすべて 13 個の登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が使われていないこと（Node.js なしで IPC 名ずれと XSS 経路を機械検出するため）。
 
@@ -170,7 +170,7 @@ nod/
 
 * **Tauri v2 Capabilities & CSP**:
   * `tauri.conf.json` に `identifier`（例: `"dev.nod.app"`）と `app.withGlobalTauri: true` を設定し、CSP で外部ドメインへのネットワーク通信（`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:`）を制限する。`connect-src` の `ipc:`（macOS / Linux）と `http://ipc.localhost`（Windows）は Tauri v2 の IPC カスタムプロトコル用で、欠けると IPC が CSP で拒否され `postMessage` 方式へ劣化フォールバックするため必須とする。
-  * ウィンドウはラベル `main` を 1 つだけ定義し、`src-tauri/capabilities/default.json` は `"windows": ["main"]` を対象に、PTY イベント購読とウィンドウ基本操作に必要な最小権限のみを明示する：`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` の 3 つのみ（`core:event:default` 等の emit 権限を含む包括権限や、外部ネットワーク・FS・Shell プラグイン権限は一切付与しない）。アプリ独自の `#[tauri::command]` は Tauri v2 の既定で許可されるため、`tauri_build::Attributes::app_manifest` によるコマンド権限定義は行わない（行うと全コマンドに個別許可が必要になる）。
+  * ウィンドウはラベル `main` を 1 つだけ定義し、`src-tauri/capabilities/default.json` は `"windows": ["main"]` を対象に、ウィンドウ基本操作に必要な `core:window:default` のみを明示する（`core:event:default` 等の emit 権限を含む包括権限や、外部ネットワーク・FS・Shell プラグイン権限は一切付与しない）。アプリ独自の `#[tauri::command]` は Tauri v2 の既定で許可されるため、`tauri_build::Attributes::app_manifest` によるコマンド権限定義は行わない（行うと全コマンドに個別許可が必要になる）。
   * `src-tauri/icons/` の PNG は **8bit RGBA**（カラータイプ 6）で作成する（RGB・グレースケール・パレット PNG は `tauri::generate_context!` がコンパイルエラーにする）。`icon.ico` も有効な ICO 形式とする。
 * **リポジトリ境界**:
   * 対象リポジトリは CLI 起動時（`nod [path]`）に検証・確定し、`get_repo_context()` は引数なしで起動リポジトリのみを返す（WebView から任意ディスクパスを開けない）。
@@ -204,7 +204,7 @@ nod/
     * ドメインモデル上の相対パスは常に `/` 区切りに正規化する。
     * 絶対パス（`RepoContext.root_dir`, `bare_dir`, `WorktreeInfo.path` 等）は Infra 層で `dunce::canonicalize` により Windows の `\\?\` プレフィックスを外し、区切り文字を `/` に統一し、Windows ドライブ文字（`c:/...` 等）を大文字（`C:/...`）に揃え、ルート以外の末尾 `/` を除去した文字列へ統一する。Core の `worktree_id` 計算は、この正規化済み文字列のみを入力とする。
   * **アトミック書き込み**: Windows の一時ファイルリネーム時の共有違反（`PermissionDenied` 等）に対し、短いバックオフで最大 3 回リトライする。
-  * **PTY 終了・上限**: 同時セッション数上限は `MAX_PTY_SESSIONS = 16`。起動時 `cwd` は検証済み `worktree.path` に固定する（起動後の対話シェル内での `cd` はシェル仕様上の範囲として許容）。セッションクローズおよび `RunEvent::Exit` で全子プロセスを `kill` + `wait` してゾンビプロセスを残さず、`pty-exit://{id}` は 1 セッションにつき最大 1 回のみ発火させる。
+  * **PTY 終了・上限**: 同時セッション数上限は `MAX_PTY_SESSIONS = 16`。起動時 `cwd` は検証済み `worktree.path` に固定する（起動後の対話シェル内での `cd` はシェル仕様上の範囲として許容）。セッションクローズおよび `RunEvent::Exit` で全子プロセスを `kill` + `wait` してゾンビプロセスを残さず、セッション専用の Tauri Channel はシェル起動前に登録し、出力と終了を配信する。終了通知は 1 セッションにつき最大 1 回とする。
     * PTY の子プロセスの状態確認と回収をセッション登録簿のロックで直列化する。読み取りは専用スレッド、書き込みはセッションごとのロックで行うため、入出力待ちの間も子プロセスを終了できる。メインウィンドウ破棄およびアプリ終了時は登録簿への新規登録を停止してから全セッションを回収する。
 
 ### WebView の選択状態とターミナル連携
@@ -240,6 +240,7 @@ nod/
 
 * `2026-12-03`: **Cargo workspace（`crates/nod-core` + `src-tauri`）を採用** — `04_architecture_rules.md` §5-B に従い、Core 層への OS / FS / UI 依存混入を `Cargo.toml` と `clippy.toml` でコンパイル・Lint 時に確実に防止するため。
 * `2026-12-03`: **フロントエンドは Node.js ビルド不要の Vanilla JS + 軽量ターミナルを採用** — ビルドツールチェーンを Rust のみに限定して環境依存を最小化するため。フル TUI（`xterm.js` セルフホスト同梱等）は MVP 後の拡張余地として残す。
+* `2026-12-05`: **xterm.js と Fit Addon を配布物に同梱** — Windows ConPTY のカーソル位置問い合わせに応答し、対話 CLI の画面制御を処理する。起動前に作成した Tauri Channel で出力を受け取る。実行時の外部通信とフロントエンドのビルドは不要。
 * `2026-12-03`: **対象 OS に Linux を追加** — 開発・CI 環境（Linux）でのビルド・結合テスト・PTY 検証を一貫して実行できるようにするため（XDG 状態パスと `/bin/sh` フォールバックを明文化）。
 * `2026-12-03`: **`open_in_external_editor` を許可リスト制で MVP に含める** — 任意コマンド実行リスクを防ぎつつ、レビュー中に気になった箇所をすぐ慣れたエディタで開ける実用性を確保するため。許可リストは `Code` / `Cursor` / `Zed` の 3 種に統一し、`EditorPort` 経由でテスト可能にする。
 * `2026-12-03`: **Core ポートトレイト導入と `app.rs` の薄い DI 配線化** — 3 層規約を厳守し、業務ロジック（`viewed_count` 集計・Stale Reset・Range diff 組立・50 件フォールバック）が `clippy.toml` 対象外の `src-tauri/src/app.rs` へ漏れて第 4 層化することを防ぐため。

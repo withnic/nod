@@ -19,6 +19,7 @@ const state = {
   repoRequest: 0,
   searchRequest: 0,
   savingViewed: false,
+  viewedWrite: Promise.resolve(),
 };
 
 function element(tag, text, className) {
@@ -53,11 +54,8 @@ function status(message, isError = false, node = $("status")) {
 function renderWorktrees() {
   $("worktrees").replaceChildren(...state.worktrees.map((tree, index) => {
     const name = element("span", tree.branch, "worktree-name");
-    const shortcut = index < 9 ? `Alt+${index + 1} · ` : "";
-    const counts = element("small", `${shortcut}${tree.viewed_count}/${tree.dirty_count} viewed`);
+    const counts = element("small");
     const progress = element("progress");
-    progress.max = Math.max(1, tree.dirty_count);
-    progress.value = tree.viewed_count;
     progress.setAttribute("aria-label", `${tree.branch} review progress`);
     const item = button(null, () => {
       if (tree.id !== state.worktree?.id) selectWorktree(tree.id);
@@ -65,15 +63,43 @@ function renderWorktrees() {
     item.title = tree.path;
     item.setAttribute("aria-pressed", String(tree.id === state.worktree?.id));
     item.append(name, counts, progress);
+    updateWorktreeProgress(item, tree, index);
     return item;
   }));
+}
+
+function updateWorktreeProgress(item, tree, index) {
+  const shortcut = index < 9 ? `Alt+${index + 1} · ` : "";
+  item.classList.toggle("review-complete", updateViewedCount(item.querySelector("small"),
+    tree.viewed_count, tree.dirty_count, shortcut));
+  const progress = item.querySelector("progress");
+  progress.max = Math.max(1, tree.dirty_count);
+  progress.value = tree.viewed_count;
+}
+
+function updateViewedCount(node, viewed, total, prefix = "") {
+  const complete = total > 0 && viewed === total;
+  node.textContent = `${prefix}${viewed}/${total} ${complete ? "· All viewed" : "viewed"}`;
+  node.classList.toggle("review-complete", complete);
+  return complete;
+}
+
+// A read started before a write may carry the old Viewed state.
+async function readAfterViewedWrite(read) {
+  let write, result;
+  do {
+    write = state.viewedWrite;
+    await write;
+    result = await read();
+  } while (write !== state.viewedWrite);
+  return result;
 }
 
 async function refreshRepository(reload = false) {
   const request = ++state.repoRequest;
   if (reload) status("Refreshing repository…");
   try {
-    const repo = await invoke("get_repo_context");
+    const repo = await readAfterViewedWrite(() => invoke("get_repo_context"));
     if (request !== state.repoRequest) return;
     $("repo-path").textContent = repo.root_dir;
     $("repo-path").title = repo.root_dir;
@@ -212,7 +238,7 @@ async function loadFiles() {
       const entries = await invoke("list_worktree_tree", { worktreeId, dir: null });
       if (request === state.listRequest) renderTree(list, entries, worktreeId, request);
     } else {
-      const files = await invoke("list_worktree_diff", args);
+      const files = await readAfterViewedWrite(() => invoke("list_worktree_diff", args));
       if (request !== state.listRequest) return;
       state.changes = files;
       renderChanges(args);
@@ -222,45 +248,90 @@ async function loadFiles() {
   }
 }
 
+function updateViewedControls() {
+  const viewedCount = state.changes.filter(file => file.viewed).length;
+  updateViewedCount($("changed-count"), viewedCount, state.changes.length);
+  $("mark-all").disabled = state.savingViewed || viewedCount === state.changes.length;
+  const files = new Map(state.changes.map(file => [file.path, file]));
+  for (const checkbox of $("file-list").querySelectorAll('input[type="checkbox"][data-path]')) {
+    checkbox.checked = files.get(checkbox.dataset.path)?.viewed ?? false;
+    checkbox.setAttribute("aria-disabled", String(state.savingViewed));
+  }
+}
+
 function renderChanges(args) {
   const list = $("file-list");
+  const active = document.activeElement;
+  const focusedPath = list.contains(active) ? active.dataset.path : null;
   const files = state.changes;
-  const viewedCount = files.filter(file => file.viewed).length;
-  $("changed-count").textContent = `${viewedCount}/${files.length} viewed`;
-  $("mark-all").disabled = state.savingViewed || viewedCount === files.length;
   if (!files.length) {
     note(list, "No changed files in this scope.");
+    updateViewedControls();
     return;
   }
   const fragment = document.createDocumentFragment();
+  let focusedFile;
   for (const file of files) {
     const row = element("div", null, "file-row");
     const checkbox = element("input");
     checkbox.type = "checkbox";
-    checkbox.checked = file.viewed;
-    checkbox.disabled = state.savingViewed;
+    checkbox.dataset.path = file.path;
     checkbox.setAttribute("aria-label", `Viewed: ${file.path}`);
     checkbox.addEventListener("change", () => saveViewed(args, [file], checkbox.checked));
     const item = fileButton("diff", file.path, file.path);
+    if (file.path === focusedPath) focusedFile = active.matches("input") ? checkbox : item;
     item.title = file.old_path ? `${file.old_path} → ${file.path}` : file.path;
     row.append(checkbox, element("span", file.status, "badge"), item,
       element("small", file.is_binary ? "binary" : `+${file.additions} −${file.deletions}`));
     fragment.append(row);
   }
   list.replaceChildren(fragment);
+  updateViewedControls();
   updateFileSelection();
+  focusedFile?.focus({ preventScroll: true });
 }
 
-async function saveViewed(args, files, viewed) {
-  if (state.savingViewed || !args) return;
-  state.savingViewed = true;
-  const request = state.listRequest;
-  $("mark-all").disabled = true;
-  for (const checkbox of $("file-list").querySelectorAll('input[type="checkbox"]')) {
-    checkbox.disabled = true;
+function applyViewedChanges(args, changes, viewed, countDelta) {
+  const current = diffArgs();
+  if (current?.worktreeId === args.worktreeId && current.scope === args.scope
+      && viewedTarget(current) === viewedTarget(args)) {
+    const changed = new Map(changes.map(file => [file.path, file.content_hash]));
+    for (const file of state.changes) {
+      if (changed.get(file.path) === file.content_hash) file.viewed = viewed;
+    }
+    const summary = state.selection?.kind === "diff" && state.document?.summary;
+    if (summary && changed.get(summary.path) === summary.content_hash) summary.viewed = viewed;
   }
+  if (args.scope === "uncommitted") {
+    const index = state.worktrees.findIndex(tree => tree.id === args.worktreeId);
+    if (index !== -1) {
+      const tree = state.worktrees[index];
+      tree.viewed_count += countDelta;
+      const item = $("worktrees").children[index];
+      if (item) updateWorktreeProgress(item, tree, index);
+    }
+  }
+  if (state.tab === "changed" && state.changes.length) updateViewedControls();
+}
+
+function saveViewed(args, files, viewed) {
+  if (state.savingViewed || !args) {
+    updateViewedControls();
+    return;
+  }
+  const changes = files.filter(file => file.viewed !== viewed);
+  if (!changes.length) return;
+  state.savingViewed = true;
+  const direction = viewed ? 1 : -1;
+  applyViewedChanges(args, changes, viewed, direction * changes.length);
+  if ($("status").textContent.startsWith("Could not save Viewed:")) status("");
+  state.viewedWrite = persistViewed(args, changes, viewed, direction);
+}
+
+async function persistViewed(args, changes, viewed, direction) {
+  let savedCount = 0;
   try {
-    for (const file of files) {
+    for (const file of changes) {
       await invoke("set_file_viewed", {
         worktreeId: args.worktreeId,
         scope: args.scope,
@@ -269,15 +340,15 @@ async function saveViewed(args, files, viewed) {
         contentHash: file.content_hash,
         viewed,
       });
+      savedCount++;
     }
-    status("");
   } catch (error) {
-    status(errorMessage(error), true);
+    const unsaved = changes.slice(savedCount);
+    applyViewedChanges(args, unsaved, !viewed, -direction * unsaved.length);
+    status(`Could not save Viewed: ${errorMessage(error)}`, true);
   } finally {
     state.savingViewed = false;
-    if (request === state.listRequest) void loadFiles();
-    else if (state.tab === "changed" && diffArgs() && state.changes.length) renderChanges(diffArgs());
-    void refreshRepository();
+    if (state.tab === "changed" && state.changes.length) updateViewedControls();
   }
 }
 
@@ -293,6 +364,39 @@ function updateFileSelection() {
   for (const item of $("file-list").querySelectorAll("button[data-path]")) {
     const current = item.dataset.kind === state.selection?.kind && item.dataset.path === state.selection.path;
     item.setAttribute("aria-current", String(current));
+  }
+}
+
+function handleFileListKey(event) {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  const fileSelector = "button[data-path]";
+  const focusedFile = event.target.closest(fileSelector);
+  if (event.key === "Enter" && focusedFile?.dataset.kind === "diff"
+      && state.selection?.kind === "diff" && state.selection.path === focusedFile.dataset.path) {
+    event.preventDefault();
+    if (!event.repeat && state.document) {
+      const file = state.changes.find(file => file.path === state.selection.path);
+      if (file) saveViewed(diffArgs(), [file], true);
+    }
+    return;
+  }
+  const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+  if (!step) return;
+
+  const list = event.currentTarget;
+  const focused = event.target.closest(fileSelector + ", summary")
+    ?? event.target.closest(".file-row")?.querySelector(fileSelector)
+    ?? list.querySelector(`${fileSelector}[aria-current="true"]`);
+  const entries = Array.from(list.querySelectorAll(fileSelector + ", summary"));
+  const current = entries.indexOf(focused);
+  const start = current === -1 && step < 0 ? entries.length : current;
+  event.preventDefault();
+  for (let index = start + step; index >= 0 && index < entries.length; index += step) {
+    const item = entries[index];
+    if (!item.matches(fileSelector) || item.closest("details:not([open])")) continue;
+    item.focus();
+    item.click();
+    break;
   }
 }
 
@@ -383,7 +487,7 @@ async function openFile(kind, path, search = null, record = true) {
   updateFileSelection();
   try {
     const result = kind === "diff"
-      ? await invoke("get_diff_file_detail", { ...args, path })
+      ? await readAfterViewedWrite(() => invoke("get_diff_file_detail", { ...args, path }))
       : await invoke("read_worktree_file", { ...args, path });
     if (request !== state.viewRequest) return;
     state.document = result;
@@ -642,90 +746,6 @@ async function search(event) {
   }
 }
 
-function terminalSgr(tab, parameters) {
-  if (!/^[\d;]*$/.test(parameters)) return;
-  const codes = parameters.split(";").map(Number);
-  for (let index = 0; index < codes.length; index++) {
-    const code = codes[index];
-    if (code === 0) {
-      tab.bold = false;
-      tab.foreground = tab.background = null;
-    } else if (code === 1 || code === 22) {
-      tab.bold = code === 1;
-    } else if ((code >= 30 && code <= 37) || code === 39) {
-      tab.foreground = code === 39 ? null : code - 30;
-    } else if ((code >= 40 && code <= 47) || code === 49) {
-      tab.background = code === 49 ? null : code - 40;
-    } else if (code === 38 || code === 48 || code === 58) {
-      // Consume extended color operands without treating them as independent SGR codes.
-      const mode = codes[++index];
-      if (mode !== 2 && mode !== 5) break;
-      index += mode === 2 ? 3 : 1;
-    }
-  }
-}
-
-function renderTerminalOutput(tab, text) {
-  let plain = "";
-  function flush() {
-    if (!plain) return;
-    const classes = ["terminal-text"];
-    if (tab.bold) classes.push("terminal-bold");
-    if (tab.foreground !== null) classes.push("terminal-fg-" + tab.foreground);
-    if (tab.background !== null) classes.push("terminal-bg-" + tab.background);
-    const style = classes.join(" ");
-    const last = tab.output.lastElementChild;
-    if (last?.className === style && last.textContent.length + plain.length <= 8192) {
-      last.firstChild.appendData(plain);
-    } else {
-      tab.output.append(element("span", plain, style));
-    }
-    tab.outputLength += plain.length;
-    plain = "";
-  }
-
-  // Keep incomplete control sequences in the tab's parser state across chunks.
-  for (const char of text) {
-    if (tab.escape === "string" || tab.escape === "string-escape") {
-      if (char === "\x07" || char === "\x9c" || (tab.escape === "string-escape" && char === "\\")) {
-        tab.escape = "";
-      } else {
-        tab.escape = char === "\x1b" ? "string-escape" : "string";
-      }
-    } else if (char === "\x1b") {
-      flush();
-      tab.escape = "escape";
-    } else if (tab.escape === "escape" && "[]PX^_".includes(char)) {
-      tab.escape = char === "[" ? "csi" : "string";
-      tab.parameters = "";
-    } else if (tab.escape === "escape") {
-      if (!(char >= " " && char <= "/")) tab.escape = "";
-    } else if (tab.escape === "csi") {
-      if (char >= "@" && char <= "~") {
-        if (char === "m" && tab.parameters !== null) terminalSgr(tab, tab.parameters);
-        tab.escape = "";
-      } else if (char >= " " && char <= "?" && tab.parameters !== null) {
-        tab.parameters = tab.parameters.length < 128 ? tab.parameters + char : null;
-      }
-    } else if (char === "\x9b" || char === "\x9d") {
-      flush();
-      tab.escape = char === "\x9b" ? "csi" : "string";
-      tab.parameters = "";
-    } else if (char === "\n" || char === "\t" || (char >= " " && !(char >= "\x7f" && char <= "\x9f"))) {
-      plain += char;
-    }
-  }
-  flush();
-
-  // Bound both the amount of retained text and the number of colored DOM runs.
-  while (tab.outputLength > 256 * 1024 || tab.output.childElementCount > 4096) {
-    const first = tab.output.firstElementChild;
-    tab.outputLength -= first.textContent.length;
-    first.remove();
-  }
-  tab.output.scrollTop = tab.output.scrollHeight;
-}
-
 function setupTerminalPane() {
   const pane = $("terminal-pane");
   const handle = $("terminal-resize");
@@ -733,25 +753,29 @@ function setupTerminalPane() {
   const newTab = $("terminal-new");
   const tabList = $("terminal-tabs");
   const viewport = $("terminal-content");
-  const input = $("terminal-input");
+  const body = viewport.parentElement;
   const feedback = $("terminal-status");
+  const renameDialog = $("terminal-rename");
+  const titleInput = $("terminal-title-input");
   const encoder = new TextEncoder();
+  const palette = [
+    ["#9bd4ff", "#152231"],
+    ["#ffd092", "#30241b"],
+    ["#b8eaa5", "#1d2b21"],
+    ["#e2bcff", "#292033"],
+    ["#ffa9bc", "#301f28"],
+    ["#8be6dd", "#162c2e"],
+    ["#f0de93", "#2b281b"],
+    ["#c0c7fe", "#20243a"],
+  ];
   const tabs = [];
   let active = null;
+  let renaming = null;
   let nextTab = 0;
-
-  function dimensions() {
-    const cell = $("terminal-cell").getBoundingClientRect();
-    const clamp = count => Math.max(1, Math.min(1000, Math.floor(count)));
-    return {
-      cols: clamp((active?.output.clientWidth || viewport.clientWidth) / (cell.width / 10 || 8)),
-      rows: clamp(viewport.clientHeight / (cell.height || 18)),
-    };
-  }
 
   function updateControls(focus = false) {
     newTab.disabled = !invoke || !state.worktree;
-    input.disabled = active?.phase !== "running";
+    body.style.backgroundColor = active?.background ?? "";
     for (const tab of tabs) {
       tab.select.setAttribute("aria-pressed", String(tab === active));
       tab.output.hidden = tab !== active;
@@ -762,8 +786,7 @@ function setupTerminalPane() {
       : "");
     status(message, active?.isError ?? false, feedback);
     if (focus && !pane.hidden) {
-      if (active) active.output.scrollTop = active.output.scrollHeight;
-      if (!input.disabled) input.focus({ preventScroll: true });
+      if (active?.phase === "starting" || active?.phase === "running") active.term.focus();
       else if (active) active.select.focus({ preventScroll: true });
       else if (!newTab.disabled) newTab.focus({ preventScroll: true });
       else toggle.focus({ preventScroll: true });
@@ -771,10 +794,29 @@ function setupTerminalPane() {
   }
 
   function selectTab(tab) {
-    if (active !== tab) input.value = "";
     active = tab;
     updateControls(true);
+    if (tab) void resizeTab(tab);
   }
+
+  function setTitle(tab, title) {
+    tab.select.textContent = title;
+    tab.select.title = title + " · " + tab.worktreePath;
+    tab.rename.setAttribute("aria-label", "Rename " + title);
+    tab.close.setAttribute("aria-label", "Close " + title);
+    tab.term.textarea?.setAttribute("aria-label", title + " terminal input");
+    tab.output.setAttribute("aria-label", title + " shell output");
+  }
+
+  $("terminal-rename-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const title = titleInput.value.trim();
+    if (!title || !renaming) return;
+    setTitle(renaming, title);
+    renameDialog.close();
+  });
+  $("terminal-rename-cancel").addEventListener("click", () => renameDialog.close());
+  renameDialog.addEventListener("close", () => { renaming = null; });
 
   function tabStatus(tab, message, isError = false) {
     tab.message = message;
@@ -782,15 +824,10 @@ function setupTerminalPane() {
     if (tab === active) updateControls();
   }
 
-  async function unlistenTab(tab) {
-    await Promise.allSettled(tab.unlisten.splice(0).map(async unlisten => unlisten()));
-  }
-
   function endTab(tab) {
     if (tab.phase === "closing" || tab.phase === "ended") return;
     tab.phase = "ended";
-    renderTerminalOutput(tab, tab.decoder.decode());
-    void unlistenTab(tab);
+    tab.term.options.disableStdin = true;
     tabStatus(tab, "Shell exited.");
   }
 
@@ -800,66 +837,52 @@ function setupTerminalPane() {
     else tabStatus(tab, errorMessage(error), true);
   }
 
-  async function listenTab(tab, name, callback) {
-    const unlisten = await window.__TAURI__.event.listen(name, event => {
-      if (tab.phase === "starting" || tab.phase === "running") callback(event.payload);
-    });
-    if (tab.phase === "starting" || tab.phase === "running") tab.unlisten.push(unlisten);
-    else await unlisten();
+  function dimensions(tab) {
+    const size = tab.fit.proposeDimensions();
+    if (!Number.isFinite(size?.cols) || !Number.isFinite(size?.rows)) {
+      return { cols: tab.term.cols, rows: tab.term.rows };
+    }
+    return { cols: Math.min(1000, size.cols), rows: Math.min(1000, size.rows) };
   }
 
   async function startTab(tab, worktreeId) {
     try {
-      tab.sessionId = await invoke("pty_spawn", { worktreeId, ...tab.size });
-      if (tab.phase === "closing") return;
-      // Register both listeners together and wait for both before finalizing startup.
-      const listeners = await Promise.allSettled([
-        listenTab(tab, "pty-output://" + tab.sessionId,
-          bytes => renderTerminalOutput(tab, tab.decoder.decode(Uint8Array.from(bytes), { stream: true }))),
-        listenTab(tab, "pty-exit://" + tab.sessionId, () => endTab(tab)),
-      ]);
+      const events = new window.__TAURI__.core.Channel(message => {
+        if (tab.phase === "closing") return;
+        if (message.type === "output") tab.term.write(Uint8Array.from(message.data));
+        else if (message.type === "exit") endTab(tab);
+      });
+      tab.sessionId = await invoke("pty_spawn", { worktreeId, ...tab.size, events });
       if (tab.phase !== "starting") return;
-      const failure = listeners.find(result => result.status === "rejected");
-      if (failure) throw failure.reason;
       tab.phase = "running";
       tabStatus(tab, "");
-      if (active === tab && document.activeElement === tab.select) updateControls(true);
       void resizeTab(tab);
     } catch (error) {
       if (tab.phase === "closing") return;
       tab.phase = "ended";
-      await unlistenTab(tab);
+      tab.term.options.disableStdin = true;
       tabStatus(tab, errorMessage(error), true);
-      if (tab.sessionId) {
-        try {
-          await invoke("pty_close", { sessionId: tab.sessionId });
-          tab.sessionId = null;
-        } catch (closeError) {
-          tabStatus(tab, errorMessage(closeError), true);
-        }
-      }
     }
   }
 
   async function closeTab(tab) {
     if (tab.phase === "closing") return;
     tab.phase = "closing";
-    const cleanup = unlistenTab(tab);
+    tab.term.options.disableStdin = true;
     tabStatus(tab, "Closing shell…");
-    updateControls();
-    await Promise.all([tab.starting, cleanup]);
+    await tab.starting;
     try {
       if (tab.sessionId) await invoke("pty_close", { sessionId: tab.sessionId });
     } catch (error) {
       tab.phase = "ended";
       tabStatus(tab, errorMessage(error), true);
-      updateControls();
       return;
     }
     const index = tabs.indexOf(tab);
     tabs.splice(index, 1);
     tab.select.parentElement.remove();
     observer.unobserve(tab.output);
+    tab.term.dispose();
     tab.output.remove();
     if (active === tab) selectTab(tabs[index] ?? tabs.at(-1) ?? null);
     else updateControls();
@@ -868,51 +891,65 @@ function setupTerminalPane() {
   function openTab() {
     const worktree = state.worktree;
     if (newTab.disabled || !worktree) return;
-    nextTab++;
-    const label = worktree.branch + " · " + nextTab;
+    const [accent, background] = palette[nextTab % palette.length];
+    const label = worktree.branch + " · " + ++nextTab;
     const output = element("div", null, "terminal-output");
     output.setAttribute("role", "region");
-    output.setAttribute("aria-label", label + " shell output");
+    const term = new window.Terminal({
+      fontFamily: '"Cascadia Code", Consolas, monospace',
+      fontSize: 13,
+      cursorBlink: true,
+      scrollback: 3000,
+      theme: { foreground: "#e5ebf4", background, cursor: accent },
+    });
+    const fit = new window.FitAddon.FitAddon();
+    term.loadAddon(fit);
     const tab = {
-      output,
+      output, term, fit, background, worktreePath: worktree.path,
       phase: "starting",
       message: "Starting shell…",
-      size: dimensions(),
-      decoder: new TextDecoder("utf-8"),
-      escape: "",
-      parameters: "",
-      bold: false,
-      foreground: null,
-      background: null,
-      outputLength: 0,
-      unlisten: [],
       writes: Promise.resolve(),
     };
-    tab.select = button(label, () => selectTab(tab));
-    tab.select.title = worktree.path;
-    tab.close = button("×", () => void closeTab(tab));
-    tab.close.setAttribute("aria-label", "Close " + label);
+    tab.select = button(label, () => selectTab(tab), "terminal-tab-title");
+    tab.rename = button("✎", () => {
+      renaming = tab;
+      titleInput.value = tab.select.textContent;
+      renameDialog.showModal();
+      titleInput.select();
+    }, "terminal-tab-rename");
+    tab.rename.title = "Rename terminal";
+    tab.close = button("×", () => void closeTab(tab), "terminal-tab-close");
+    tab.close.title = "Close terminal";
     const controls = element("div", null, "terminal-tab");
-    controls.append(tab.select, tab.close);
+    controls.style.setProperty("--tab-accent", accent);
+    controls.style.setProperty("--tab-background", background);
+    controls.append(tab.select, tab.rename, tab.close);
     tabList.append(controls);
-    viewport.prepend(output);
-    observer.observe(output);
+    viewport.append(output);
+    if (active) active.output.hidden = true;
+    term.open(output);
+    term.onData(text => sendInput(tab, Array.from(encoder.encode(text))));
+    term.onBinary(text => sendInput(tab, Array.from(text, char => char.charCodeAt(0))));
+    setTitle(tab, label);
     tabs.push(tab);
-    selectTab(tab);
-    controls.scrollIntoView({ block: "nearest", inline: "nearest" });
+    tab.size = dimensions(tab);
+    term.resize(tab.size.cols, tab.size.rows);
     tab.starting = startTab(tab, worktree.id);
+    selectTab(tab);
+    observer.observe(output);
+    controls.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   async function resizeTab(tab) {
-    if (tab.resizing || tab.phase !== "running" || pane.hidden) return;
+    if (tab.resizing || tab !== active || tab.phase !== "running" || pane.hidden) return;
     tab.resizing = true;
     try {
-      // Serialize resizes so a slow IPC cannot overwrite a newer size.
-      while (tab.phase === "running" && !pane.hidden) {
-        const size = dimensions();
+      while (tab === active && tab.phase === "running" && !pane.hidden) {
+        const size = dimensions(tab);
         if (size.cols === tab.size.cols && size.rows === tab.size.rows) break;
         await invoke("pty_resize", { sessionId: tab.sessionId, ...size });
         tab.size = size;
+        tab.term.resize(size.cols, size.rows);
       }
     } catch (error) {
       reportOperationError(tab, error);
@@ -921,44 +958,18 @@ function setupTerminalPane() {
     }
   }
 
-  function sendInput(text) {
-    const tab = active;
-    if (tab?.phase !== "running" || !text) return;
-    const data = Array.from(encoder.encode(text));
+  function sendInput(tab, data) {
+    if (tab.phase === "closing" || tab.phase === "ended" || !data.length) return;
     tab.writes = tab.writes.then(async () => {
+      await tab.starting;
       if (tab.phase === "running") await invoke("pty_write", { sessionId: tab.sessionId, data });
     }).catch(error => reportOperationError(tab, error));
   }
 
-  const keys = new Map([
-    ["Enter", "\r"], ["Backspace", "\x7f"],
-    ["ArrowUp", "\x1b[A"], ["ArrowDown", "\x1b[B"], ["ArrowRight", "\x1b[C"], ["ArrowLeft", "\x1b[D"],
-  ]);
-  input.addEventListener("keydown", event => {
-    if (event.isComposing || event.keyCode === 229 || event.metaKey || event.altKey) return;
-    const key = event.key.toLowerCase();
-    const text = event.ctrlKey
-      ? (key === "c" ? "\x03" : key === "d" ? "\x04" : undefined)
-      : keys.get(event.key);
-    if (text === undefined) return;
-    event.preventDefault();
-    sendInput(text);
-  });
-  function flushInput() {
-    sendInput(input.value.replace(/\r?\n/g, "\r"));
-    input.value = "";
-  }
-  input.addEventListener("input", event => {
-    if (!event.isComposing) flushInput();
-  });
-  input.addEventListener("compositionend", flushInput);
-  viewport.addEventListener("click", () => {
-    if (!input.disabled && !window.getSelection()?.toString()) input.focus({ preventScroll: true });
-  });
   newTab.addEventListener("click", openTab);
   window.addEventListener("nod:worktree-changed", () => updateControls());
   const observer = new ResizeObserver(() => {
-    for (const tab of tabs) void resizeTab(tab);
+    if (active) void resizeTab(active);
   });
   observer.observe(viewport);
   updateControls();
@@ -968,7 +979,7 @@ function setupTerminalPane() {
     const maximum = Math.max(0, workspaceHeight - 150);
     const minimum = Math.min(80, maximum);
     const size = Math.round(Math.min(maximum, Math.max(minimum, height)));
-    pane.style.height = `${size}px`;
+    pane.style.height = size + "px";
     handle.setAttribute("aria-valuemin", String(minimum));
     handle.setAttribute("aria-valuemax", String(maximum));
     handle.setAttribute("aria-valuenow", String(size));
@@ -982,7 +993,7 @@ function setupTerminalPane() {
     } else {
       setHeight(parseFloat(pane.style.height) || $("workspace").clientHeight * .35);
       if (!tabs.length && !newTab.disabled) openTab();
-      else updateControls(true);
+      else selectTab(active);
     }
   });
   let drag;
@@ -994,9 +1005,7 @@ function setupTerminalPane() {
   handle.addEventListener("pointermove", event => {
     if (drag?.pointerId === event.pointerId) setHeight(drag.height + drag.y - event.clientY);
   });
-  handle.addEventListener("lostpointercapture", event => {
-    if (drag?.pointerId === event.pointerId) drag = null;
-  });
+  handle.addEventListener("lostpointercapture", () => { drag = null; });
   handle.addEventListener("keydown", event => {
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     event.preventDefault();
@@ -1137,6 +1146,7 @@ function setup() {
     });
   }
   $("open-editor").addEventListener("click", openEditor);
+  $("file-list").addEventListener("keydown", handleFileListKey);
   $("find-file").addEventListener("click", () => openSearch("file"));
   $("find-text").addEventListener("click", () => openSearch("grep"));
   $("search-form").addEventListener("submit", search);
@@ -1147,6 +1157,7 @@ function setup() {
 
   const handleHistoryShortcut = setupHistoryShortcuts();
   window.addEventListener("keydown", event => {
+    if (event.defaultPrevented || $("terminal-rename").open) return;
     if (handleHistoryShortcut(event)) return;
     const key = event.key.toLowerCase();
     const command = (event.ctrlKey || event.metaKey) && !event.altKey;

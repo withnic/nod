@@ -258,7 +258,7 @@ pub struct LspServerConfig {
   * `pty_write(session_id: String, data: Vec<u8>) -> Result<(), AppError>`
   * `pty_resize(session_id: String, cols: u16, rows: u16) -> Result<(), AppError>`
   * `pty_close(session_id: String) -> Result<(), AppError>`
-  * Tauri Events: `pty-output://{session_id}`（`Vec<u8>` チャンク）/ `pty-exit://{session_id}`（ペイロードは `null`。1 セッションにつき最大 1 回のみ配信）
+  * `pty_spawn` に渡したセッション専用の Tauri Channel が `{type: "output", data: number[]}`（UTF-8 バイト列）または `{type: "exit"}`（最大 1 回）を配信する。チャンネルを起動前に登録するため、最初のプロンプトを受信できる。
 
 * **PTY イベントの購読**: イベントはメイン WebView へ直接配信し、再送は行わない。購読前にシェルが出力したプロンプトなどは受信できない場合がある。
 
@@ -325,8 +325,8 @@ pub struct LspServerConfig {
 
 | 状態 | 条件 | 期待される挙動 |
 | :---- | :---- | :---- |
-| `Running` | `pty_spawn` 成功（同時数上限 `MAX_PTY_SESSIONS = 16` 内） | 検証済み `worktree.path` を `cwd` としてシェル起動。読み取りスレッドが `pty-output://{id}` を配信。 |
-| `Closed` | `pty_close` 呼び出し、シェル自発終了、またはアプリ `RunEvent::Exit` | 子プロセスへ終了要求（`kill`）→ `wait` 回収 → マップから削除 → `AtomicBool` で排他制御し `pty-exit://{id}` を最大 1 回のみ通知。`pty_close` は未存在・終了済み `session_id` に対しても冪等に `Ok(())` を返す（一方、`pty_write` / `pty_resize` は `AppError::NotFound` を返す）。 |
+| `Running` | `pty_spawn` 成功（同時数上限 `MAX_PTY_SESSIONS = 16` 内） | 検証済み `worktree.path` を `cwd` としてシェル起動。読み取りスレッドが チャンネルで出力を配信。 |
+| `Closed` | `pty_close` 呼び出し、シェル自発終了、またはアプリ `RunEvent::Exit` | 子プロセスへ終了要求（`kill`）→ `wait` 回収 → マップから削除 → `AtomicBool` で排他制御し チャンネルで終了を最大 1 回のみ通知。`pty_close` は未存在・終了済み `session_id` に対しても冪等に `Ok(())` を返す（一方、`pty_write` / `pty_resize` は `AppError::NotFound` を返す）。 |
 
 ## 5. エラー方針・終了コード
 

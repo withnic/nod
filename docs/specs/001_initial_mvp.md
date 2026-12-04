@@ -5,7 +5,7 @@
 
 ## 1. プロジェクト骨格・アーキテクチャ規約
 
-- [x] `[自動テスト]` ルート `Cargo.toml` が Cargo workspace（`crates/nod-core`, `src-tauri`、`rust-version = "1.77.2"` 以上）として構成され、`src-tauri/Cargo.toml` に `[[bin]] name = "nod"` と `[lib] name = "nod_lib"`（`crate-type = ["rlib"]`）が設定され、`src-tauri/tests/architecture.rs` で `Cargo.toml`（`rust-version`・`[[bin]] name = "nod"`）、`tauri.conf.json`（`identifier`・`frontendDist: "../ui"`・`withGlobalTauri: true`・`connect-src` に `ipc:` / `http://ipc.localhost` を含む CSP・アイコン実在）、`capabilities/default.json`（`windows: ["main"]`、`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` のみ）が機械検証され、ビルド・テストできる
+- [x] `[自動テスト]` ルート `Cargo.toml` が Cargo workspace（`crates/nod-core`, `src-tauri`、`rust-version = "1.77.2"` 以上）として構成され、`src-tauri/Cargo.toml` に `[[bin]] name = "nod"` と `[lib] name = "nod_lib"`（`crate-type = ["rlib"]`）が設定され、`src-tauri/tests/architecture.rs` で `Cargo.toml`（`rust-version`・`[[bin]] name = "nod"`）、`tauri.conf.json`（`identifier`・`frontendDist: "../ui"`・`withGlobalTauri: true`・`connect-src` に `ipc:` / `http://ipc.localhost` を含む CSP・アイコン実在）、`capabilities/default.json`（`windows: ["main"]`、`core:window:default` のみ）が機械検証され、ビルド・テストできる
 - [x] `[自動テスト]` `crates/nod-core/clippy.toml` で `std::fs` 系（ワイルドカードでなく関数・型を個別列挙）, `std::process::Command`, `std::net` 系, `std::env::var`, `println!`, `SystemTime::now` 等の禁止ルールが設定され、`src-tauri/tests/architecture.rs` の必須エントリ検査および `cargo clippy --workspace --all-targets -- -D warnings` で検証される
 - [x] `[自動テスト]` Core 層に最小限の同期ポートトレイト（`Send + Sync`: `RepoGitPort`, `DiffGitPort`, `ViewedStore`, `WorktreeFsPort`, `SearchPort`, `EditorPort`, `Clock`）が定義され、機能間依存が `repo` → `diff` → `viewed` の一方向のみ（`diff` は `repo` を import しない）であり、業務ロジック（`resolve_worktree`・`viewed_count` 集計・Stale Reset・Range diff 組立・50 件フォールバック・`viewed` GC と更新の直列化）が `crates/nod-core/src/features/*/service.rs` の単体テストで検証されている
 - [ ] `[手動確認]` `src-tauri/src/app.rs` が Core サービスへ Infra 実装を注入する薄い DI 配線のみに留まり、業務判断が漏れ出していないこと
@@ -29,6 +29,9 @@
 
 ## 4. `viewed` 永続化・Stale Reset・GC
 
+- [x] Viewed のチェックと進捗はその場で更新し、ファイル一覧を再読み込みせずに保存する。保存に失敗した項目だけ元に戻し、エラーを表示する。
+- [x] Changed Files で開いているファイル名にフォーカスがあるとき、Enter で Viewed にする。全件 Viewed の場合は「All viewed」と表示し、worktree の進捗バーを太くして色を変える。
+
 - [x] `[自動テスト]` `viewed` 状態が OS 標準データディレクトリ配下の `<repo_root_sha256_16>.json` にアトミック永続化され（macOS / Windows / Linux XDG 対応）、`viewed=false` 時はエントリが削除される
 - [x] `[自動テスト]` `set_file_viewed` がスコープ別の `target_ref` 形式および 64 桁 hex の `content_hash` を検証し不正値は `AppError::InvalidInput`、不正な `path`（`..`・絶対パス・`.git` 配下等）は `AppError::PathOutOfBounds`、存在しない `worktree_id` は `AppError::NotFound` で拒否する
 - [x] `[自動テスト]` `content_hash` が `uncommitted` では作業ツリーのバイト列（symlink はリンク先パス文字列）、`commit` / `range` では `git show <to_sha>:<path>` の blob 生バイト列から算出される
@@ -45,13 +48,13 @@
 
 ## 6. 統合ターミナル（`portable-pty`）& Tauri IPC 層
 
-- [x] `[自動テスト]` `PtyManager` が検証済み `worktree.path` を `cwd` として OS 標準シェル（macOS `$SHELL`/`/bin/zsh`、Linux `$SHELL`/`/bin/sh`、Windows `pwsh.exe`/`powershell.exe` 判定は Infra で実施）を起動し、入出力エコー・同時セッション数上限（`MAX_PTY_SESSIONS = 16`）・`cols`/`rows` の `1..=1000` クランプ（`0→1`, `1001→1000`）とリサイズ・`write`/`resize` の未存在 `session_id` に対する `AppError::NotFound`・`close` の冪等性・`pty-exit` 最大 1 回発火・`close()` / `close_all()` 後のプロセス終了回収を単体テストで検証できる
-- [x] `[自動テスト]` Tauri v2 の全 13 個の IPC コマンド（`git_cmds.rs` は `spawn_blocking` で同期 `NodService` を呼び出し、`pty_cmds.rs` は `pty-output://{id}`, `pty-exit://{id}` を配信）が登録され、`src-tauri/tests/architecture.rs` で `lib.rs` の `generate_handler!` への全 13 コマンド登録、`tauri.conf.json`（`identifier`, `withGlobalTauri: true`, CSP）、および `capabilities/default.json`（`core:event:allow-listen`, `core:event:allow-unlisten`, `core:window:default` のみで余計な権限がないこと）が機械検証されている
+- [x] `[自動テスト]` `PtyManager` が検証済み `worktree.path` を `cwd` として OS 標準シェル（macOS `$SHELL`/`/bin/zsh`、Linux `$SHELL`/`/bin/sh`、Windows `pwsh.exe`/`powershell.exe` 判定は Infra で実施）を起動し、入出力エコー・同時セッション数上限（`MAX_PTY_SESSIONS = 16`）・`cols`/`rows` の `1..=1000` クランプ（`0→1`, `1001→1000`）とリサイズ・`write`/`resize` の未存在 `session_id` に対する `AppError::NotFound`・`close` の冪等性・終了通知が最大 1 回・`close()` / `close_all()` 後のプロセス終了回収を単体テストで検証できる
+- [x] `[自動テスト]` Tauri v2 の全 13 個の IPC コマンド（`git_cmds.rs` は `spawn_blocking` で同期 `NodService` を呼び出し、`pty_cmds.rs` は起動時に渡した Tauri Channel で出力と終了を配信）が登録され、`src-tauri/tests/architecture.rs` で `lib.rs` の `generate_handler!` への全 13 コマンド登録、`tauri.conf.json`（`identifier`, `withGlobalTauri: true`, CSP）、および `capabilities/default.json`（`core:window:default` のみで余計な権限がないこと）が機械検証されている
 - [ ] `[手動確認]` 実アプリ終了時（ウィンドウクローズ / `RunEvent::Exit` フック）に起動中の全 PTY 子プロセスが残留せず終了すること
 
 ## 7. WebView フロントエンド（`ui/`）・CLI 起動・E2E 検証
 
-- [ ] `[手動確認]` `ui/`（`index.html`, `app.js`, `style.css`）が Node.js ビルド不要の Vanilla JS + CSS + HTML でデスクトップウィンドウ上に描画され、Worktree スイッチャー（dirty 件数・viewed 進捗バー・`Alt+1..9` 切替）、スコープ＆コミットセレクタ、ファイルツリー＆`viewed` チェック管理、Unified / Split 差分ビューア（キーワードハイライト付）、検索モーダル（`Ctrl/Cmd+P`, `Ctrl/Cmd+Shift+F`）、外部エディタ起動ボタン、軽量統合ターミナル（複数タブ・開閉/高さリサイズ・基本 ANSI カラー・IME 確定文字列と Enter の順序・重複なし）が正常に動作する
+- [ ] `[手動確認]` `ui/`（`index.html`, `app.js`, `style.css`）が Node.js ビルド不要の Vanilla JS + CSS + HTML でデスクトップウィンドウ上に描画され、Worktree スイッチャー（dirty 件数・viewed 進捗バー・`Alt+1..9` 切替）、スコープ＆コミットセレクタ、ファイルツリー＆`viewed` チェック管理、Unified / Split 差分ビューア（キーワードハイライト付）、検索モーダル（`Ctrl/Cmd+P`, `Ctrl/Cmd+Shift+F`）、外部エディタ起動ボタン、統合ターミナル（複数タブ・タブ名変更・タブと背景の色分け・開閉/高さリサイズ・ANSI 制御・IME 確定文字列と Enter の順序・重複なし）が正常に動作する
 - [x] `[自動テスト]` `nod [path]` CLI エントリーポイントの引数パース・パス検証・終了コード（`0` / `1` / `2`）判定が単体テストで検証されている
 - [ ] `[手動確認]` Windows 環境でリリースビルド（GUI サブシステム）時の `--help` / stderr 挙動を確認し、注意事項が `README.md` に記載されている
 - [x] `[自動テスト]` 実 `.bare` + 複数 worktree フィクスチャ上で一連のワークフロー（worktree 検出 → Uncommitted diff → `viewed` 登録 → 再編集後 Stale Reset → コミット履歴・範囲 diff → worktree 検索 → 外部エディタ検証（モック注入）→ PTY 実行）が `e2e_workflow.rs` で通過する

@@ -1,9 +1,17 @@
 use std::sync::Arc;
 
 use nod_core::AppError;
-use tauri::{Emitter, State, WebviewWindow};
+use serde::Serialize;
+use tauri::{ipc::Channel, State};
 
 use crate::AppState;
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub(crate) enum PtyEvent {
+    Output(Vec<u8>),
+    Exit,
+}
 
 async fn call_pty<T: Send + 'static>(
     state: State<'_, Arc<AppState>>,
@@ -18,27 +26,23 @@ async fn call_pty<T: Send + 'static>(
 #[tauri::command]
 pub(crate) async fn pty_spawn(
     state: State<'_, Arc<AppState>>,
-    window: WebviewWindow,
+    events: Channel<PtyEvent>,
     worktree_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<String, AppError> {
     call_pty(state, move |state| {
         let cwd = state.service().terminal_cwd(&worktree_id)?;
-        let output_window = window.clone();
+        let output = events.clone();
         state.pty().spawn(
             &cwd,
             cols,
             rows,
-            move |id, data| {
-                let _ = output_window.emit_to(
-                    output_window.label(),
-                    &format!("pty-output://{id}"),
-                    data,
-                );
+            move |_, data| {
+                let _ = output.send(PtyEvent::Output(data));
             },
-            move |id| {
-                let _ = window.emit_to(window.label(), &format!("pty-exit://{id}"), ());
+            move |_| {
+                let _ = events.send(PtyEvent::Exit);
             },
         )
     })

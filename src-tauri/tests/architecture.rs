@@ -295,14 +295,10 @@ fn capabilities_grant_only_minimal_permissions() {
         })
         .collect();
     assert_eq!(actual.len(), perms.len(), "duplicate permissions");
-    let expected: BTreeSet<String> = [
-        "core:event:allow-listen",
-        "core:event:allow-unlisten",
-        "core:window:default",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    let expected: BTreeSet<String> = ["core:window:default"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     assert_eq!(actual, expected);
 }
 

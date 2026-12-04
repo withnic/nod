@@ -7,6 +7,7 @@
   --text: #e5ebf4;
   --muted: #a4afc0;
   --accent: #8adbc6;
+  --complete: #a7eb83;
   --add: #162d27;
   --remove: #351f28;
   --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
@@ -23,7 +24,7 @@ body {
   grid-template-rows: auto minmax(0, 1fr) auto;
 }
 button, select, input { font: inherit; color: inherit; }
-button, select, input[type="search"] {
+button, select, input:is([type="search"], [type="text"]) {
   border: 1px solid var(--line);
   background: var(--raised);
   border-radius: 5px;
@@ -69,6 +70,8 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .worktree { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 8px; text-align: left; }
 .worktree progress { grid-column: 1 / -1; width: 100%; height: 5px; }
 .worktree small { color: var(--muted); white-space: nowrap; }
+.worktree.review-complete progress { accent-color: var(--complete); height: 8px; }
+.worktree .review-complete, #changed-count.review-complete { color: var(--complete); font-weight: 700; }
 .worktree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scope { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 6px; padding: 8px; border-block: 1px solid var(--line); }
 .scope label:has(select) { grid-column: 1 / -1; display: grid; grid-template-columns: 3.5em minmax(0, 1fr); align-items: center; }
@@ -129,45 +132,26 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .terminal-bar { min-width: 0; padding: 0 8px 4px; }
 #terminal-new, .terminal-tab { flex: none; }
 #terminal-tabs { overflow-x: auto; }
-.terminal-tab > button:first-child { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-tab {
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--tab-background);
+}
+.terminal-tab:has([aria-pressed="true"]) { border-color: var(--tab-accent); }
+.terminal-tab > button,
+.terminal-tab > button[aria-pressed="true"] { border: 0; background: transparent; color: var(--tab-accent); }
+.terminal-tab > button:hover:not(:disabled) { background: #ffffff19; }
+.terminal-tab-title { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-tab-close { min-width: 30px; font-size: 16px; line-height: 1; }
 .terminal-body { min-height: 0; padding: 4px 8px; background: var(--canvas); }
 .terminal-body:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
-#terminal-content { position: relative; height: 100%; font: 13px/18px var(--mono); tab-size: 8; }
-#terminal-cell { position: absolute; visibility: hidden; white-space: pre; }
-#terminal-input {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  border: 0;
-  opacity: 0;
-}
-.terminal-output {
-  height: 100%;
-  overflow: auto;
-  scrollbar-gutter: stable;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.terminal-bold { font-weight: bold; }
-.terminal-fg-0 { color: #7d8590; }
-.terminal-fg-1 { color: #ff8585; }
-.terminal-fg-2 { color: #8ddb8c; }
-.terminal-fg-3 { color: #eac66e; }
-.terminal-fg-4 { color: #8aaeff; }
-.terminal-fg-5 { color: #dfa5f2; }
-.terminal-fg-6 { color: #70d9df; }
-.terminal-fg-7 { color: #f3f5f7; }
-.terminal-bg-0 { background-color: #000; }
-.terminal-bg-1 { background-color: #771e25; }
-.terminal-bg-2 { background-color: #205326; }
-.terminal-bg-3 { background-color: #64511b; }
-.terminal-bg-4 { background-color: #263d77; }
-.terminal-bg-5 { background-color: #65336d; }
-.terminal-bg-6 { background-color: #16545a; }
-.terminal-bg-7 { background-color: #686e76; }
+#terminal-content, .terminal-output, .terminal-output > .xterm { height: 100%; }
+.terminal-output { overflow: hidden; }
+#terminal-rename { width: min(360px, calc(100% - 40px)); }
+#terminal-rename-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+#terminal-rename-form h2 { width: 100%; }
+#terminal-title-input { width: calc(100% - 4em); }
 #terminal-status { min-height: 19px; padding-inline: 8px; color: var(--muted); font-size: 12px; }
 #terminal-status.error { color: #ffaca9; }
 #status { min-height: 24px; padding: 4px 12px; border-top: 1px solid var(--line); font-size: 12px; overflow-wrap: anywhere; }

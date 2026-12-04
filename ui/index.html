@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nod</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="vendor/xterm/xterm.css">
+  <script defer src="vendor/xterm/xterm.js"></script>
+  <script defer src="vendor/xterm/addon-fit.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -45,7 +48,7 @@
         <span id="changed-count"></span>
         <button id="mark-all" type="button" disabled>Mark all viewed</button>
       </div>
-      <div id="file-list" class="file-list"></div>
+      <div id="file-list" class="file-list" role="group" aria-label="File list" tabindex="0"></div>
     </aside>
     <main class="viewer">
       <header class="viewer-bar">
@@ -78,11 +81,7 @@
         <div id="terminal-tabs" role="group" aria-label="Terminal sessions"></div>
       </div>
       <div class="terminal-body">
-        <div id="terminal-content">
-          <span id="terminal-cell" aria-hidden="true">0000000000</span>
-          <textarea id="terminal-input" aria-label="Terminal input" rows="1"
-            autocapitalize="off" autocomplete="off" spellcheck="false" disabled></textarea>
-        </div>
+        <div id="terminal-content"></div>
       </div>
       <div id="terminal-status" role="status"></div>
     </section>
@@ -120,6 +119,15 @@
     </div>
     <p id="shortcut-status" role="status">Select a shortcut, then press a new key combination.</p>
     <button id="reset-shortcuts" type="button">Reset defaults</button>
+  </dialog>
+  <dialog id="terminal-rename" aria-labelledby="terminal-rename-title">
+    <form id="terminal-rename-form">
+      <h2 id="terminal-rename-title">Rename terminal</h2>
+      <label for="terminal-title-input">Title</label>
+      <input id="terminal-title-input" type="text" maxlength="80" required autofocus>
+      <button id="terminal-rename-cancel" type="button">Cancel</button>
+      <button type="submit">Save</button>
+    </form>
   </dialog>
 </body>
 </html>

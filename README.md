@@ -6,6 +6,8 @@ worktrees (`.bare` layouts and regular repositories).
 
 Built with Rust (Cargo workspace) + Tauri v2. The frontend (`ui/`) is plain
 Vanilla JS / CSS / HTML and needs no Node.js build.
+The terminal uses bundled xterm.js 6.0.0 and Fit Addon 0.11.0. Their licenses are
+in `ui/vendor/xterm/`.
 
 Review uncommitted changes, individual commits, and commit ranges in one window.
 Track reviewed files, search across worktrees, open files in an external editor,
@@ -104,6 +106,8 @@ error.
 | `Ctrl/Cmd+P` | Open file-name search. |
 | `Ctrl/Cmd+Shift+F` | Open file-content search. |
 | `Alt+←` / `Alt+→` | Go back / forward in file history. Change these keys in **Shortcuts**. |
+| `Enter` on the open file in **Changed Files** | Mark the file viewed. |
+| `↑` / `↓` in the file list | Open the previous or next visible file. |
 | `Escape` | Dismiss the search dialog. |
 | `↑/↓` on the terminal divider | Increase or decrease the terminal height. |
 | `Enter`, `Backspace`, arrow keys in the terminal | Send input to the active shell. |
@@ -120,7 +124,9 @@ error.
    Try both search shortcuts, current and all-worktree searches, and opening a
    result in an installed Code, Cursor, or Zed editor.
 2. **Terminal UI.** Use **Terminal** to show and hide the pane, drag its
-   divider, and open multiple **New tab** sessions. Run `pwd` (PowerShell
+   divider, and open multiple **New tab** sessions. Rename a tab with **✎**
+   and verify that its title, close button, and terminal background share a color.
+   Run `pwd` (PowerShell
    also accepts `pwd`) before and after switching worktrees and creating a
    new tab. Check that existing tabs retain their shells and transcripts. In
    a POSIX shell, use `printf '\033[1;32m日本語\033[0m\n'` to check UTF-8

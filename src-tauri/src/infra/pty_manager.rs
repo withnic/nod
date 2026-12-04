@@ -169,6 +169,7 @@ impl PtyManager {
 
         let mut command = self.shell.clone();
         command.cwd(cwd);
+        command.env("TERM", "xterm-256color");
         let child = pair
             .slave
             .spawn_command(command)
@@ -358,9 +359,29 @@ mod tests {
         } else {
             b"read line < marker.txt; echo \"$line\"\n".as_slice()
         };
-        manager.write(&id, read_marker).unwrap();
         let deadline = Instant::now() + TIMEOUT;
         let mut output = Vec::new();
+        if cfg!(windows) {
+            // This test owns the rendering side of ConPTY, so it must
+            // answer cursor reports before sending a command to PowerShell.
+            let mut scanned = 0;
+            while !output.windows(3).any(|part| part == b"PS ") {
+                output.extend(
+                    chunks
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .expect("PowerShell startup output"),
+                );
+                while let Some(offset) = output[scanned..]
+                    .windows(4)
+                    .position(|part| part == b"\x1b[6n")
+                {
+                    manager.write(&id, b"\x1b[1;1R").unwrap();
+                    scanned += offset + 4;
+                }
+                scanned = scanned.max(output.len().saturating_sub(3));
+            }
+        }
+        manager.write(&id, read_marker).unwrap();
         while !output
             .windows(b"nod_pty_ok".len())
             .any(|text| text == b"nod_pty_ok")

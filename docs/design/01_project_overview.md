@@ -29,11 +29,11 @@
 | | 差分ビューア & コミット選択 | `Uncommitted`（Staged / Unstaged / Untracked 統合）、`merge-base` からのコミット一覧、個別コミット／範囲指定 diff。Unified / Side-by-Side（Split）切替、キーワードハイライト、バイナリ安全スキップ、2MB 切り詰め。 |
 | | `viewed` 進捗管理 | worktree・スコープ・パス・`content_hash` に紐づくローカル JSON アトミック永続化。再編集時の Stale Reset、7 日経過エントリの GC。 |
 | | ファイル閲覧・高速検索 | 全ファイルツリー閲覧・全文プレビュー。`ignore` クレートによる並列ファイル名検索・コード全文検索（単一 worktree / 全 worktree 横断、大文字小文字区別、正規表現）。 |
-| | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従。フロントエンドは Vanilla JS 製の軽量ターミナル（基本 ANSI カラー・入出力・リサイズ・スクロール対応、外部依存なし）。 |
+| | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従。フロントエンドは同梱の xterm.js で端末を描画する。タブ名を変更でき、各タブのタイトル・閉じるボタン・端末背景を同系色で表示する。 |
 | | 外部エディタ起動 | 許可リスト制（`code` / `cursor` / `zed` の 3 種のみ）による検証済み絶対パスでの外部エディタ起動。 |
 | | 将来拡張予約 | `LspLocation` / `LspServerConfig` / `LspManager` トレイトの型定義予約のみ（実プロセス起動なし）。 |
 | | 対象環境 | macOS / Windows 11 / Linux（XDG 状態パス、`$SHELL` / `/bin/sh` フォールバック対応）。 |
-| **Out-of-Scope** | やらないこと | LSP サーバーの実起動（定義ジャンプ・ホバー・補完・リファクタリング）、ステップ実行デバッガ、GitHub PR API とのリモート同期、独自プラグイン／マーケットプレイス、Node.js ビルドツールチェーン依存、`xterm.js` の初期同梱（必要時に後日セルフホスト追加）。 |
+| **Out-of-Scope** | やらないこと | LSP サーバーの実起動（定義ジャンプ・ホバー・補完・リファクタリング）、ステップ実行デバッガ、GitHub PR API とのリモート同期、独自プラグイン／マーケットプレイス、Node.js ビルドツールチェーン依存。 |
 
 ## 4. 非機能要件・受け入れ基準
 
