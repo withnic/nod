@@ -44,9 +44,24 @@ See `docs/design/` for the full design.
 ## Build
 
 ```sh
-cargo build --release
+cargo build --release --features custom-protocol
 # binary: target/release/nod (nod.exe on Windows)
 ```
+
+### Windows x64 distribution
+
+Double-click `build-windows.cmd` in Explorer to build both files. The first
+build downloads a pinned Tauri CLI and NSIS tools into `target/`, so it
+requires internet access. Install the Rust MSVC toolchain and Microsoft C++
+Build Tools listed above before building.
+
+* Standalone app — `target/x86_64-pc-windows-msvc/release/nod.exe`
+* Installer — `target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe`
+
+The app embeds its UI and runs with Git on `PATH` and WebView2 Runtime.
+The installer downloads WebView2 if needed. Launch Nod from the Start menu
+or double-click the standalone app to choose a repository. From a terminal,
+you can still pass a repository path or launch from inside a repository.
 
 ## Test
 
@@ -124,7 +139,7 @@ error.
    the shells open, close the desktop window normally, and confirm from a
    separate terminal that none of those PIDs remain using `ps -p <PID>` or
    `Get-Process -Id <PID>`. Repeat with the terminal pane hidden during close.
-5. **Windows 11 release CLI.** Build with `cargo build --release` and run
+5. **Windows 11 release CLI.** Build with `cargo build --release --features custom-protocol` and run
    the following commands in PowerShell.
 
    ```powershell

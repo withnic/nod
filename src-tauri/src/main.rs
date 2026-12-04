@@ -51,11 +51,38 @@ fn exit_code(result: Result<(), CliError>) -> i32 {
 }
 
 fn run_cli() -> Result<(), CliError> {
-    match parse_args(std::env::args_os().skip(1))? {
+    let mut args = std::env::args_os().skip(1).peekable();
+    #[cfg(windows)]
+    let no_arguments = args.peek().is_none();
+    match parse_args(&mut args)? {
         Action::Help => println!("{USAGE}"),
         Action::Version => println!("nod {}", env!("CARGO_PKG_VERSION")),
         Action::Open(start) => {
-            let service = NodService::new(&start).map_err(CliError::Repository)?;
+            let service = NodService::new(&start);
+            #[cfg(windows)]
+            let service = match service {
+                Err(AppError::NotFound(_)) if no_arguments => {
+                    let Some(folder) = rfd::FileDialog::new()
+                        .set_title("Nod - Open a Git repository")
+                        .pick_folder()
+                    else {
+                        return Ok(());
+                    };
+                    NodService::new(&folder)
+                }
+                result => result,
+            };
+            #[cfg(windows)]
+            if let Err(err) = &service {
+                if no_arguments {
+                    rfd::MessageDialog::new()
+                        .set_title("Nod")
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_description(format!("Could not open a Git repository: {err}"))
+                        .show();
+                }
+            }
+            let service = service.map_err(CliError::Repository)?;
             nod_lib::run(service).map_err(|err| {
                 eprintln!("nod: failed to start: {err}");
                 CliError::Startup

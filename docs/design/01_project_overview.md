@@ -47,6 +47,8 @@
   * 統合ターミナルは起動時の `cwd` を検証済み `worktree.path` に固定し、セッション終了時およびアプリ終了時（`RunEvent::Exit`）に全子プロセスを確実に終了・回収する。
 * **配布・実行形態**:
   * Node.js / npm なしで `cargo build` によりビルド可能な Rust + Tauri v2 ネイティブバイナリ。
+  * Windows x64 では `build-windows.cmd` で、UI を埋め込んだ単体の `nod.exe` と NSIS セットアップを生成する。実行環境では Git と WebView2 Runtime を使う。
+  * Windows の引数なし起動でカレントディレクトリからリポジトリを見つけられない場合は、ネイティブのフォルダー選択を開く。
 * **完了条件（受け入れ基準）**:
   - [ ] Cargo workspace 構成（`crates/nod-core` + `src-tauri`）で `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべて通過する。
   - [ ] `crates/nod-core/clippy.toml` および `src-tauri/tests/architecture.rs` により 3 層アーキテクチャの依存方向が機械検査されている。
