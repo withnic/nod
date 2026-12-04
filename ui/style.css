@@ -114,6 +114,7 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .remove { background: var(--remove); }
 .keyword { color: #c4a5f5; }
 .match-line { background: #383b26; }
+.search-match { background: #c7fa67; color: #192400; border-radius: 2px; }
 #terminal-pane {
   grid-column: 1 / -1;
   min-width: 0;
@@ -188,6 +189,10 @@ dialog::backdrop { background: #05080bb8; }
 #search-results { max-height: 48vh; overflow: auto; }
 .search-hit { display: grid; width: 100%; gap: 3px; overflow-wrap: anywhere; }
 .search-hit small { color: var(--muted); font-family: var(--mono); white-space: pre-wrap; }
+#shortcuts { width: min(400px, calc(100% - 40px)); }
+.shortcut-settings { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; }
+#shortcut-status { color: var(--muted); }
+#shortcut-status.error { color: #ffaca9; }
 @media (max-width: 820px) {
   kbd { display: none; }
   .viewer-bar { flex-wrap: wrap; }

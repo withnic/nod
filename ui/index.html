@@ -15,6 +15,7 @@
       <button id="find-file" type="button">Find file <kbd>⌘/Ctrl P</kbd></button>
       <button id="find-text" type="button">Find in files <kbd>⌘/Ctrl ⇧ F</kbd></button>
       <button id="terminal-toggle" type="button" aria-expanded="false" aria-controls="terminal-pane">Terminal</button>
+      <button id="open-shortcuts" type="button">Shortcuts</button>
     </div>
   </header>
   <div class="workspace" id="workspace">
@@ -48,6 +49,10 @@
     </aside>
     <main class="viewer">
       <header class="viewer-bar">
+        <div class="segments" role="group" aria-label="File history">
+          <button id="history-back" type="button" aria-label="Back" disabled>←</button>
+          <button id="history-forward" type="button" aria-label="Forward" disabled>→</button>
+        </div>
         <div id="viewer-path">Review</div>
         <div class="toolbar">
           <div id="diff-modes" class="segments" role="group" aria-label="Diff layout" hidden>
@@ -101,6 +106,20 @@
     </form>
     <div id="search-status" role="status"></div>
     <div id="search-results"></div>
+  </dialog>
+  <dialog id="shortcuts" aria-labelledby="shortcuts-title">
+    <header class="section-bar">
+      <h2 id="shortcuts-title">History shortcuts</h2>
+      <button id="close-shortcuts" type="button">Done</button>
+    </header>
+    <div class="shortcut-settings">
+      <span>Go back</span>
+      <button id="bind-back" type="button" aria-label="Change Back shortcut"></button>
+      <span>Go forward</span>
+      <button id="bind-forward" type="button" aria-label="Change Forward shortcut"></button>
+    </div>
+    <p id="shortcut-status" role="status">Select a shortcut, then press a new key combination.</p>
+    <button id="reset-shortcuts" type="button">Reset defaults</button>
   </dialog>
 </body>
 </html>

@@ -144,6 +144,7 @@ pub struct SearchMatch {
     pub line: Option<usize>,     // mode == Grep の場合 1-based 行番号
     pub column: Option<usize>,   // mode == Grep の場合 1-based 列番号
     pub line_text: Option<String>, // mode == Grep の場合（最大 512 文字に UTF-8 境界で切り詰め）
+    pub match_ranges: Vec<[usize; 2]>, // パスまたは抜粋内の UTF-16 オフセット [開始, 終了)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

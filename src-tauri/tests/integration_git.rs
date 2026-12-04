@@ -393,6 +393,7 @@ fn browses_files_and_searches_one_or_all_worktrees() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].path, ".github/workflows/ci.yml");
     assert_eq!(results[0].line, None);
+    assert_eq!(results[0].match_ranges, vec![[18, 24]]);
     query.worktree_id = "all".to_owned();
     assert_eq!(service.search_worktrees(&query).unwrap().len(), 2);
     query.pattern = "Needle[0-9]{2}".to_owned();
@@ -404,6 +405,7 @@ fn browses_files_and_searches_one_or_all_worktrees() {
     let hidden = results.iter().find(|hit| hit.worktree_id == *id).unwrap();
     assert_eq!(hidden.path, ".github/workflows/ci.yml");
     assert_eq!((hidden.line, hidden.column), (Some(2), Some(1)));
+    assert_eq!(hidden.match_ranges, vec![[0, 8]]);
     let text = hidden.line_text.as_deref().unwrap();
     assert_eq!(text.chars().count(), 512);
     assert!(line.starts_with(text));

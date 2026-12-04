@@ -103,6 +103,7 @@ error.
 | `Alt+1` through `Alt+9` | Select one of the first nine worktrees. |
 | `Ctrl/Cmd+P` | Open file-name search. |
 | `Ctrl/Cmd+Shift+F` | Open file-content search. |
+| `Alt+←` / `Alt+→` | Go back / forward in file history. Change these keys in **Shortcuts**. |
 | `Escape` | Dismiss the search dialog. |
 | `↑/↓` on the terminal divider | Increase or decrease the terminal height. |
 | `Enter`, `Backspace`, arrow keys in the terminal | Send input to the active shell. |

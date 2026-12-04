@@ -11,6 +11,8 @@ const state = {
   changes: [],
   selection: null,
   document: null,
+  history: [],
+  historyIndex: -1,
   commitRequest: 0,
   listRequest: 0,
   viewRequest: 0,
@@ -76,6 +78,7 @@ async function refreshRepository(reload = false) {
     $("repo-path").textContent = repo.root_dir;
     $("repo-path").title = repo.root_dir;
     state.worktrees = repo.worktrees;
+    updateHistoryButtons();
     const selected = state.worktrees.find(tree => tree.id === state.worktree?.id);
     if (!selected) {
       selectWorktree(state.worktrees[0]?.id);
@@ -86,7 +89,7 @@ async function refreshRepository(reload = false) {
         const selection = state.selection;
         void loadCommits(selected);
         void loadFiles();
-        if (selection) void openFile(selection.kind, selection.path, selection.line);
+        if (selection) void openFile(selection.kind, selection.path, selection.search, false);
       }
     }
     if (reload) status(state.worktree ? "" : "No worktrees found.");
@@ -95,15 +98,14 @@ async function refreshRepository(reload = false) {
   }
 }
 
-function selectWorktree(id) {
+function selectWorktree(id, scopeArgs = null) {
   const previousId = state.worktree?.id;
   state.worktree = state.worktrees.find(tree => tree.id === id) ?? null;
   state.commits = null;
   ++state.commitRequest;
-  populateRefs();
-  $("scope").value = "uncommitted";
-  $("scope").disabled = !state.worktree;
-  updateScopeControls();
+  $("base-ref").replaceChildren();
+  $("target-ref").replaceChildren();
+  restoreScope(scopeArgs);
   renderWorktrees();
   clearViewer();
   void loadFiles();
@@ -125,19 +127,19 @@ async function loadCommits(worktree) {
     if ($("scope").value !== "uncommitted") {
       const previous = state.selection;
       void loadFiles();
-      if (previous?.kind === "diff") void openFile("diff", previous.path);
+      if (previous?.kind === "diff") void openFile("diff", previous.path, null, false);
     }
   } catch (error) {
     if (request === state.commitRequest) status(errorMessage(error), true);
   }
 }
 
-function populateRefs() {
+function populateRefs(scopeArgs = null) {
   const commits = state.commits ?? [];
   const target = $("target-ref");
   const base = $("base-ref");
-  const previousTarget = target.value;
-  const previousBase = base.value;
+  const previousTarget = scopeArgs ? scopeArgs.targetRef : target.value;
+  const previousBase = scopeArgs ? scopeArgs.baseRef : base.value;
   const label = commit => `${commit.short_sha} · ${commit.subject}`;
   const mergeBase = state.worktree?.base_commit_sha;
   const baseOptions = mergeBase
@@ -145,12 +147,21 @@ function populateRefs() {
     : [];
   baseOptions.push(...commits.filter(commit => commit.sha !== mergeBase)
     .map(commit => option(label(commit), commit.sha)));
+  const targetOptions = commits.map(commit => option(label(commit), commit.sha));
+  for (const [options, ref] of [[baseOptions, previousBase], [targetOptions, previousTarget]]) {
+    if (ref && !options.some(item => item.value === ref)) options.push(option(ref.slice(0, 7), ref));
+  }
   base.replaceChildren(...baseOptions);
-  target.replaceChildren(...commits.map(commit => option(label(commit), commit.sha)));
-  if (baseOptions.some(item => item.value === previousBase)) base.value = previousBase;
-  target.value = commits.some(commit => commit.sha === previousTarget)
-    ? previousTarget
-    : commits.at(-1)?.sha ?? "";
+  target.replaceChildren(...targetOptions);
+  if (previousBase) base.value = previousBase;
+  target.value = previousTarget || commits.at(-1)?.sha || "";
+}
+
+function restoreScope(args) {
+  $("scope").value = args?.scope ?? "uncommitted";
+  $("scope").disabled = !state.worktree;
+  populateRefs(args);
+  updateScopeControls();
 }
 
 function updateScopeControls() {
@@ -326,12 +337,47 @@ function clearViewer() {
   updateFileSelection();
 }
 
-async function openFile(kind, path, line = null) {
+function updateHistoryButtons() {
+  const available = location => state.worktrees.some(tree => tree.id === location.args.worktreeId);
+  $("history-back").disabled = !state.history.slice(0, Math.max(0, state.historyIndex)).some(available);
+  $("history-forward").disabled = !state.history.slice(state.historyIndex + 1).some(available);
+}
+
+function rememberFile(location) {
+  const previous = state.history[state.historyIndex];
+  if (JSON.stringify(previous) === JSON.stringify(location)) return;
+  state.history.splice(state.historyIndex + 1);
+  state.history.push(location);
+  if (state.history.length > 100) state.history.shift();
+  state.historyIndex = state.history.length - 1;
+  updateHistoryButtons();
+}
+
+function navigateHistory(direction) {
+  for (let index = state.historyIndex + direction; index >= 0 && index < state.history.length; index += direction) {
+    const location = state.history[index];
+    const { worktreeId } = location.args;
+    if (!state.worktrees.some(tree => tree.id === worktreeId)) continue;
+    state.historyIndex = index;
+    updateHistoryButtons();
+    if (state.worktree?.id !== worktreeId) {
+      selectWorktree(worktreeId, location.args);
+    } else if (location.kind === "diff") {
+      restoreScope(location.args);
+      if (state.tab === "changed") void loadFiles();
+    }
+    void openFile(location.kind, location.path, location.search, false);
+    return;
+  }
+}
+
+async function openFile(kind, path, search = null, record = true) {
   const args = kind === "diff" ? diffArgs() : { worktreeId: state.worktree?.id };
   if (!args?.worktreeId) return;
   const request = ++state.viewRequest;
   const listRequest = state.listRequest;
-  state.selection = { kind, path, line };
+  state.selection = { kind, path, search };
+  if (record) rememberFile({ kind, path, search, args });
   state.document = null;
   renderViewer();
   updateFileSelection();
@@ -373,6 +419,15 @@ function code(text, style = "", highlight = true) {
   }
   cell.append(text.slice(offset));
   return cell;
+}
+
+function appendSearchHighlights(node, text, ranges) {
+  let offset = 0;
+  for (const [start, end] of ranges) {
+    node.append(text.slice(offset, start), element("mark", text.slice(start, end), "search-match"));
+    offset = end;
+  }
+  node.append(text.slice(offset));
 }
 
 function lines(text) {
@@ -495,8 +550,11 @@ function renderViewer() {
   } else {
     lines(result.content).forEach((text, index) => {
       const number = index + 1;
-      const matched = number === selection.line;
-      const cell = code(text, matched ? "match-line" : "", result.language !== "text");
+      const matched = number === selection.search?.line;
+      const ranges = matched && text.startsWith(selection.search.snippet)
+        ? selection.search.ranges : [];
+      const cell = code(ranges.length ? "" : text, matched ? "match-line" : "", result.language !== "text");
+      if (ranges.length) appendSearchHighlights(cell, text, ranges);
       grid.append(gutter(number), cell);
       if (matched) matchLine = cell;
     });
@@ -563,10 +621,20 @@ async function search(event) {
       const hit = button(null, () => {
         $("search").close();
         if (state.worktree?.id !== match.worktree_id) selectWorktree(match.worktree_id);
-        void openFile("file", match.path, match.line);
+        const search = match.line == null ? null : {
+          line: match.line, snippet: match.line_text, ranges: match.match_ranges,
+        };
+        void openFile("file", match.path, search);
       }, "search-hit");
-      hit.append(element("span", `${match.worktree_name} / ${match.path}${line}`));
-      if (match.line_text != null) hit.append(element("small", match.line_text));
+      const label = element("span", `${match.worktree_name} / `);
+      appendSearchHighlights(label, match.path, query.mode === "file" ? match.match_ranges : []);
+      label.append(line);
+      hit.append(label);
+      if (match.line_text != null) {
+        const snippet = element("small");
+        appendSearchHighlights(snippet, match.line_text, match.match_ranges);
+        hit.append(snippet);
+      }
       return hit;
     }));
   } catch (error) {
@@ -939,6 +1007,105 @@ function setupTerminalPane() {
   });
 }
 
+function setupHistoryShortcuts() {
+  const defaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
+  const storageKey = "nod.historyShortcuts";
+  const dialog = $("shortcuts");
+  const feedback = $("shortcut-status");
+  const instructions = "Select a shortcut, then press a new key combination.";
+  let shortcuts = { ...defaults };
+  let recording = null;
+
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (typeof saved?.back === "string" && typeof saved?.forward === "string") shortcuts = saved;
+  } catch {
+    // Storage may be unavailable. Keep the defaults for this window.
+  }
+
+  function render() {
+    for (const direction of ["back", "forward"]) {
+      const label = shortcuts[direction].replace(/Arrow(Left|Right)/, (_, key) => key === "Left" ? "←" : "→")
+        .replace(/(Key|Digit)([A-Z0-9])$/, "$2");
+      const action = direction === "back" ? "Back" : "Forward";
+      const control = $(`history-${direction}`);
+      control.title = `${action} (${label})`;
+      control.setAttribute("aria-keyshortcuts", shortcuts[direction].replace(/(Key|Digit)([A-Z0-9])$/, "$2"));
+      $(`bind-${direction}`).textContent = recording === direction ? "Press keys…" : label;
+    }
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(shortcuts));
+      status(instructions, false, feedback);
+    } catch {
+      status("Shortcut updated for this window. Settings could not be saved.", true, feedback);
+    }
+    render();
+  }
+
+  $("open-shortcuts").addEventListener("click", () => dialog.showModal());
+  $("close-shortcuts").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    recording = null;
+    status(instructions, false, feedback);
+    render();
+  });
+  $("reset-shortcuts").addEventListener("click", () => {
+    shortcuts = { ...defaults };
+    recording = null;
+    save();
+  });
+  for (const [direction, step] of [["back", -1], ["forward", 1]]) {
+    $(`history-${direction}`).addEventListener("click", () => navigateHistory(step));
+    $(`bind-${direction}`).addEventListener("click", () => {
+      recording = direction;
+      status("Press a key with Ctrl, Alt or Meta. Esc cancels.", false, feedback);
+      render();
+    });
+  }
+
+  render();
+  return event => {
+    if (event.isComposing || event.repeat) return false;
+    const { ctrlKey, altKey, metaKey, shiftKey, code } = event;
+    const combo = [
+      ctrlKey && "Control", altKey && "Alt", shiftKey && "Shift", metaKey && "Meta", code,
+    ].filter(Boolean).join("+");
+    if (dialog.open) {
+      if (!recording || code === "Tab") return true;
+      event.preventDefault();
+      if (code === "Escape") {
+        recording = null;
+        status(instructions, false, feedback);
+        render();
+      } else if (/^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|F([1-9]|1[0-2]))$/.test(code)
+        && (ctrlKey || altKey || metaKey)) {
+        const searchConflict = (ctrlKey || metaKey) && !altKey
+          && ((!shiftKey && code === "KeyP") || (shiftKey && code === "KeyF"));
+        const worktreeConflict = altKey && !ctrlKey && !metaKey && !shiftKey && /^Digit[1-9]$/.test(code);
+        const other = recording === "back" ? "forward" : "back";
+        if (searchConflict || worktreeConflict || shortcuts[other] === combo) {
+          status("That shortcut is already in use. Press a different combination.", true, feedback);
+        } else {
+          shortcuts[recording] = combo;
+          recording = null;
+          save();
+        }
+      }
+      return true;
+    }
+
+    if ($("search").open || event.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
+    const step = combo === shortcuts.back ? -1 : combo === shortcuts.forward ? 1 : 0;
+    if (!step) return false;
+    event.preventDefault();
+    navigateHistory(step);
+    return true;
+  };
+}
+
 function setup() {
   setupTerminalPane();
   if (!invoke) {
@@ -978,7 +1145,9 @@ function setup() {
     if (!$("search").open) ++state.searchRequest;
   });
 
+  const handleHistoryShortcut = setupHistoryShortcuts();
   window.addEventListener("keydown", event => {
+    if (handleHistoryShortcut(event)) return;
     const key = event.key.toLowerCase();
     const command = (event.ctrlKey || event.metaKey) && !event.altKey;
     if (command && ((!event.shiftKey && key === "p") || (event.shiftKey && key === "f"))) {

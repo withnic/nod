@@ -50,6 +50,8 @@ pub struct SearchMatch {
     pub column: Option<usize>,
     /// Matched line, at most 512 characters (grep only).
     pub line_text: Option<String>,
+    /// Half-open UTF-16 ranges in the file path or grep snippet.
+    pub match_ranges: Vec<[usize; 2]>,
 }
 
 /// A worktree to search, already resolved by the caller (`RepoService`).
@@ -81,6 +83,26 @@ pub struct SearchHit {
     pub line: Option<usize>,
     pub column: Option<usize>,
     pub line_text: Option<String>,
+    pub match_ranges: Vec<[usize; 2]>,
+}
+
+impl SearchRequest {
+    /// Match against the full subject and clip highlights to its visible prefix.
+    pub fn match_ranges(&self, text: &str, visible_len: usize) -> Vec<[usize; 2]> {
+        let mut previous_end = 0;
+        let mut offset = 0;
+        self.matcher
+            .find_iter(text)
+            .take_while(|matched| matched.start() < visible_len)
+            .filter(|matched| !matched.is_empty())
+            .map(|matched| {
+                let start = offset + text[previous_end..matched.start()].encode_utf16().count();
+                previous_end = matched.end().min(visible_len);
+                offset = start + text[matched.start()..previous_end].encode_utf16().count();
+                [start, offset]
+            })
+            .collect()
+    }
 }
 
 /// Cuts `text` to at most [`MAX_LINE_TEXT_CHARS`] characters (always on a

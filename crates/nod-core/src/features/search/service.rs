@@ -43,6 +43,7 @@ impl SearchService {
                 line: hit.line,
                 column: hit.column,
                 line_text: hit.line_text.as_deref().map(truncate_line_text),
+                match_ranges: hit.match_ranges,
             }));
         }
         Ok(out)
@@ -117,9 +118,23 @@ mod tests {
                     line: (request.mode == SearchMode::Grep).then_some(i + 1),
                     column: (request.mode == SearchMode::Grep).then_some(1),
                     line_text: (request.mode == SearchMode::Grep).then(|| self.line_text.clone()),
+                    match_ranges: Vec::new(),
                 })
                 .collect())
         }
+    }
+
+    #[test]
+    fn highlights_use_utf16_offsets_and_match_before_snippet_truncation() {
+        let mut query = query("(?i:view)|tail$");
+        query.regex = true;
+        let request = validate_query(&query).unwrap();
+        let text = "😀View tail omitted";
+        assert_eq!(request.match_ranges(text, "😀Vi".len()), vec![[2, 4]]);
+        assert_eq!(
+            request.match_ranges(text, "😀View tail".len()),
+            vec![[2, 6]]
+        );
     }
 
     fn query(pattern: &str) -> SearchQuery {

@@ -157,6 +157,7 @@ fn walk_search(
             };
             let found = match request.mode {
                 SearchMode::File if request.matcher.is_match(&path) => vec![SearchHit {
+                    match_ranges: request.match_ranges(&path, path.len()),
                     path,
                     line: None,
                     column: None,
@@ -218,11 +219,13 @@ fn grep(worktree: &str, path: &str, request: &SearchRequest, limit: usize) -> Ve
         .enumerate()
         .filter_map(|(index, text)| {
             let matched = request.matcher.find(text)?;
+            let snippet = truncate_line_text(text);
             Some(SearchHit {
                 path: path.to_owned(),
                 line: Some(index + 1),
                 column: Some(text[..matched.start()].chars().count() + 1),
-                line_text: Some(truncate_line_text(text)),
+                match_ranges: request.match_ranges(text, snippet.len()),
+                line_text: Some(snippet),
             })
         })
         .take(limit)
