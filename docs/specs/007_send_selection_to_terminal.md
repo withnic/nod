@@ -14,7 +14,7 @@ nod でコードを読みながら、統合ターミナルで動かしている 
 * **行の選び方**: ファイル表示（All Files。仕様 009 以降は Worktree Files と、Project Files で開いた worktree の中のファイル。Project Files の worktree の外のファイルは対象外）と差分表示（Unified / Split）で、行番号のクリックで 1 行、Shift+クリックで範囲を選ぶ。テキストを選択している場合は、選択の最初と最後の行を範囲とする。Markdown の Preview・画像では使えない（Source 表示に切り替えれば使える）。
 * **送る操作**: 表示のツールバーの「Send to terminal」ボタンと、ショートカット（既定 `Ctrl/Cmd+Shift+L`。Shortcuts で変えられる）。
 * **送り先**: 統合ターミナルの今のタブ。タブがない・シェルが動いていないときは送らずに「Open a terminal tab first」と表示する。ターミナルのパネルが隠れているときは表示してからタブにフォーカスを移す。
-* **送る文字**: 既定は `src/infra/gh_runner.rs:120-145 `（1 行なら `:120`。末尾に空白 1 つ）。コミット・範囲のスコープでは `src/infra/gh_runner.rs:120-145 (at a1b2c3d) ` のようにコミットを添える。形は `settings.json` のテンプレートで変えられる。
+* **送る文字**: 既定は `src/infra/gh_runner.rs:120-145 `（1 行なら `:120`。末尾に空白 1 つ）。コミット・範囲のスコープでは `src/infra/gh_runner.rs:120-145 (at a1b2c3d) ` のようにコミットを添える。形は `settings.jsonc` のテンプレートで変えられる。
 * **パスの書き方**: 送り先のタブを開いた worktree と、表示中の worktree が同じなら worktree からの相対パス。違えば絶対パスにし、送ったあとに「Sent as an absolute path to a tab in <プロジェクト名: ブランチ名>」と短く表示する（止めたり確認を求めたりはしない）。
 
 ### Out-of-Scope
@@ -50,7 +50,7 @@ nod でコードを読みながら、統合ターミナルで動かしている 
 * **制御文字の拒否**: 組み立てた文字に制御文字（`U+0000`〜`U+001F`・`U+007F`〜`U+009F`。改行・タブ・ESC を含む）が 1 つでもあれば送らず、「This path contains control characters and cannot be sent」と表示する。ファイル名に改行を含むリポジトリで、送っただけでシェルのコマンドが実行されるのを防ぐため。
 * 送るときは xterm.js の `term.paste(text)` を使う。シェルやエージェントがブラケットペーストを有効にしていれば、1 回の貼り付けとして入る。
 
-### 3.3 `settings.json`
+### 3.3 `settings.jsonc`
 
 * `terminal.send_template: string` を足す（既定 `{path}:{lines}{at} `、欠けていれば既定値）。`{path}` を含まない・200 文字を超える・制御文字を含む場合は既定値に戻す（Core の `sanitized` で行う）。
 * ショートカットは仕様 008 の `settings.jsonc` の `shortcuts.send_to_terminal`（既定 `Mod+Shift+KeyL`、つまり `Ctrl/Cmd+Shift+L`）を使い、Shortcuts 画面で変えられる。本仕様は仕様 008 の実装後に入れる。
@@ -66,17 +66,17 @@ nod でコードを読みながら、統合ターミナルで動かしている 
 
 * 新しい IPC は足さない。送信は既存のターミナルの入力（`pty_write`）と同じ経路を通る。
 * 送るのは nod が表示しているパスと行番号だけで、Enter は送らない。制御文字を含むものは送らない。
-* `settings.json` は欠けた `terminal.send_template` を既定値で補うので、古いファイルもそのまま読める。
+* `settings.jsonc` は欠けた `terminal.send_template` を既定値で補うので、古いファイルもそのまま読める。
 
 ---
 
 ## 5. 受け入れ基準チェックリスト
 
-- [ ] `[自動テスト]` `settings.jsonc` の `terminal.send_template` の既定値・欠損補完・不正なテンプレート（`{path}` なし・長すぎる・制御文字）の既定値への戻しが単体テストで検証されている。
-- [ ] `[自動テスト]` `architecture.rs`（IPC の登録数が変わっていない・`ui/app.js` の `invoke` 名・生 HTML シンク禁止）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
+- [x] `[自動テスト]` `settings.jsonc` の `terminal.send_template` の既定値・欠損補完・不正なテンプレート（`{path}` なし・長すぎる・制御文字）の既定値への戻しが単体テストで検証されている。
+- [x] `[自動テスト]` `architecture.rs`（IPC の登録数が変わっていない・`ui/app.js` の `invoke` 名・生 HTML シンク禁止）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 - [ ] `[手動確認]` ファイル表示で行番号のクリック・Shift+クリック・テキストの選択から、`Ctrl/Cmd+Shift+L` とボタンで、今のタブの入力欄に `パス:行 ` が入り、Enter は送られない。Claude Code・Codex CLI を動かしているタブで、1 回の入力として入る。
 - [ ] `[手動確認]` 差分表示（`uncommitted` / `commit` / `range`、Unified / Split）で、§3.1 の表どおりの行番号と `(at <SHA>)` が入る。
 - [ ] `[手動確認]` 別のプロジェクトのタブに送ると絶対パスになり、短い表示が出る。同じ worktree のタブでは相対パスになる。
 - [ ] `[手動確認]` タブがないときは送らずに案内が出る。ターミナルを隠していると表示されてフォーカスが移る。
 - [ ] `[手動確認]` 改行を含むファイル名（Linux / macOS で作れる）を選ぶと送られずに案内が出る。
-- [ ] `[手動確認]` `settings.json` のテンプレートを `@{path}#L{start}-{end} ` などに変えて再読み込みすると、その形で入る。Shortcuts でショートカットを変えられる。
+- [ ] `[手動確認]` `settings.jsonc` のテンプレートを `@{path}#L{start}-{end} ` などに変えて再読み込みすると、その形で入る。Shortcuts でショートカットを変えられる。

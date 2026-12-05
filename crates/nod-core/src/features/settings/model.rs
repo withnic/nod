@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 pub struct AppSettings {
     pub version: u32,
     pub shortcuts: ShortcutSettings,
+    pub terminal: TerminalSettings,
     pub layout: LayoutSettings,
     pub github: GithubSettings,
 }
@@ -14,6 +15,7 @@ impl Default for AppSettings {
         Self {
             version: 1,
             shortcuts: ShortcutSettings::default(),
+            terminal: TerminalSettings::default(),
             layout: LayoutSettings::default(),
             github: GithubSettings::default(),
         }
@@ -82,6 +84,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             fill_defaults(&mut input, defaults);
         }
         let shortcuts = input.remove("shortcuts").unwrap_or_default();
+        let terminal = input.remove("terminal").unwrap_or_default();
         let defaults = ShortcutSettings::default();
         let binding = |name, default| match shortcuts.get(name) {
             Some(Value::String(value)) => value.clone(),
@@ -93,12 +96,34 @@ impl<'de> Deserialize<'de> for AppSettings {
             version: doc.version,
             layout: doc.layout,
             github: doc.github,
+            terminal: TerminalSettings {
+                send_template: terminal
+                    .get("send_template")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_SEND_TEMPLATE)
+                    .into(),
+            },
             shortcuts: ShortcutSettings {
                 back: binding("back", defaults.back),
                 forward: binding("forward", defaults.forward),
                 send_to_terminal: binding("send_to_terminal", defaults.send_to_terminal),
             },
         })
+    }
+}
+
+const DEFAULT_SEND_TEMPLATE: &str = "{path}:{lines}{at} ";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TerminalSettings {
+    pub send_template: String,
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            send_template: DEFAULT_SEND_TEMPLATE.into(),
+        }
     }
 }
 
@@ -273,6 +298,14 @@ impl Default for ProjectBarLayout {
 
 impl AppSettings {
     pub fn sanitized(mut self) -> Self {
+        let template = &mut self.terminal.send_template;
+        if !template.contains("{path}")
+            || template.chars().count() > 200
+            || template.chars().any(char::is_control)
+        {
+            *template = DEFAULT_SEND_TEMPLATE.into();
+        }
+
         let defaults = ShortcutSettings::default();
         for (binding, default) in [
             (&mut self.shortcuts.back, defaults.back),
@@ -315,6 +348,34 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_template_defaults_for_missing_and_invalid_values() {
+        let default = "{path}:{lines}{at} ";
+        assert_eq!(AppSettings::default().terminal.send_template, default);
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"terminal": {}}),
+            serde_json::json!({"terminal": {"send_template": false}}),
+            serde_json::json!({"terminal": {"send_template": "{lines}"}}),
+            serde_json::json!({"terminal": {"send_template": format!("{{path}}{}", "あ".repeat(195))}}),
+            serde_json::json!({"terminal": {"send_template": "{path}\n"}}),
+            serde_json::json!({"terminal": {"send_template": "{path}\u{009f}"}}),
+        ] {
+            let settings: AppSettings = serde_json::from_value(value).unwrap();
+            assert_eq!(settings.sanitized().terminal.send_template, default);
+        }
+        for template in [
+            "@{path}#L{start}-{end} ".into(),
+            format!("{{path}}{}", "あ".repeat(194)),
+        ] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "terminal": {"send_template": template}
+            }))
+            .unwrap();
+            assert_eq!(settings.sanitized().terminal.send_template, template);
+        }
+    }
 
     #[test]
     fn shortcut_defaults_and_invalid_bindings_are_independent() {

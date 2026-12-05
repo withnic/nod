@@ -84,6 +84,10 @@ pub struct DiffDetail {
     pub scope: DiffScopeType,
     /// `WORKTREE`, a 40 hex commit, or `<from_sha>..<to_sha>`.
     pub target_ref: String,
+    /// Commit underlying the before side, absent when diffing against an empty tree.
+    pub base_commit_sha: Option<String>,
+    /// Commit underlying the after side, absent when showing the working tree.
+    pub target_commit_sha: Option<String>,
     pub summary: DiffFileSummary,
     pub unified_diff: String,
     /// Split view / highlighting source (at most [`MAX_SPLIT_CONTENT_BYTES`]).

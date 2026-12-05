@@ -169,6 +169,69 @@ The PR range starts at the worktree's merge-base with your local tracking ref
 for the default branch. The diff can differ from GitHub's when the PR targets
 another branch or your local tracking ref is stale.
 
+## Send selected lines to the terminal
+
+Click a line number to select one line, Shift-click a second number to select a
+range, or drag across the code to select text. This works in the worktree file
+viewer, Markdown **Source**, and **Unified** and **Split** diffs.
+
+Click **Send to terminal** in the viewer toolbar or press **Ctrl/Cmd+Shift+L**.
+nod pastes the location into the active terminal tab and leaves it ready for
+you to add a prompt and press Enter. A hidden terminal opens and receives focus.
+The default format is `src/main.rs:12 ` for one line or `src/main.rs:12-18 `
+for a range, including the trailing space. Historical diff lines include
+`(at a1b2c3d)`. A mixed selection uses the line numbers on the after side.
+
+The path is relative if you opened the tab in the displayed worktree. For a tab
+opened in a different worktree, nod pastes an absolute path and briefly shows
+the destination project and branch. When you ask an agent to read a file in
+another project, it may ask for permission to access that directory.
+For example, Claude Code can request access through `/add-dir`.
+
+To change the format, edit `terminal.send_template` in `settings.jsonc` and
+click **Reload settings.jsonc** in Settings. For example, add or update this
+entry to paste `@src/main.rs#L12-18 `.
+
+```jsonc
+"terminal": {
+  "send_template": "@{path}#L{start}-{end} "
+}
+```
+
+`{path}` is required. You can also use `{start}`, `{end}`, `{lines}` (one
+number or a range), and `{at}` (the commit suffix when applicable).
+Change the key binding in **Shortcuts** under **Send to terminal**.
+
+### Send to terminal manual checks
+
+1. Open a worktree file and a terminal tab from the same worktree. Select lines
+   by clicking a number, Shift-clicking a range, and dragging over code. Try
+   the toolbar button and Ctrl/Cmd+Shift+L. Check the highlight, relative path,
+   line or range, trailing space, and that the prompt remains unsubmitted.
+   Repeat with Claude Code and Codex CLI and check that each paste arrives as
+   a single input. In a Markdown file, try **Source** and **Preview** and
+   verify that sending is available in **Source**. Check that it is disabled
+   for an image.
+2. In both **Unified** and **Split**, select added, context, deletion-only, and
+   mixed ranges in each scope. Check the after-side numbers for added, context,
+   and mixed ranges. Expect no SHA in **Uncommitted**, the selected commit SHA
+   in **Commit**, and the `To` SHA in **Range**. For deletion-only ranges, check
+   the before-side numbers with the seven-character SHA of HEAD, the selected
+   commit's first parent, or `From`, respectively.
+3. Keep a tab open in a different worktree or project, return to the source
+   file, and send again. Check the absolute path and the brief notice naming
+   the destination project and branch. Send to the original worktree tab
+   again and confirm the path is relative.
+4. Send with all tabs closed and again after the active shell exits. Check for
+   “Open a terminal tab first”. With a running tab, hide the terminal and send
+   again. Check that the pane opens and the tab receives focus.
+5. On Linux or macOS, create a text file with a newline in its name in a test
+   worktree. Open the file, select a line, and send it. Check that the control
+   character notice appears and the terminal input stays unchanged.
+6. Set `terminal.send_template` to `@{path}#L{start}-{end} `, reload Settings
+   and send a range. Check that the custom format is pasted. Change the binding
+   in **Shortcuts** and check that the new keys send the selection.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -177,6 +240,7 @@ another branch or your local tracking ref is stale.
 | `Ctrl/Cmd+P` | Open file-name search. |
 | `Ctrl/Cmd+Shift+F` | Open file-content search. |
 | `Alt+←` / `Alt+→` | Go back / forward in file history. Change these keys in **Shortcuts**. |
+| `Ctrl/Cmd+Shift+L` | Paste the selected line location into the active terminal tab. |
 | `Enter` on the open file in **Changed Files** | Mark the file viewed. |
 | `↑` / `↓` in the file list | Open the previous or next visible file. |
 | `Escape` | Dismiss the search dialog. |
@@ -295,9 +359,9 @@ filters and an **Include test files** checkbox.
 | Linux | `$XDG_CONFIG_HOME/nod/` (default `~/.config/nod/`) | `$XDG_DATA_HOME/nod/` (default `~/.local/share/nod/`) |
 
 `settings.jsonc` accepts `//` and `/* … */` comments and trailing commas.
-Settings and Shortcuts preserve comments and field order when saving. Back
-and Forward are stored under `shortcuts`. Use `Mod` for Ctrl on Windows and
-Linux and Cmd on macOS.
+Settings and Shortcuts preserve comments and field order when saving. Back,
+Forward, and Send to terminal are stored under `shortcuts`. Use `Mod` for
+Ctrl on Windows and Linux and Cmd on macOS.
 
 On the first launch after upgrading, nod converts the old `settings.json` to
 `settings.jsonc` and keeps the original as `settings.json.bak`. It moves the

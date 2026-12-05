@@ -280,6 +280,10 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .remove { background: var(--remove); }
 .keyword { color: #c4a5f5; }
 .match-line { background: #383b26; }
+.line-number[data-line-index] { cursor: pointer; }
+.line-number[data-line-index]:hover { color: var(--text); }
+.code.selected-line { background-image: linear-gradient(#78baff25, #78baff25); }
+.line-number.selected-line { color: var(--text); background: #29445c; }
 .search-match { background: #c7fa67; color: #192400; border-radius: 2px; }
 .annotated, .markdown-preview { --blame-width: 32ch; }
 .code-grid.file.annotated { grid-template-columns: var(--blame-width) 7ch minmax(0, 1fr); }

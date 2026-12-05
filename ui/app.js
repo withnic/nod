@@ -2,6 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const invoke = window.__TAURI__?.core.invoke;
+const defaultSendTemplate = "{path}:{lines}{at} ";
 const state = {
   projects: [],
   project: null,
@@ -14,6 +15,10 @@ const state = {
   changes: [],
   selection: null,
   document: null,
+  viewerLines: [],
+  gutterSelection: null,
+  highlightedLines: [],
+  sendTemplate: defaultSendTemplate,
   history: [],
   historyIndex: -1,
   commitRequest: 0,
@@ -916,7 +921,10 @@ async function openFile(kind, path, search = null, record = true) {
   if (!args?.worktreeId) return;
   const request = ++state.viewRequest;
   const listRequest = state.listRequest;
-  const selection = { kind, path, search, args, blame: null, blamePending: false, blameError: null };
+  const selection = {
+    kind, path, search, args, worktreePath: state.worktree.path,
+    blame: null, blamePending: false, blameError: null,
+  };
   state.selection = selection;
   if (record) rememberFile({ kind, path, search, args });
   state.document = null;
@@ -1014,8 +1022,148 @@ function lines(text) {
   return result;
 }
 
-function gutter(number) {
-  return element("span", number, "line-number");
+function appendViewerLine(grid, cell, { before = null, after = null, side = null } = {}) {
+  const numbers = side === "before" ? [before]
+    : side === "after" || grid.classList.contains("file") ? [after] : [before, after];
+  const gutters = numbers.map(number => {
+    const gutter = element("span", number, "line-number");
+    if (number !== null) {
+      if (before !== null) gutter.dataset.beforeLine = before;
+      if (after !== null) gutter.dataset.afterLine = after;
+      gutter.dataset.lineIndex = state.viewerLines.length;
+    }
+    return gutter;
+  });
+  if (before !== null || after !== null) state.viewerLines.push({ before, after, side, gutters, cell });
+  grid.append(...gutters, cell);
+}
+
+function selectedViewerLines() {
+  const { viewerLines, gutterSelection } = state;
+  const selection = document.getSelection();
+  const content = $("viewer-content");
+  if (viewerLines.length && selection?.rangeCount && !selection.isCollapsed
+      && content.contains(selection.anchorNode) && content.contains(selection.focusNode)) {
+    const range = selection.getRangeAt(0);
+    // The cells follow DOM order in both diff layouts. Find just the intersecting slice.
+    function boundary(precedesBoundary) {
+      let low = 0;
+      let high = viewerLines.length;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (precedesBoundary(viewerLines[middle].cell)) low = middle + 1;
+        else high = middle;
+      }
+      return low;
+    }
+    const first = boundary(cell => range.comparePoint(cell, cell.childNodes.length) < 0);
+    const limit = boundary(cell => range.comparePoint(cell, 0) <= 0);
+    const selected = viewerLines.slice(first, limit);
+    // A boundary in a nested syntax span may touch a cell without selecting its text.
+    function touchesText({ cell }) {
+      if (!cell.textContent) return true;
+      const overlap = range.cloneRange();
+      if (range.comparePoint(cell, 0) === 0) overlap.setStart(cell, 0);
+      const end = cell.childNodes.length;
+      if (range.comparePoint(cell, end) === 0) overlap.setEnd(cell, end);
+      return overlap.toString().length > 0;
+    }
+    if (selected.length && !touchesText(selected[0])) selected.shift();
+    if (selected.length && !touchesText(selected.at(-1))) selected.pop();
+    return selected;
+  }
+  if (!gutterSelection) return [];
+  const { anchor, end } = gutterSelection;
+  const selected = viewerLines.slice(Math.min(anchor, end), Math.max(anchor, end) + 1);
+  const side = viewerLines[anchor].side;
+  return side && side === viewerLines[end].side ? selected.filter(line => line.side === side) : selected;
+}
+
+function lineLocation(path, diff, selected) {
+  let beforeStart = Infinity;
+  let beforeEnd = 0;
+  let afterStart = Infinity;
+  let afterEnd = 0;
+  for (const { before, after } of selected) {
+    if (before !== null) {
+      beforeStart = Math.min(beforeStart, before);
+      beforeEnd = Math.max(beforeEnd, before);
+    }
+    if (after !== null) {
+      afterStart = Math.min(afterStart, after);
+      afterEnd = Math.max(afterEnd, after);
+    }
+  }
+  if (afterEnd) return { path, start: afterStart, end: afterEnd, sha: diff?.target_commit_sha };
+  if (beforeEnd && diff?.base_commit_sha) {
+    return { path: diff.summary.old_path ?? path, start: beforeStart, end: beforeEnd, sha: diff.base_commit_sha };
+  }
+  return null;
+}
+
+function formatTerminalLocation({ path, start, end, sha }, worktreePath, tabPath, template) {
+  const absolute = worktreePath !== tabPath;
+  const fields = {
+    path: absolute ? worktreePath.replace(/\/$/, "") + "/" + path : path,
+    start,
+    end,
+    lines: start === end ? start : `${start}-${end}`,
+    at: sha ? ` (at ${sha.slice(0, 7)})` : "",
+  };
+  const text = template.replace(/\{(path|start|end|lines|at)\}/g, (_, field) => fields[field]);
+  return { absolute, text: /[\u0000-\u001f\u007f-\u009f]/.test(text) ? null : text };
+}
+
+function currentLineLocation(selected = selectedViewerLines()) {
+  const { selection, document: result } = state;
+  if (!selection?.worktreePath || !result) return null;
+  return lineLocation(selection.path, selection.kind === "diff" ? result : null, selected);
+}
+
+function updateLineSelection() {
+  const selected = selectedViewerLines();
+  const next = new Set(selected);
+  function highlight(line, on) {
+    line.cell.classList.toggle("selected-line", on);
+    for (const gutter of line.gutters) gutter.classList.toggle("selected-line", on);
+  }
+  for (const line of state.highlightedLines) {
+    if (!next.has(line)) highlight(line, false);
+  }
+  for (const line of selected) highlight(line, true);
+  state.highlightedLines = selected;
+  $("send-to-terminal").disabled = !currentLineLocation(selected);
+}
+
+function setupViewerSelection(sendLocation) {
+  const content = $("viewer-content");
+  const send = $("send-to-terminal");
+  document.addEventListener("selectionchange", updateLineSelection);
+  content.addEventListener("mousedown", event => {
+    if (event.button !== 0) return;
+    if (event.target.closest("[data-line-index]")) {
+      event.preventDefault();
+    } else if (state.gutterSelection) {
+      state.gutterSelection = null;
+      updateLineSelection();
+    }
+  });
+  content.addEventListener("click", event => {
+    const gutter = event.target.closest("[data-line-index]");
+    if (!gutter) return;
+    document.getSelection()?.removeAllRanges();
+    content.focus({ preventScroll: true });
+    const end = Number(gutter.dataset.lineIndex);
+    const anchor = event.shiftKey ? state.gutterSelection?.anchor ?? end : end;
+    state.gutterSelection = { anchor, end };
+    updateLineSelection();
+  });
+  // Preserve the viewer's native text selection while clicking the toolbar.
+  send.addEventListener("mousedown", event => event.preventDefault());
+  send.addEventListener("click", () => {
+    const location = currentLineLocation();
+    if (location) sendLocation(location, state.selection.worktreePath);
+  });
 }
 
 function renderPatch(grid, patch, split, blame) {
@@ -1030,8 +1178,10 @@ function renderPatch(grid, patch, split, blame) {
     grid.append(element("span", "Before", "split-heading"), element("span", "After", "split-heading split-after"));
   }
   function splitCell(entry, style, after = false) {
-    if (after && blame) grid.append(blameGutter(blame.get(entry?.number)));
-    grid.append(gutter(entry?.number), code(entry?.text ?? "", entry ? style : ""));
+    if (after && blame) grid.append(blameGutter(blame.get(entry?.after)));
+    appendViewerLine(grid, code(entry?.text ?? "", entry ? style : ""), {
+      ...entry, side: after ? "after" : "before",
+    });
   }
   function flushSplit() {
     for (let index = 0; index < Math.max(deletions.length, additions.length); index++) {
@@ -1058,15 +1208,15 @@ function renderPatch(grid, patch, split, blame) {
       const text = line.slice(1);
       if (!split) {
         if (blame) grid.append(blameGutter(blame.get(after)));
-        grid.append(gutter(before), gutter(after), code(line, prefix === "+" ? "add" : prefix === "-" ? "remove" : ""));
+        appendViewerLine(grid, code(line, prefix === "+" ? "add" : prefix === "-" ? "remove" : ""), { before, after });
       } else if (prefix === "-") {
-        deletions.push({ number: before, text });
+        deletions.push({ before, text });
       } else if (prefix === "+") {
-        additions.push({ number: after, text });
+        additions.push({ after, text });
       } else {
         flushSplit();
-        splitCell({ number: before, text }, "");
-        splitCell({ number: after, text }, "", true);
+        splitCell({ before, after, text }, "");
+        splitCell({ before, after, text }, "", true);
       }
       continue;
     }
@@ -1314,6 +1464,11 @@ function renderViewer(keepScroll = false) {
   const selection = state.selection;
   const result = state.document;
   const content = $("viewer-content");
+  const gutterSelection = keepScroll ? state.gutterSelection : null;
+  state.viewerLines = [];
+  state.gutterSelection = null;
+  state.highlightedLines = [];
+  $("send-to-terminal").disabled = true;
   const isDiff = selection?.kind === "diff";
   const split = isDiff && state.diffMode === "split";
   const markdown = !isDiff && result?.language === "markdown" && !result.is_binary;
@@ -1402,11 +1557,15 @@ function renderViewer(keepScroll = false) {
       if (syntax) appendMarkdownSource(cell, syntax, ranges);
       else if (ranges.length) appendSearchHighlights(cell, text, ranges);
       if (blame) grid.append(blameGutter(blame.get(number)));
-      grid.append(gutter(number), cell);
+      appendViewerLine(grid, cell, { after: number });
       if (matched) matchLine = cell;
     });
   }
   content.replaceChildren(grid);
+  if (gutterSelection && Math.max(gutterSelection.anchor, gutterSelection.end) < state.viewerLines.length) {
+    state.gutterSelection = gutterSelection;
+    updateLineSelection();
+  }
   content.scrollTo(...scroll);
   if (!keepScroll) matchLine?.scrollIntoView({ block: "center", inline: "nearest" });
 }
@@ -1524,6 +1683,7 @@ function setupTerminalPane() {
   let active = null;
   let renaming = null;
   let nextTab = 0;
+  let sentMessageTimer;
 
   function updateControls(focus = false) {
     newTab.disabled = !invoke || !state.worktree;
@@ -1646,7 +1806,8 @@ function setupTerminalPane() {
     const [accent, background] = palette[nextTab % palette.length];
     // Same "project: branch" naming as the Worktrees list.
     const project = projectForWorktree(worktree.id)?.name;
-    const label = (project ? project + ": " : "") + worktree.branch + " · " + ++nextTab;
+    const worktreeLabel = (project ? project + ": " : "") + worktree.branch;
+    const label = worktreeLabel + " · " + ++nextTab;
     const output = element("div", null, "terminal-output");
     output.setAttribute("role", "region");
     const term = new window.Terminal({
@@ -1659,7 +1820,7 @@ function setupTerminalPane() {
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     const tab = {
-      output, term, fit, background, worktreePath: worktree.path,
+      output, term, fit, background, worktreePath: worktree.path, worktreeLabel,
       phase: "starting",
       message: "Starting shell…",
       writes: Promise.resolve(),
@@ -1807,9 +1968,34 @@ function setupTerminalPane() {
       }
     }, { capture: true });
   }
+
+  return (location, worktreePath, showTerminal) => {
+    const tab = active;
+    clearTimeout(sentMessageTimer);
+    if (tab?.phase !== "running") {
+      status("Open a terminal tab first", true);
+      return;
+    }
+    const { absolute, text } = formatTerminalLocation(location, worktreePath, tab.worktreePath, state.sendTemplate);
+    if (text === null) {
+      status("This path contains control characters and cannot be sent", true);
+      return;
+    }
+    if (pane.hidden) showTerminal();
+    else tab.term.focus();
+    tab.term.paste(text);
+    const message = absolute ? `Sent as an absolute path to a tab in ${tab.worktreeLabel}` : "";
+    status(message);
+    if (message) {
+      sentMessageTimer = setTimeout(() => {
+        if ($("status").textContent === message) status("");
+      }, 4000);
+    }
+  };
 }
 
 const historyShortcutDefaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
+const shortcutDefaults = { ...historyShortcutDefaults, send_to_terminal: "Mod+Shift+KeyL" };
 const shortcutModifiers = ["Ctrl", "Alt", "Shift", "Meta", "Mod"];
 
 function validShortcut(binding) {
@@ -1850,13 +2036,14 @@ async function migrateHistoryShortcuts(save) {
   }
 }
 
-function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
+function setupShortcuts(loadShortcuts, saveShortcuts) {
   const dialog = $("shortcuts");
   const feedback = $("shortcut-status");
   const instructions = "Select a shortcut, then press a new key combination.";
-  const actions = Object.keys(historyShortcutDefaults);
+  const actionLabels = { back: "Back", forward: "Forward", send_to_terminal: "Send to terminal" };
+  const actions = Object.keys(actionLabels);
   const mod = /Mac/.test(navigator.platform) ? "Meta" : "Ctrl";
-  let shortcuts = historyShortcutDefaults;
+  let shortcuts = shortcutDefaults;
   let recording = null;
   let busy = false;
 
@@ -1873,8 +2060,8 @@ function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
       const aria = binding.replace(/(^|\+)Ctrl\+/, "$1Control+").replace(/(Key|Digit)([A-Z0-9])$/, "$2");
       const label = binding.replace(/Arrow(Left|Right)$/, (_, key) => key === "Left" ? "←" : "→")
         .replace(/(Key|Digit)([A-Z0-9])$/, "$2");
-      const control = $(`history-${action}`);
-      control.title = `${action === "back" ? "Back" : "Forward"} (${label})`;
+      const control = $(action === "send_to_terminal" ? "send-to-terminal" : `history-${action}`);
+      control.title = `${actionLabels[action]} (${label})`;
       control.setAttribute("aria-keyshortcuts", aria);
       $(`bind-${action}`).textContent = recording === action ? "Press keys…" : label;
     }
@@ -1918,10 +2105,12 @@ function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
   $("reset-shortcuts").addEventListener("click", () => {
     recording = null;
-    void run(() => saveShortcuts(historyShortcutDefaults));
+    void run(() => saveShortcuts(shortcutDefaults));
   });
   for (const [action, step] of [["back", -1], ["forward", 1]]) {
     $(`history-${action}`).addEventListener("click", () => navigateHistory(step));
+  }
+  for (const action of actions) {
     $(`bind-${action}`).addEventListener("click", () => {
       recording = action;
       status("Press a key with Ctrl, Alt or Meta. Esc cancels.", false, feedback);
@@ -1948,8 +2137,9 @@ function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
         const searchConflict = (ctrlKey || metaKey) && !altKey
           && ((!shiftKey && code === "KeyP") || (shiftKey && code === "KeyF"));
         const worktreeConflict = altKey && !ctrlKey && !metaKey && !shiftKey && /^Digit[1-9]$/.test(code);
-        const other = recording === "back" ? "forward" : "back";
-        if (searchConflict || worktreeConflict || canonicalBinding(shortcuts[other]) === combo) {
+        const shortcutConflict = actions.some(action => action !== recording
+          && canonicalBinding(shortcuts[action]) === combo);
+        if (searchConflict || worktreeConflict || shortcutConflict) {
           status("That shortcut is already in use. Press a different combination.", true, feedback);
         } else {
           const action = recording;
@@ -1961,6 +2151,12 @@ function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
     }
 
     if ($("search").open || event.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
+    const send = $("send-to-terminal");
+    if (!send.disabled && combo === canonicalBinding(shortcuts.send_to_terminal)) {
+      event.preventDefault();
+      send.click();
+      return true;
+    }
     const step = combo === canonicalBinding(shortcuts.back) ? -1
       : combo === canonicalBinding(shortcuts.forward) ? 1 : 0;
     if (!step) return false;
@@ -1985,7 +2181,8 @@ function setupLayout(updateShortcuts) {
   const defaults = {
     version: 1,
     github: { enabled: true },
-    shortcuts: historyShortcutDefaults,
+    shortcuts: shortcutDefaults,
+    terminal: { send_template: defaultSendTemplate },
     layout: {
       project_bar: { position: "top", size: 44 },
       docks: { left: { size: 300 }, right: { size: 300 }, top: { size: 240 }, bottom: { size: 260 } },
@@ -2191,6 +2388,7 @@ function setupLayout(updateShortcuts) {
 
   function syncShortcuts(value) {
     recoveryBackup = value.recovery_backup;
+    state.sendTemplate = value.terminal.send_template;
     updateShortcuts(value.shortcuts);
   }
 
@@ -2272,18 +2470,19 @@ function setupLayout(updateShortcuts) {
     applySettings(await invoke("get_app_settings"));
     await migrateHistoryShortcuts(saveShortcuts);
   }).finally(() => { open.disabled = false; });
-  return { ready, loadShortcuts, saveShortcuts };
+  return { ready, loadShortcuts, saveShortcuts, showTerminal: () => togglePanel("terminal") };
 }
 
 function setup() {
-  setupTerminalPane();
-  const shortcuts = setupHistoryShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
+  const sendToTerminal = setupTerminalPane();
+  const shortcuts = setupShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
   const layout = setupLayout(shortcuts.update);
   if (!invoke) {
     status("Tauri runtime not detected.", true);
     return;
   }
   const settingsReady = layout.ready;
+  setupViewerSelection((location, path) => sendToTerminal(location, path, layout.showTerminal));
   void settingsReady.then(() => { $("open-shortcuts").disabled = false; });
   $("add-project").addEventListener("click", () =>
     changeProjects(() => invoke("add_project_via_dialog"), { cancelOnNull: true }));

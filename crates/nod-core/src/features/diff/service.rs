@@ -150,6 +150,8 @@ impl DiffService {
             worktree_id: worktree_id.to_string(),
             scope: rs.scope,
             target_ref: rs.target_ref,
+            base_commit_sha: (rs.from != EMPTY_TREE_SHA).then_some(rs.from),
+            target_commit_sha: rs.to,
             summary,
             unified_diff,
             old_content,
@@ -1420,6 +1422,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(detail.target_ref, HEAD);
+        assert_eq!(detail.base_commit_sha.as_deref(), Some(PARENT));
+        assert_eq!(detail.target_commit_sha.as_deref(), Some(HEAD));
         assert_eq!(detail.scope, DiffScopeType::Commit);
         assert_eq!(detail.old_content.as_deref(), Some("in parent\n"));
         assert_eq!(detail.new_content.as_deref(), Some("in commit\n"));

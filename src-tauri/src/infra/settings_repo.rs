@@ -246,6 +246,7 @@ fn render_template(settings: &AppSettings) -> Result<String, AppError> {
             "\"github\"" => Some("GitHub pull requests and CI status from the GitHub CLI (gh)."),
             "\"shortcuts\"" => Some("Keyboard shortcuts: modifiers (Ctrl, Alt, Shift, Meta, Mod = Ctrl or Cmd) + KeyboardEvent.code."),
             "\"send_to_terminal\"" => Some("Shortcut for sending the selected line location to the terminal."),
+            "\"send_template\"" => Some("Terminal paste format: {path} is required; {start}, {end}, {lines} and {at} are optional."),
             _ => None,
         });
         if let Some(comment) = comment {
@@ -300,6 +301,7 @@ mod tests {
             "// Panel placement:",
             "// GitHub pull requests",
             "// Shortcut for sending",
+            "// Terminal paste format:",
         ] {
             assert!(text.contains(comment), "missing {comment:?}");
         }
@@ -321,9 +323,10 @@ mod tests {
         // Start with all settings present, but use custom formatting, comments and extra keys.
         let defaults = serde_json::to_value(AppSettings::default()).unwrap();
         let layout = serde_json::to_string(&defaults["layout"]).unwrap();
+        let terminal = serde_json::to_string(&defaults["terminal"]).unwrap();
         let original = SETTINGS.replace(
             "  \"version\": 1,",
-            &format!("  \"version\": 1,\n  \"layout\": {layout},"),
+            &format!("  \"version\": 1,\n  \"layout\": {layout},\n  \"terminal\": {terminal},"),
         );
         fs::write(&repo.file, &original).unwrap();
         let mut settings = repo.load().unwrap();
@@ -335,11 +338,15 @@ mod tests {
 
         let partial = edited.replace("    \"forward\": \"Alt+ArrowRight\",\n", "");
         let partial = partial.replace(&format!("  \"layout\": {layout},\n"), "");
+        let partial = partial.replace(&format!("  \"terminal\": {terminal},\n"), "");
         fs::write(&repo.file, &partial).unwrap();
         repo.save(&settings).unwrap();
         let updated = fs::read_to_string(&repo.file).unwrap();
         assert!(updated.contains("    \"custom\": [1, 2,],\n    \"forward\": \"Alt+ArrowRight\","));
         assert!(updated.contains("  \"github\": {\"enabled\": true},\n  \"layout\": {"));
+        assert!(
+            updated.contains("  \"terminal\": {\n    \"send_template\": \"{path}:{lines}{at} \",")
+        );
         assert_eq!(repo.load().unwrap(), settings);
     }
 

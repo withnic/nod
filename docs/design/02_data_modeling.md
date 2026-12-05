@@ -111,6 +111,8 @@ pub struct DiffDetail {
     pub worktree_id: String,
     pub scope: DiffScopeType,
     pub target_ref: String,      // uncommitted 時は "WORKTREE"、commit 時は解決済み 40 桁 SHA、range 時は "<from_sha>..<to_sha>"
+    pub base_commit_sha: Option<String>,   // 変更前のコミット。空ツリーとの比較では None
+    pub target_commit_sha: Option<String>, // 変更後のコミット。作業ツリーとの比較では None
     pub summary: DiffFileSummary,
     pub unified_diff: String,
     pub old_content: Option<String>, // Split ビュー・ハイライト用（上限 1MB）
