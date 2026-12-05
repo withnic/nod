@@ -28,7 +28,7 @@ impl AppState {
         Self { service, pty }
     }
 
-    pub fn repository_root(&self) -> &str {
+    pub fn repository_root(&self) -> Option<String> {
         self.service.repository_root()
     }
 
@@ -59,6 +59,9 @@ pub fn run(service: NodService) -> Result<(), tauri::Error> {
             .manage(Arc::clone(&state))
             .invoke_handler(tauri::generate_handler![
                 git_cmds::get_repo_context,
+                git_cmds::get_workspace_context,
+                git_cmds::add_project_via_dialog,
+                git_cmds::remove_project,
                 git_cmds::list_worktree_commits,
                 git_cmds::list_worktree_diff,
                 git_cmds::get_diff_file_detail,

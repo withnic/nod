@@ -6,12 +6,14 @@ use std::path::PathBuf;
 
 use nod_core::AppError;
 use nod_lib::app::NodService;
+#[cfg(windows)]
+use nod_lib::infra::folder_picker::{FolderPicker, NativeFolderPicker};
 
-const USAGE: &str = "Usage: nod [path]";
+const USAGE: &str = "Usage: nod [path...]";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
-    Open(PathBuf),
+    Open(Vec<PathBuf>),
     Help,
     Version,
 }
@@ -23,20 +25,22 @@ enum CliError {
     Startup,
 }
 
-fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Action, CliError> {
-    let arg = args.next();
-    if args.next().is_some() {
+fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Action, CliError> {
+    let args: Vec<_> = args.collect();
+    if let [arg] = args.as_slice() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Action::Help),
+            Some("--version" | "-V") => return Ok(Action::Version),
+            _ => {}
+        }
+    }
+    if args
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))
+    {
         return Err(CliError::Arguments);
     }
-    match arg {
-        None => Ok(Action::Open(PathBuf::from("."))),
-        Some(arg) => match arg.to_str() {
-            Some("--help" | "-h") => Ok(Action::Help),
-            Some("--version" | "-V") => Ok(Action::Version),
-            _ if arg.as_encoded_bytes().starts_with(b"-") => Err(CliError::Arguments),
-            _ => Ok(Action::Open(PathBuf::from(arg))),
-        },
-    }
+    Ok(Action::Open(args.into_iter().map(PathBuf::from).collect()))
 }
 
 fn exit_code(result: Result<(), CliError>) -> i32 {
@@ -51,24 +55,20 @@ fn exit_code(result: Result<(), CliError>) -> i32 {
 }
 
 fn run_cli() -> Result<(), CliError> {
-    let mut args = std::env::args_os().skip(1).peekable();
-    #[cfg(windows)]
-    let no_arguments = args.peek().is_none();
-    match parse_args(&mut args)? {
+    match parse_args(std::env::args_os().skip(1))? {
         Action::Help => println!("{USAGE}"),
         Action::Version => println!("nod {}", env!("CARGO_PKG_VERSION")),
-        Action::Open(start) => {
-            let service = NodService::new(&start);
+        Action::Open(paths) => {
+            #[cfg(windows)]
+            let no_arguments = paths.is_empty();
+            let service = NodService::new(&paths);
             #[cfg(windows)]
             let service = match service {
                 Err(AppError::NotFound(_)) if no_arguments => {
-                    let Some(folder) = rfd::FileDialog::new()
-                        .set_title("Nod - Open a Git repository")
-                        .pick_folder()
-                    else {
+                    let Some(folder) = NativeFolderPicker.pick_folder() else {
                         return Ok(());
                     };
-                    NodService::new(&folder)
+                    NodService::new(&[folder])
                 }
                 result => result,
             };
@@ -109,11 +109,16 @@ mod tests {
     #[test]
     fn parses_default_explicit_and_information_arguments() {
         let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from));
-        assert_eq!(parse(&[]), Ok(Action::Open(".".into())));
+        assert_eq!(parse(&[]), Ok(Action::Open(vec![])));
         assert_eq!(
             parse(&["dir with spaces"]),
-            Ok(Action::Open("dir with spaces".into()))
+            Ok(Action::Open(vec!["dir with spaces".into()]))
         );
+        assert_eq!(
+            parse(&["repo1", "repo2"]),
+            Ok(Action::Open(vec!["repo1".into(), "repo2".into()]))
+        );
+        assert_eq!(parse(&["repo1", "--unknown"]), Err(CliError::Arguments));
         assert_eq!(parse(&["--help"]), Ok(Action::Help));
         assert_eq!(parse(&["--version"]), Ok(Action::Version));
         assert_eq!(parse(&["--unknown"]), Err(CliError::Arguments));

@@ -4,7 +4,7 @@ use nod_core::features::diff::model::{
     DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
 };
 use nod_core::features::editor::model::ExternalEditor;
-use nod_core::features::repo::model::{CommitInfo, RepoContext};
+use nod_core::features::repo::model::{CommitInfo, ProjectContext, RepoContext, WorkspaceContext};
 use nod_core::features::search::model::{SearchMatch, SearchQuery};
 use nod_core::AppError;
 use tauri::State;
@@ -26,6 +26,47 @@ pub(crate) async fn get_repo_context(
     service: State<'_, Arc<AppState>>,
 ) -> Result<RepoContext, AppError> {
     call_service(service, NodService::get_repo_context).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_workspace_context(
+    service: State<'_, Arc<AppState>>,
+) -> Result<WorkspaceContext, AppError> {
+    call_service(service, NodService::get_workspace_context).await
+}
+
+#[tauri::command]
+pub(crate) async fn add_project_via_dialog(
+    service: State<'_, Arc<AppState>>,
+    _app_handle: tauri::AppHandle,
+) -> Result<Option<ProjectContext>, AppError> {
+    #[cfg(target_os = "macos")]
+    {
+        let state = Arc::clone(service.inner());
+        let (send, receive) = tokio::sync::oneshot::channel();
+        _app_handle
+            .run_on_main_thread(move || {
+                let _ = send.send(state.service().pick_project_folder());
+            })
+            .map_err(|err| AppError::Io(format!("could not open folder dialog: {err}")))?;
+        let path = receive
+            .await
+            .map_err(|_| AppError::Io("folder dialog did not complete".into()))?;
+        call_service(service, move |nod| {
+            path.map(|path| nod.register_project(&path)).transpose()
+        })
+        .await
+    }
+    #[cfg(not(target_os = "macos"))]
+    call_service(service, NodService::add_project_via_dialog).await
+}
+
+#[tauri::command]
+pub(crate) async fn remove_project(
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+) -> Result<(), AppError> {
+    call_service(service, move |nod| nod.remove_project(&project_id)).await
 }
 
 #[tauri::command]

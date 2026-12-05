@@ -5,8 +5,10 @@
 pub mod atomic_fs;
 pub mod clock;
 pub mod editor_launcher;
+pub mod folder_picker;
 pub mod git_runner;
 pub mod path_guard;
+pub mod projects_repo;
 pub mod pty_manager;
 pub mod searcher;
 pub mod viewed_repo;

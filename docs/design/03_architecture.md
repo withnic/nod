@@ -10,7 +10,7 @@
 * **フロントエンド**: Vanilla JS（ES2022）+ CSS + HTML（Node.js / npm ビルド不要、`tauri.conf.json` の `frontendDist: "../ui"` および `app.withGlobalTauri: true` で `window.__TAURI__` を直接利用）
 * **主要クレート**:
   * Core (`crates/nod-core`): `serde`, `serde_json`, `thiserror`, `sha2`, `regex`
-  * Presentation / Infra (`src-tauri`): `tauri` v2, `tokio`, `ignore`, `portable-pty`, `dirs`, `dunce`（Windows `\\?\` 除去付きパス正規化）, `uuid`（`v4`、`session_id` 生成）, `rfd`（クロスプラットフォームのネイティブフォルダ選択ダイアログ。Windows / macOS は `default-features = false`、Linux は Tauri と共通の `libgtk-3-dev` を使う `features = ["gtk3"]` を有効化し、macOS ではメインスレッドで呼び出す）
+  * Presentation / Infra (`src-tauri`): `tauri` v2, `tokio`, `ignore`, `portable-pty`, `dirs`, `dunce`（Windows `\\?\` 除去付きパス正規化）, `uuid`（`v4`、`session_id` 生成）, `rfd`（クロスプラットフォームのネイティブフォルダ選択ダイアログ。Windows / macOS は `default-features = false`、Linux のフォルダ選択は `features = ["xdg-portal"]` を有効化する。Tauri と rfd の GTK3 バックエンドは互換性のない `gtk-sys` を要求するため。macOS ではメインスレッドで呼び出す）
   * CLI 引数パース: `nod [path...]` / `--help` / `--version` のみと単純なため、`clap` 等の外部クレートは導入せず手書きの純粋パーサーで実装する
   * テスト専用 (`dev-dependencies`): `tempfile`
 * **リンター / フォーマッター**: `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings`
@@ -80,7 +80,7 @@
    * Presentation 層（`src-tauri/src/commands/` 配下および `src-tauri/src/main.rs`）のソースコードに `std::fs`、`std::process::Command`、`tokio::process::Command` が直接書かれていないこと（CLI のパス存在確認・リポジトリ検出も Infra 経由で行う）。
    * ルート `Cargo.toml` の `rust-version`（`1.77.2` 以上）、`src-tauri/Cargo.toml` のバイナリ名 `nod`（`[[bin]] name = "nod"` または `package.name = "nod"`）、および `crates/nod-core/clippy.toml` の必須禁止ルール（`std::fs`, `std::process::Command`, `std::net`, `println!`, `std::time::SystemTime::now` 等）が存在すること。
    * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（`core:window:default` のみであること）を JSON パースで検証すること。
-   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（MVP 13 個 + 仕様 004 で追加の 7 個 = 計 20 個）がすべて登録されていること。
+   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個）がすべて登録されていること。
    * `ui/app.js` の `invoke("<name>"` / `invoke('<name>'` で呼ぶコマンド名がすべて登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が使われていないこと（Node.js なしで IPC 名ずれと XSS 経路を機械検出するため）。
 
 ## 3. ディレクトリ構成

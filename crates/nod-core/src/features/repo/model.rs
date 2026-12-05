@@ -2,6 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectContext {
+    pub id: String,
+    pub name: String,
+    pub repo: RepoContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceContext {
+    pub projects: Vec<ProjectContext>,
+    pub active_project_id: Option<String>,
+}
+
 /// Root information of the repository nod was launched for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoContext {
@@ -17,6 +30,10 @@ pub struct RepoContext {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInfo {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub project_name: String,
     /// First 16 hex chars of SHA-256 of the normalised absolute path.
     pub id: String,
     /// Directory name of the worktree.

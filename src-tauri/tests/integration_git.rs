@@ -439,8 +439,11 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
     let state = AppState::new(start(&fixture, &other), PtyManager::default());
     let service = state.service();
     let context = service.get_repo_context().unwrap();
-    assert_eq!(state.repository_root(), normalize_path(&repo).unwrap());
-    assert_eq!(context.root_dir, state.repository_root());
+    assert_eq!(
+        state.repository_root(),
+        Some(normalize_path(&repo).unwrap())
+    );
+    assert_eq!(Some(context.root_dir), state.repository_root());
     assert_eq!(context.worktrees.len(), 2);
     for wt in &context.worktrees {
         let is_other = wt.branch == "other";
@@ -492,4 +495,218 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
         service.terminal_cwd("../other"),
         Err(AppError::NotFound(_))
     ));
+}
+
+struct QueuedFolderPicker(std::sync::Mutex<std::collections::VecDeque<Option<std::path::PathBuf>>>);
+
+impl nod_lib::infra::folder_picker::FolderPicker for QueuedFolderPicker {
+    fn pick_folder(&self) -> Option<std::path::PathBuf> {
+        self.0.lock().unwrap().pop_front().unwrap()
+    }
+}
+
+fn start_workspace(
+    state: &Path,
+    paths: &[std::path::PathBuf],
+    selections: impl IntoIterator<Item = Option<std::path::PathBuf>>,
+) -> Result<NodService, AppError> {
+    use nod_core::shared::clock::FakeClock;
+    use nod_lib::infra::projects_repo::ProjectsRepo;
+
+    NodService::with_workspace_dependencies(
+        paths,
+        state,
+        Arc::new(ProjectsRepo::with_base_dir(state)),
+        Arc::new(FakeClock::new(1_700_000_000)),
+        Arc::new(EditorLauncher),
+        Arc::new(QueuedFolderPicker(std::sync::Mutex::new(
+            selections.into_iter().collect(),
+        ))),
+    )
+}
+
+#[test]
+fn workspace_routes_diff_and_viewed_to_each_repository() {
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let roots = [first.init(false), second.init(false)];
+    for root in &roots {
+        fs::write(root.join("shared.txt"), "same change\n").unwrap();
+    }
+    let state = tempfile::tempdir().unwrap();
+    let service = start_workspace(state.path(), &roots, []).unwrap();
+    let workspace = service.get_workspace_context().unwrap();
+    assert_eq!(workspace.projects.len(), 2);
+    let [a, b] = workspace.projects.as_slice() else {
+        panic!("expected two projects");
+    };
+    assert_eq!(workspace.active_project_id.as_deref(), Some(a.id.as_str()));
+    assert_eq!(a.repo.root_dir, normalize_path(&roots[0]).unwrap());
+    assert_eq!(b.repo.root_dir, normalize_path(&roots[1]).unwrap());
+    for project in [a, b] {
+        let [wt] = project.repo.worktrees.as_slice() else {
+            panic!("expected one worktree per project");
+        };
+        assert_eq!(wt.project_id, project.id);
+        assert_eq!(wt.project_name, project.name);
+    }
+    let first_id = &a.repo.worktrees[0].id;
+    let second_id = &b.repo.worktrees[0].id;
+    assert_ne!(first_id, second_id);
+
+    let matches = service
+        .search_worktrees(&SearchQuery {
+            worktree_id: "all".into(),
+            pattern: "shared.txt".into(),
+            mode: SearchMode::File,
+            case_sensitive: false,
+            regex: false,
+            max_results: 10,
+        })
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].worktree_id, *first_id);
+
+    let mark = |id: &str| {
+        let files = changes(&service, id);
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.path, "shared.txt");
+        assert!(!file.viewed);
+        service
+            .set_file_viewed(
+                id,
+                DiffScopeType::Uncommitted,
+                WORKTREE_TARGET_REF,
+                &file.path,
+                &file.content_hash,
+                true,
+            )
+            .unwrap();
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| mark(first_id));
+        let second = scope.spawn(|| mark(second_id));
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    assert!(changes(&service, first_id)[0].viewed);
+    assert!(changes(&service, second_id)[0].viewed);
+
+    service.remove_project(&a.id).unwrap();
+    assert_eq!(
+        service.get_repo_context().unwrap().root_dir,
+        b.repo.root_dir
+    );
+    assert!(matches!(
+        service.list_worktree_commits(first_id),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.remove_project(&a.id),
+        Err(AppError::NotFound(_))
+    ));
+    let reopened = start_workspace(state.path(), &roots[1..], []).unwrap();
+    let reopened_workspace = reopened.get_workspace_context().unwrap();
+    assert_eq!(reopened_workspace.projects.len(), 1);
+    assert_eq!(reopened_workspace.projects[0].id, b.id);
+    assert_eq!(
+        reopened_workspace.projects[0].repo.worktrees[0].viewed_count,
+        1
+    );
+    service.remove_project(&b.id).unwrap();
+    assert!(service.get_workspace_context().unwrap().projects.is_empty());
+    assert_eq!(service.repository_root(), None);
+    assert!(matches!(
+        service.get_repo_context(),
+        Err(AppError::NotFound(_))
+    ));
+}
+
+#[test]
+fn workspace_restores_saved_order_and_skips_unavailable_repositories() {
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let third = GitFixture::new();
+    let roots = [first.init(false), second.init(false), third.init(false)];
+    let state = tempfile::tempdir().unwrap();
+    start_workspace(state.path(), &roots, []).unwrap();
+    let registry = state.path().join("projects.json");
+    let before = fs::read(&registry).unwrap();
+    fs::rename(&roots[1], second.path().join("relocated")).unwrap();
+
+    let reopened = start_workspace(state.path(), &roots[2..], []).unwrap();
+    let workspace = reopened.get_workspace_context().unwrap();
+    let roots_in_order: Vec<_> = workspace
+        .projects
+        .iter()
+        .map(|project| project.repo.root_dir.clone())
+        .collect();
+    assert_eq!(
+        roots_in_order,
+        [
+            normalize_path(&roots[0]).unwrap(),
+            normalize_path(&roots[2]).unwrap()
+        ]
+    );
+    assert_eq!(
+        workspace.active_project_id,
+        Some(workspace.projects[1].id.clone())
+    );
+    assert_eq!(fs::read(registry).unwrap(), before);
+}
+
+#[test]
+fn invalid_explicit_path_does_not_touch_the_registry() {
+    let fixture = GitFixture::new();
+    let valid = fixture.init(false);
+    let state = tempfile::tempdir().unwrap();
+    let registry = state.path().join("projects.json");
+    let invalid = fixture.path().join("missing");
+    let paths = [valid, invalid];
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args(&paths)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{:?}", output);
+    for contents in [&b"{\"version\":1,\"projects\":[]}"[..], &b"{broken"[..]] {
+        fs::write(&registry, contents).unwrap();
+        assert!(matches!(
+            start_workspace(state.path(), &paths, []),
+            Err(AppError::NotFound(_))
+        ));
+        assert_eq!(fs::read(&registry).unwrap(), contents);
+        assert!(!registry.with_extension("json.bak").exists());
+    }
+}
+
+#[test]
+fn dialog_adds_activates_and_cancels_without_duplicate_registration() {
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let a = first.init(false);
+    let b = second.init(false);
+    let state = tempfile::tempdir().unwrap();
+    let service = start_workspace(
+        state.path(),
+        std::slice::from_ref(&a),
+        [Some(b.clone()), Some(a.clone()), None],
+    )
+    .unwrap();
+    let added = service.add_project_via_dialog().unwrap().unwrap();
+    assert_eq!(added.repo.root_dir, normalize_path(&b).unwrap());
+    assert_eq!(
+        service.get_workspace_context().unwrap().active_project_id,
+        Some(added.id)
+    );
+
+    let registry = state.path().join("projects.json");
+    let before = fs::read(&registry).unwrap();
+    let existing = service.add_project_via_dialog().unwrap().unwrap();
+    assert_eq!(existing.repo.root_dir, normalize_path(&a).unwrap());
+    assert_eq!(service.add_project_via_dialog().unwrap(), None);
+    let workspace = service.get_workspace_context().unwrap();
+    assert_eq!(workspace.projects.len(), 2);
+    assert_eq!(workspace.active_project_id, Some(existing.id));
+    assert_eq!(fs::read(registry).unwrap(), before);
 }

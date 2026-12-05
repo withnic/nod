@@ -50,7 +50,7 @@
 * **配布・実行形態**:
   * Node.js / npm なしで `cargo build` によりビルド可能な Rust + Tauri v2 ネイティブバイナリ。
   * Windows x64 では `build-windows.cmd` で、UI を埋め込んだ単体の `nod.exe` と NSIS セットアップを生成する。実行環境では Git と WebView2 Runtime を使う。
-  * Windows の引数なし起動でカレントディレクトリからリポジトリを見つけられない場合は、ネイティブのフォルダー選択を開く。
+  * Windows の引数なし起動では、カレントディレクトリからリポジトリを検出できず、利用可能な保存済みプロジェクトもない場合に、ネイティブのフォルダー選択を開く。
 * **完了条件（受け入れ基準）**:
   - [ ] Cargo workspace 構成（`crates/nod-core` + `src-tauri`）で `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべて通過する。
   - [ ] `crates/nod-core/clippy.toml` および `src-tauri/tests/architecture.rs` により 3 層アーキテクチャの依存方向が機械検査されている。

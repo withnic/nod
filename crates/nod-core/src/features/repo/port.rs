@@ -5,7 +5,13 @@
 //! normalised to `\n`.
 
 use super::model::LogSpec;
+use super::projects::ProjectsState;
 use crate::shared::error::AppError;
+
+pub trait ProjectsStore: Send + Sync {
+    fn load(&self) -> Result<ProjectsState, AppError>;
+    fn save(&self, state: &ProjectsState) -> Result<(), AppError>;
+}
 
 pub trait RepoGitPort: Send + Sync {
     /// `git worktree list --porcelain` run against the launched repository.

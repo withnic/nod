@@ -1,14 +1,18 @@
-//! Composition root for the repository selected at startup.
+//! Composition root for the registered repositories.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use nod_core::features::diff::model::{
     DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
 };
 use nod_core::features::diff::service::DiffService;
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort, service::EditorService};
-use nod_core::features::repo::model::{CommitInfo, RepoContext};
+use nod_core::features::repo::model::{
+    CommitInfo, ProjectContext, RepoContext, WorkspaceContext, WorktreeInfo,
+};
+use nod_core::features::repo::port::ProjectsStore;
+use nod_core::features::repo::projects::{project_id_for, ProjectEntry, ProjectsState};
 use nod_core::features::repo::service::RepoService;
 use nod_core::features::search::model::{SearchMatch, SearchQuery, SearchTarget, ALL_WORKTREES};
 use nod_core::features::search::service::SearchService;
@@ -18,39 +22,23 @@ use nod_core::AppError;
 
 use crate::infra::clock::SystemClock;
 use crate::infra::editor_launcher::EditorLauncher;
-use crate::infra::git_runner::GitRunner;
+use crate::infra::folder_picker::{FolderPicker, NativeFolderPicker};
+use crate::infra::git_runner::{GitRunner, RepoLocation};
 use crate::infra::path_guard::resolve_in_worktree;
+use crate::infra::projects_repo::ProjectsRepo;
 use crate::infra::searcher::Searcher;
-use crate::infra::viewed_repo::{default_state_dir, ViewedRepo};
+use crate::infra::viewed_repo::{default_data_dir, ViewedRepo};
 use crate::infra::worktree_fs::WorktreeFs;
 
-pub struct NodService {
+struct Project {
+    id: String,
     repo: RepoService,
     diff: Arc<DiffService>,
     viewed: Arc<ViewedService>,
-    search: SearchService,
-    editor: EditorService,
 }
 
-impl NodService {
-    /// Called once with the launch path supplied by the CLI.
-    pub fn new(start: &Path) -> Result<Self, AppError> {
-        Self::with_dependencies(
-            start,
-            &default_state_dir()?,
-            Arc::new(SystemClock),
-            Arc::new(EditorLauncher),
-        )
-    }
-
-    /// Allows callers to supply an isolated state directory and replace time and editor I/O.
-    pub fn with_dependencies(
-        start: &Path,
-        state_dir: &Path,
-        clock: Arc<dyn Clock>,
-        editor: Arc<dyn EditorPort>,
-    ) -> Result<Self, AppError> {
-        let location = GitRunner::new(start).detect_repo(start)?;
+impl Project {
+    fn new(location: RepoLocation, state_dir: &Path, clock: Arc<dyn Clock>) -> Self {
         let git = Arc::new(GitRunner::new(&location.git_dir));
         let viewed = Arc::new(ViewedService::new(
             Arc::new(ViewedRepo::with_state_dir(state_dir, &location.root_dir)),
@@ -62,6 +50,7 @@ impl NodService {
             Arc::new(WorktreeFs::new()),
             viewed.clone(),
         ));
+        let id = project_id_for(&location.root_dir);
         let repo = RepoService::new(
             git,
             diff.clone(),
@@ -69,30 +58,307 @@ impl NodService {
             location.root_dir,
             location.git_dir,
         );
-        Ok(Self {
+        Self {
+            id,
             repo,
             diff,
             viewed,
+        }
+    }
+
+    fn context(&self) -> Result<ProjectContext, AppError> {
+        Ok(ProjectContext {
+            id: self.id.clone(),
+            name: self.repo.project_name(),
+            repo: self.repo.get_repo_context()?,
+        })
+    }
+}
+
+struct Workspace {
+    saved: ProjectsState,
+    projects: Vec<Arc<Project>>,
+    active_project_id: Option<String>,
+}
+
+impl Workspace {
+    fn active_project(&self) -> Option<&Arc<Project>> {
+        self.projects
+            .iter()
+            .find(|project| Some(&project.id) == self.active_project_id.as_ref())
+    }
+}
+
+pub struct NodService {
+    workspace: RwLock<Workspace>,
+    projects_store: Arc<dyn ProjectsStore>,
+    folder_picker: Arc<dyn FolderPicker>,
+    state_dir: PathBuf,
+    clock: Arc<dyn Clock>,
+    search: SearchService,
+    editor: EditorService,
+}
+
+fn detect_repo(path: &Path) -> Result<RepoLocation, AppError> {
+    GitRunner::new(path).detect_repo(path)
+}
+
+fn workspace_lock_error<T>(_: std::sync::PoisonError<T>) -> AppError {
+    AppError::Io("project registry lock poisoned".into())
+}
+
+impl NodService {
+    pub fn new(paths: &[PathBuf]) -> Result<Self, AppError> {
+        let base_dir = default_data_dir()?;
+        let state_dir = base_dir.join("state");
+        Self::with_workspace_dependencies(
+            paths,
+            &state_dir,
+            Arc::new(ProjectsRepo::with_base_dir(&base_dir)),
+            Arc::new(SystemClock),
+            Arc::new(EditorLauncher),
+            Arc::new(NativeFolderPicker),
+        )
+    }
+
+    /// Allows existing single-repository callers to isolate all persistence.
+    pub fn with_dependencies(
+        start: &Path,
+        state_dir: &Path,
+        clock: Arc<dyn Clock>,
+        editor: Arc<dyn EditorPort>,
+    ) -> Result<Self, AppError> {
+        Self::with_workspace_dependencies(
+            &[start.to_path_buf()],
+            state_dir,
+            Arc::new(ProjectsRepo::with_base_dir(state_dir)),
+            clock,
+            editor,
+            Arc::new(NativeFolderPicker),
+        )
+    }
+
+    pub fn with_workspace_dependencies(
+        paths: &[PathBuf],
+        state_dir: &Path,
+        projects_store: Arc<dyn ProjectsStore>,
+        clock: Arc<dyn Clock>,
+        editor: Arc<dyn EditorPort>,
+        folder_picker: Arc<dyn FolderPicker>,
+    ) -> Result<Self, AppError> {
+        // Loading can move a corrupt file aside, so detect explicit paths first.
+        let locations = if paths.is_empty() {
+            match detect_repo(Path::new(".")) {
+                Ok(location) => vec![location],
+                Err(AppError::NotFound(_)) => Vec::new(),
+                Err(err) => return Err(err),
+            }
+        } else {
+            paths
+                .iter()
+                .map(|path| detect_repo(path))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let preferred = locations
+            .first()
+            .map(|location| project_id_for(&location.root_dir));
+        let mut saved = projects_store.load()?;
+        let original_len = saved.projects.len();
+        saved.deduplicate();
+        let deduplicated = saved.projects.len() != original_len;
+        let added = saved.prepend(locations.iter().map(|location| ProjectEntry {
+            root_dir: location.root_dir.clone(),
+        }));
+        let projects: Vec<_> = saved
+            .projects
+            .iter()
+            .filter_map(|entry| {
+                let location = locations
+                    .iter()
+                    .find(|location| location.root_dir == entry.root_dir)
+                    .cloned()
+                    .or_else(|| match detect_repo(Path::new(&entry.root_dir)) {
+                        Ok(location) if location.root_dir == entry.root_dir => Some(location),
+                        _ => {
+                            eprintln!("nod: skipping unavailable project {}", entry.root_dir);
+                            None
+                        }
+                    })?;
+                Some(Arc::new(Project::new(location, state_dir, clock.clone())))
+            })
+            .collect();
+        let active_project_id =
+            preferred.or_else(|| projects.first().map(|project| project.id.clone()));
+        if active_project_id.is_none() {
+            return Err(AppError::NotFound("git repository".into()));
+        }
+        if added || deduplicated {
+            projects_store.save(&saved)?;
+        }
+        Ok(Self {
+            workspace: RwLock::new(Workspace {
+                saved,
+                projects,
+                active_project_id,
+            }),
+            projects_store,
+            folder_picker,
+            state_dir: state_dir.to_path_buf(),
+            clock,
             search: SearchService::new(Arc::new(Searcher)),
             editor: EditorService::new(editor),
         })
     }
 
-    pub fn repository_root(&self) -> &str {
-        self.repo.root_dir()
+    fn active_project(&self) -> Result<Option<Arc<Project>>, AppError> {
+        Ok(self
+            .workspace
+            .read()
+            .map_err(workspace_lock_error)?
+            .active_project()
+            .cloned())
     }
 
-    pub fn terminal_cwd(&self, worktree_id: &str) -> Result<PathBuf, AppError> {
-        let worktree = self.repo.resolve_worktree(worktree_id)?;
-        resolve_in_worktree(&worktree.path, "")
+    pub fn repository_root(&self) -> Option<String> {
+        self.active_project()
+            .ok()?
+            .map(|project| project.repo.root_dir().to_owned())
+    }
+
+    pub fn get_workspace_context(&self) -> Result<WorkspaceContext, AppError> {
+        let (projects, active_project_id) = {
+            let workspace = self.workspace.read().map_err(workspace_lock_error)?;
+            (
+                workspace.projects.clone(),
+                workspace.active_project_id.clone(),
+            )
+        };
+        let projects = std::thread::scope(|scope| {
+            let workers: Vec<_> = projects
+                .iter()
+                .map(|project| scope.spawn(|| project.context()))
+                .collect();
+            // Join every worker even if one project returns an error.
+            let results: Vec<_> = workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .map_err(|_| {
+                            AppError::Io("project context operation did not complete".into())
+                        })
+                        .and_then(|result| result)
+                })
+                .collect();
+            results.into_iter().collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(WorkspaceContext {
+            projects,
+            active_project_id,
+        })
     }
 
     pub fn get_repo_context(&self) -> Result<RepoContext, AppError> {
-        self.repo.get_repo_context()
+        let project = self
+            .active_project()?
+            .ok_or_else(|| AppError::NotFound("active project".into()))?;
+        project.repo.get_repo_context()
+    }
+
+    pub fn add_project_via_dialog(&self) -> Result<Option<ProjectContext>, AppError> {
+        self.pick_project_folder()
+            .map(|path| self.register_project(&path))
+            .transpose()
+    }
+
+    pub(crate) fn pick_project_folder(&self) -> Option<PathBuf> {
+        self.folder_picker.pick_folder()
+    }
+
+    pub(crate) fn register_project(&self, path: &Path) -> Result<ProjectContext, AppError> {
+        let location = detect_repo(path)?;
+        let project = Arc::new(Project::new(location, &self.state_dir, self.clock.clone()));
+        let id = project.id.clone();
+        let mut workspace = self.workspace.write().map_err(workspace_lock_error)?;
+        let context = if let Some(existing) = workspace.projects.iter().find(|entry| entry.id == id)
+        {
+            existing.context()?
+        } else {
+            let context = project.context()?;
+            let mut saved = workspace.saved.clone();
+            if saved.prepend([ProjectEntry {
+                root_dir: context.repo.root_dir.clone(),
+            }]) {
+                self.projects_store.save(&saved)?;
+                workspace.saved = saved;
+            }
+            // A previously unavailable project keeps its position in the saved list.
+            let index = workspace
+                .saved
+                .projects
+                .iter()
+                .take_while(|entry| entry.root_dir != context.repo.root_dir)
+                .filter(|entry| {
+                    workspace
+                        .projects
+                        .iter()
+                        .any(|project| project.repo.root_dir() == entry.root_dir)
+                })
+                .count();
+            workspace.projects.insert(index, project);
+            context
+        };
+        workspace.active_project_id = Some(id);
+        Ok(context)
+    }
+
+    pub fn remove_project(&self, project_id: &str) -> Result<(), AppError> {
+        let mut workspace = self.workspace.write().map_err(workspace_lock_error)?;
+        let mut saved = workspace.saved.clone();
+        if !saved.remove(project_id) {
+            return Err(AppError::NotFound(format!("project {project_id}")));
+        }
+        self.projects_store.save(&saved)?;
+        workspace.saved = saved;
+        workspace
+            .projects
+            .retain(|project| project.id != project_id);
+        if workspace.active_project_id.as_deref() == Some(project_id) {
+            workspace.active_project_id =
+                workspace.projects.first().map(|project| project.id.clone());
+        }
+        Ok(())
+    }
+
+    fn resolve_worktree(
+        &self,
+        worktree_id: &str,
+    ) -> Result<(Arc<Project>, WorktreeInfo), AppError> {
+        let projects = self
+            .workspace
+            .read()
+            .map_err(workspace_lock_error)?
+            .projects
+            .clone();
+        let mut error = AppError::NotFound(format!("worktree {worktree_id}"));
+        for project in projects {
+            match project.repo.resolve_worktree(worktree_id) {
+                Ok(worktree) => return Ok((project, worktree)),
+                Err(AppError::NotFound(_)) => {}
+                Err(err) => error = err,
+            }
+        }
+        Err(error)
+    }
+
+    pub fn terminal_cwd(&self, worktree_id: &str) -> Result<PathBuf, AppError> {
+        let (_, worktree) = self.resolve_worktree(worktree_id)?;
+        resolve_in_worktree(&worktree.path, "")
     }
 
     pub fn list_worktree_commits(&self, worktree_id: &str) -> Result<Vec<CommitInfo>, AppError> {
-        self.repo.list_worktree_commits(worktree_id)
+        let (project, worktree) = self.resolve_worktree(worktree_id)?;
+        project.repo.list_resolved_worktree_commits(&worktree)
     }
 
     pub fn list_worktree_diff(
@@ -102,8 +368,9 @@ impl NodService {
         target_ref: Option<&str>,
         base_ref: Option<&str>,
     ) -> Result<Vec<DiffFileSummary>, AppError> {
-        let wt = self.repo.resolve_worktree(worktree_id)?;
-        self.diff
+        let (project, wt) = self.resolve_worktree(worktree_id)?;
+        project
+            .diff
             .list_worktree_diff(&wt.id, &wt.path, scope, target_ref, base_ref)
     }
 
@@ -115,8 +382,9 @@ impl NodService {
         target_ref: Option<&str>,
         base_ref: Option<&str>,
     ) -> Result<DiffDetail, AppError> {
-        let wt = self.repo.resolve_worktree(worktree_id)?;
-        self.diff
+        let (project, wt) = self.resolve_worktree(worktree_id)?;
+        project
+            .diff
             .get_diff_file_detail(&wt.id, &wt.path, path, scope, target_ref, base_ref)
     }
 
@@ -129,8 +397,9 @@ impl NodService {
         content_hash: &str,
         viewed: bool,
     ) -> Result<(), AppError> {
-        let wt = self.repo.resolve_worktree(worktree_id)?;
-        self.viewed
+        let (project, wt) = self.resolve_worktree(worktree_id)?;
+        project
+            .viewed
             .set_viewed(&wt.id, scope, target_ref, path, content_hash, viewed)
     }
 
@@ -139,8 +408,8 @@ impl NodService {
         worktree_id: &str,
         dir: Option<&str>,
     ) -> Result<Vec<TreeEntry>, AppError> {
-        let wt = self.repo.resolve_worktree(worktree_id)?;
-        self.diff.list_worktree_tree(&wt.path, dir)
+        let (project, wt) = self.resolve_worktree(worktree_id)?;
+        project.diff.list_worktree_tree(&wt.path, dir)
     }
 
     pub fn read_worktree_file(
@@ -148,15 +417,19 @@ impl NodService {
         worktree_id: &str,
         path: &str,
     ) -> Result<FileContentResponse, AppError> {
-        let wt = self.repo.resolve_worktree(worktree_id)?;
-        self.diff.read_worktree_file(&wt.id, &wt.path, path)
+        let (project, wt) = self.resolve_worktree(worktree_id)?;
+        project.diff.read_worktree_file(&wt.id, &wt.path, path)
     }
 
     pub fn search_worktrees(&self, query: &SearchQuery) -> Result<Vec<SearchMatch>, AppError> {
         let worktrees = if query.worktree_id == ALL_WORKTREES {
-            self.repo.list_worktrees()?
+            // The current frontend can only open matches from the active project's list.
+            self.active_project()?
+                .map(|project| project.repo.list_worktrees())
+                .transpose()?
+                .unwrap_or_default()
         } else {
-            vec![self.repo.resolve_worktree(&query.worktree_id)?]
+            vec![self.resolve_worktree(&query.worktree_id)?.1]
         };
         let targets = worktrees
             .into_iter()
@@ -175,7 +448,7 @@ impl NodService {
         path: Option<&str>,
         editor: ExternalEditor,
     ) -> Result<(), AppError> {
-        let wt = self.repo.resolve_worktree(worktree_id)?;
+        let (_, wt) = self.resolve_worktree(worktree_id)?;
         self.editor.open(&wt.path, path, editor)
     }
 }

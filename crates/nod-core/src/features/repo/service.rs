@@ -46,6 +46,10 @@ impl RepoService {
         }
     }
 
+    pub fn project_name(&self) -> String {
+        dir_name(&self.root_dir)
+    }
+
     pub fn root_dir(&self) -> &str {
         &self.root_dir
     }
@@ -108,6 +112,13 @@ impl RepoService {
     /// * otherwise -> the latest [`RECENT_COMMIT_LIMIT`] commits
     pub fn list_worktree_commits(&self, worktree_id: &str) -> Result<Vec<CommitInfo>, AppError> {
         let worktree = self.resolve_worktree(worktree_id)?;
+        self.list_resolved_worktree_commits(&worktree)
+    }
+
+    pub fn list_resolved_worktree_commits(
+        &self,
+        worktree: &WorktreeInfo,
+    ) -> Result<Vec<CommitInfo>, AppError> {
         if worktree.head_sha.is_empty() {
             return Ok(Vec::new());
         }
@@ -171,6 +182,8 @@ impl RepoService {
         let dirty_count = count_dirty(&self.git.status(&path)?);
         Ok(WorktreeInfo {
             id: worktree_id_for(&path),
+            project_id: super::projects::project_id_for(&self.root_dir),
+            project_name: dir_name(&self.root_dir),
             name: dir_name(&path),
             is_main: !default_branch.name.is_empty()
                 && entry.branch_ref.as_deref().and_then(short_branch)

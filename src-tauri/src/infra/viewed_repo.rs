@@ -20,8 +20,12 @@ use super::atomic_fs::write_atomic;
 /// `%LOCALAPPDATA%\nod\state`, Linux `$XDG_DATA_HOME/nod/state`
 /// (fallback `~/.local/share/nod/state`).
 pub fn default_state_dir() -> Result<PathBuf, AppError> {
+    default_data_dir().map(|dir| dir.join("state"))
+}
+
+pub(crate) fn default_data_dir() -> Result<PathBuf, AppError> {
     dirs::data_local_dir()
-        .map(|d| d.join("nod").join("state"))
+        .map(|d| d.join("nod"))
         .ok_or_else(|| AppError::Io("user data directory is not available".to_string()))
 }
 
