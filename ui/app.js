@@ -8,7 +8,6 @@ const state = {
   worktrees: [],
   worktree: null,
   commits: null,
-  tab: "changed",
   diffMode: "unified",
   markdownMode: "source",
   annotate: false,
@@ -19,6 +18,8 @@ const state = {
   historyIndex: -1,
   commitRequest: 0,
   listRequest: 0,
+  treeRequest: 0,
+  worktreeButtons: new Map(),
   viewRequest: 0,
   repoRequest: 0,
   searchRequest: 0,
@@ -56,24 +57,63 @@ function status(message, isError = false, node = $("status")) {
 }
 
 function renderWorktrees() {
-  $("worktrees").replaceChildren(...state.worktrees.map((tree, index) => {
-    const name = element("span", tree.branch, "worktree-name");
-    const counts = element("small");
-    const progress = element("progress");
-    progress.setAttribute("aria-label", `${tree.branch} review progress`);
-    const item = button(null, () => {
-      if (tree.id !== state.worktree?.id) selectWorktree(tree.id);
-    }, "worktree");
-    item.title = tree.path;
-    item.setAttribute("aria-pressed", String(tree.id === state.worktree?.id));
-    item.append(name, counts, progress);
-    updateWorktreeProgress(item, tree, index);
-    return item;
+  const list = $("worktrees");
+  const focusedTree = document.activeElement?.dataset.worktreeId;
+  state.worktreeButtons.clear();
+  if (!state.projects.length) {
+    note(list, "Add project to start reviewing a Git repository.");
+    return;
+  }
+  list.replaceChildren(...state.projects.map(project => {
+    const group = element("section", null, "project-group");
+    const header = element("header", null, "project-heading");
+    const title = element("h3", project.name);
+    title.title = project.repo.root_dir;
+    const remove = button("×", () => changeProjects(() => invoke("remove_project", { projectId: project.id })));
+    remove.title = "Remove " + project.name;
+    remove.setAttribute("aria-label", remove.title);
+    header.append(title, remove);
+    group.append(header);
+    for (const tree of project.repo.worktrees) {
+      const progress = element("progress");
+      progress.setAttribute("aria-label", tree.branch + " review progress");
+      const item = button(null, () => {
+        if (tree.id !== state.worktree?.id) selectWorktree(tree.id, null, project.id);
+      }, "worktree");
+      item.title = tree.path;
+      item.dataset.worktreeId = tree.id;
+      item.setAttribute("aria-pressed", String(tree.id === state.worktree?.id));
+      item.append(element("span", tree.branch, "worktree-name"), element("small"), progress);
+      updateWorktreeProgress(item, tree, state.worktrees.indexOf(tree));
+      state.worktreeButtons.set(tree.id, item);
+      group.append(item);
+    }
+    return group;
   }));
+  state.worktreeButtons.get(focusedTree)?.focus({ preventScroll: true });
+}
+
+let changingProjects = false;
+
+async function changeProjects(change) {
+  if (changingProjects) return;
+  changingProjects = true;
+  $("add-project").disabled = true;
+  $("refresh").disabled = true;
+  try {
+    const added = await change();
+    if (added !== null) await refreshRepository(true, added?.id);
+  } catch (error) {
+    status(errorMessage(error), true);
+  } finally {
+    changingProjects = false;
+    $("add-project").disabled = false;
+    $("refresh").disabled = false;
+  }
 }
 
 function updateWorktreeProgress(item, tree, index) {
-  const shortcut = index < 9 ? `Alt+${index + 1} · ` : "";
+  const shortcut = index >= 0 && index < 9 ? `Alt+${index + 1} · ` : "";
   item.classList.toggle("review-complete", updateViewedCount(item.querySelector("small"),
     tree.viewed_count, tree.dirty_count, shortcut));
   const progress = item.querySelector("progress");
@@ -99,14 +139,14 @@ async function readAfterViewedWrite(read) {
   return result;
 }
 
-async function refreshRepository(reload = false) {
+async function refreshRepository(reload = false, preferredProjectId = null) {
   const request = ++state.repoRequest;
   if (reload) status("Refreshing repository…");
   try {
     const workspace = await readAfterViewedWrite(() => invoke("get_workspace_context"));
     if (request !== state.repoRequest) return;
     state.projects = workspace.projects;
-    const project = state.projects.find(item => item.id === state.project?.id)
+    const project = state.projects.find(item => item.id === (preferredProjectId ?? state.project?.id))
       ?? state.projects.find(item => item.id === workspace.active_project_id)
       ?? state.projects[0];
     showProject(project);
@@ -121,10 +161,11 @@ async function refreshRepository(reload = false) {
         const selection = state.selection;
         void loadCommits(selected);
         void loadFiles();
+        void loadProjectFiles();
         if (selection) void openFile(selection.kind, selection.path, selection.search, false);
       }
     }
-    if (reload) status(state.worktree ? "" : "No worktrees found.");
+    if (reload) status(state.worktree ? "" : project ? "No worktrees found." : "Add project to start reviewing.");
   } catch (error) {
     if (request === state.repoRequest) status(errorMessage(error), true);
   }
@@ -158,6 +199,7 @@ function selectWorktree(id, scopeArgs = null, projectId = null) {
   renderWorktrees();
   clearViewer();
   void loadFiles();
+  void loadProjectFiles();
   if (state.worktree) void loadCommits(state.worktree);
   if (previousId !== state.worktree?.id) {
     window.dispatchEvent(new CustomEvent("nod:worktree-changed", {
@@ -242,33 +284,42 @@ function note(container, message) {
 async function loadFiles() {
   const request = ++state.listRequest;
   const list = $("file-list");
-  const worktreeId = state.worktree?.id;
-  const isTree = state.tab === "all";
   const args = diffArgs();
   state.changes = [];
   $("mark-all").disabled = true;
   $("changed-count").textContent = "";
-  $("changed-actions").hidden = isTree;
-  $("all-tab").setAttribute("aria-pressed", String(isTree));
-  $("changed-tab").setAttribute("aria-pressed", String(!isTree));
 
-  if (!worktreeId || (!isTree && !args)) {
-    note(list, worktreeId ? (state.commits ? "No commits available." : "Loading commits…") : "No worktrees.");
+  if (!args) {
+    const message = !state.worktree ? "No worktrees."
+      : state.commits ? "No commits available." : "Loading commits…";
+    note(list, message);
     return;
   }
   note(list, "Loading files…");
   try {
-    if (isTree) {
-      const entries = await invoke("list_worktree_tree", { worktreeId, dir: null });
-      if (request === state.listRequest) renderTree(list, entries, worktreeId, request);
-    } else {
-      const files = await readAfterViewedWrite(() => invoke("list_worktree_diff", args));
-      if (request !== state.listRequest) return;
-      state.changes = files;
-      renderChanges(args);
-    }
+    const files = await readAfterViewedWrite(() => invoke("list_worktree_diff", args));
+    if (request !== state.listRequest) return;
+    state.changes = files;
+    renderChanges(args);
   } catch (error) {
     if (request === state.listRequest) note(list, errorMessage(error));
+  }
+}
+
+async function loadProjectFiles() {
+  const request = ++state.treeRequest;
+  const list = $("project-file-list");
+  const worktreeId = state.worktree?.id;
+  if (!worktreeId) {
+    note(list, "No worktrees.");
+    return;
+  }
+  note(list, "Loading files…");
+  try {
+    const entries = await invoke("list_worktree_tree", { worktreeId, dir: null });
+    if (request === state.treeRequest) renderTree(list, entries, worktreeId, request);
+  } catch (error) {
+    if (request === state.treeRequest) note(list, errorMessage(error));
   }
 }
 
@@ -327,15 +378,14 @@ function applyViewedChanges(args, changes, viewed, countDelta) {
     if (summary && changed.get(summary.path) === summary.content_hash) summary.viewed = viewed;
   }
   if (args.scope === "uncommitted") {
-    const index = state.worktrees.findIndex(tree => tree.id === args.worktreeId);
-    if (index !== -1) {
-      const tree = state.worktrees[index];
+    const tree = projectForWorktree(args.worktreeId)?.repo.worktrees.find(tree => tree.id === args.worktreeId);
+    if (tree) {
       tree.viewed_count += countDelta;
-      const item = $("worktrees").children[index];
-      if (item) updateWorktreeProgress(item, tree, index);
+      const item = state.worktreeButtons.get(tree.id);
+      if (item) updateWorktreeProgress(item, tree, state.worktrees.indexOf(tree));
     }
   }
-  if (state.tab === "changed" && state.changes.length) updateViewedControls();
+  if (state.changes.length) updateViewedControls();
 }
 
 function saveViewed(args, files, viewed) {
@@ -385,7 +435,7 @@ function fileButton(kind, path, label, className) {
 }
 
 function updateFileSelection() {
-  for (const item of $("file-list").querySelectorAll("button[data-path]")) {
+  for (const item of document.querySelectorAll(".file-list button[data-path]")) {
     const current = item.dataset.kind === state.selection?.kind && item.dataset.path === state.selection.path;
     item.setAttribute("aria-current", String(current));
   }
@@ -448,7 +498,7 @@ function renderTree(container, entries, worktreeId, request) {
       note(children, "Loading directory…");
       try {
         const descendants = await invoke("list_worktree_tree", { worktreeId, dir: entry.path });
-        if (request === state.listRequest) renderTree(children, descendants, worktreeId, request);
+        if (request === state.treeRequest) renderTree(children, descendants, worktreeId, request);
       } catch (error) {
         requested = false;
         note(children, errorMessage(error));
@@ -495,7 +545,7 @@ function navigateHistory(direction) {
       selectWorktree(worktreeId, location.args);
     } else if (location.kind === "diff") {
       restoreScope(location.args);
-      if (state.tab === "changed") void loadFiles();
+      void loadFiles();
     }
     void openFile(location.kind, location.path, location.search, false);
     return;
@@ -1056,7 +1106,6 @@ async function search(event) {
     const matches = await invoke("search_worktrees", { query });
     if (request !== state.searchRequest || !$("search").open) return;
     status(matches.length ? `${matches.length} results` : "No results.", false, feedback);
-    const showProjectName = state.projects.length > 1;
     results.replaceChildren(...matches.map(match => {
       const line = match.line == null ? "" : `:${match.line}:${match.column}`;
       const hit = button(null, () => {
@@ -1072,7 +1121,7 @@ async function search(event) {
         };
         void openFile("file", match.path, search);
       }, "search-hit");
-      const names = showProjectName && match.project_name
+      const names = match.project_name
         ? [match.project_name, match.worktree_name]
         : [match.worktree_name];
       const label = element("span", names.join(" / ") + " / ");
@@ -1092,8 +1141,7 @@ async function search(event) {
 }
 
 function setupTerminalPane() {
-  const pane = $("terminal-pane");
-  const handle = $("terminal-resize");
+  const pane = $("panel-terminal");
   const toggle = $("terminal-toggle");
   const newTab = $("terminal-new");
   const tabList = $("terminal-tabs");
@@ -1273,7 +1321,8 @@ function setupTerminalPane() {
     viewport.append(output);
     if (active) active.output.hidden = true;
     term.open(output);
-    term.onData(text => sendInput(tab, Array.from(encoder.encode(text))));
+    term.onData(text => sendText(tab, text));
+    setupClipboard(tab);
     term.onBinary(text => sendInput(tab, Array.from(text, char => char.charCodeAt(0))));
     setTitle(tab, label);
     tabs.push(tab);
@@ -1319,46 +1368,84 @@ function setupTerminalPane() {
   observer.observe(viewport);
   updateControls();
 
-  function setHeight(height) {
-    const workspaceHeight = $("workspace").clientHeight;
-    const maximum = Math.max(0, workspaceHeight - 150);
-    const minimum = Math.min(80, maximum);
-    const size = Math.round(Math.min(maximum, Math.max(minimum, height)));
-    pane.style.height = size + "px";
-    handle.setAttribute("aria-valuemin", String(minimum));
-    handle.setAttribute("aria-valuemax", String(maximum));
-    handle.setAttribute("aria-valuenow", String(size));
+  pane.addEventListener("nod:terminal-shown", () => {
+    if (!tabs.length && !newTab.disabled) openTab();
+    else selectTab(active);
+  });
+
+  function sendText(tab, text) {
+    if (text) sendInput(tab, Array.from(encoder.encode(text)));
   }
 
-  toggle.addEventListener("click", () => {
-    pane.hidden = !pane.hidden;
-    toggle.setAttribute("aria-expanded", String(!pane.hidden));
-    if (pane.hidden) {
-      toggle.focus();
-    } else {
-      setHeight(parseFloat(pane.style.height) || $("workspace").clientHeight * .35);
-      if (!tabs.length && !newTab.disabled) openTab();
-      else selectTab(active);
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const previous = document.activeElement;
+      const field = element("textarea", null, "clipboard-fallback");
+      field.value = text;
+      field.readOnly = true;
+      document.body.append(field);
+      try {
+        field.select();
+        if (!document.execCommand("copy")) throw new Error("Clipboard copy failed.");
+      } finally {
+        field.remove();
+        previous?.focus({ preventScroll: true });
+      }
     }
-  });
-  let drag;
-  handle.addEventListener("pointerdown", event => {
-    if (event.button !== 0) return;
-    drag = { pointerId: event.pointerId, y: event.clientY, height: pane.offsetHeight };
-    handle.setPointerCapture(event.pointerId);
-  });
-  handle.addEventListener("pointermove", event => {
-    if (drag?.pointerId === event.pointerId) setHeight(drag.height + drag.y - event.clientY);
-  });
-  handle.addEventListener("lostpointercapture", () => { drag = null; });
-  handle.addEventListener("keydown", event => {
-    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-    event.preventDefault();
-    setHeight(pane.offsetHeight + (event.key === "ArrowUp" ? 16 : -16));
-  });
-  window.addEventListener("resize", () => {
-    if (!pane.hidden) setHeight(pane.offsetHeight);
-  });
+  }
+
+  function setupClipboard(tab) {
+    const { term, output } = tab;
+    const mac = /Mac/.test(navigator.platform);
+    const report = error => tabStatus(tab, errorMessage(error), true);
+
+    async function pasteFromClipboard() {
+      try {
+        sendText(tab, await navigator.clipboard.readText());
+      } catch (error) {
+        report(error);
+      }
+    }
+
+    term.attachCustomKeyEventHandler(event => {
+      if (event.type !== "keydown" || event.isComposing || event.altKey) return true;
+      const key = event.key.toLowerCase();
+      const control = event.ctrlKey && !event.metaKey;
+      const command = mac && event.metaKey && !event.ctrlKey;
+      if (key === "c" && (command || (control && (!mac || event.shiftKey))) && term.hasSelection()) {
+        event.preventDefault();
+        void copyText(term.getSelection()).catch(report);
+        return false;
+      }
+      if (key === "v" && control && event.shiftKey) {
+        event.preventDefault();
+        void pasteFromClipboard();
+        return false;
+      }
+      // The capture listener owns native paste events, including external input.
+      if (key === "v" && !event.shiftKey && (command || (!mac && control))) return false;
+      return true;
+    });
+
+    output.addEventListener("paste", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      sendText(tab, event.clipboardData?.getData("text/plain"));
+    }, { capture: true });
+    output.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (term.hasSelection()) {
+        const selection = term.getSelection();
+        term.clearSelection();
+        void copyText(selection).catch(report);
+      } else {
+        void pasteFromClipboard();
+      }
+    }, { capture: true });
+  }
 }
 
 function setupHistoryShortcuts() {
@@ -1399,9 +1486,13 @@ function setupHistoryShortcuts() {
     render();
   }
 
-  $("open-shortcuts").addEventListener("click", () => dialog.showModal());
+  $("open-shortcuts").addEventListener("click", () => {
+    dialog.showModal();
+    $("open-shortcuts").setAttribute("aria-expanded", "true");
+  });
   $("close-shortcuts").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
+    $("open-shortcuts").setAttribute("aria-expanded", "false");
     recording = null;
     status(instructions, false, feedback);
     render();
@@ -1460,24 +1551,269 @@ function setupHistoryShortcuts() {
   };
 }
 
+function setupLayout() {
+  const sides = ["left", "right", "top", "bottom"];
+  const names = {
+    projects: "Projects",
+    diff_files: "Changed Files",
+    project_files: "All Files",
+    terminal: "Terminal",
+  };
+  const defaults = {
+    version: 1,
+    layout: {
+      project_bar: { position: "top", size: 44 },
+      docks: { left: { size: 300 }, right: { size: 300 }, top: { size: 240 }, bottom: { size: 260 } },
+      panels: {
+        projects: { position: "left", slot: 1, visible: true },
+        diff_files: { position: "left", slot: 2, visible: true },
+        project_files: { position: "left", slot: 2, visible: false },
+        terminal: { position: "bottom", slot: 1, visible: false },
+      },
+    },
+  };
+  const workspace = $("workspace");
+  const dialog = $("settings-dialog");
+  const form = $("settings-form");
+  const feedback = $("settings-status");
+  const terminalToggle = $("terminal-toggle");
+  const icons = $("panel-icons").content;
+  const dockSizes = {};
+  let settings;
+  let busy = false;
+  let activeSlots;
+  const panels = Object.entries(names).map(([name, label]) => {
+    const id = name.replace("_", "-");
+    const node = $("panel-" + id);
+    const control = button(null, () => togglePanel(name), "icon-button");
+    control.append(icons.querySelector('[data-icon="' + id + '"] svg').cloneNode(true));
+    control.title = label;
+    control.setAttribute("aria-label", label);
+    control.setAttribute("aria-controls", node.id);
+    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees") };
+  });
+
+  function slotKey(position, slot) {
+    return position + "-" + slot;
+  }
+
+  function applySettings(value) {
+    settings = value;
+    activeSlots = new Map();
+    for (const [name, { position, slot, visible }] of Object.entries(settings.layout.panels)) {
+      const key = slotKey(position, slot);
+      if (visible && !activeSlots.has(key)) activeSlots.set(key, name);
+    }
+    const bar = settings.layout.project_bar;
+    workspace.dataset.projectBar = bar.position;
+    workspace.style.setProperty("--project-bar-size", bar.size + "px");
+    $("project-bar").hidden = bar.position === "hidden";
+    for (const side of sides) setDockSize(side, settings.layout.docks[side].size);
+    renderLayout();
+  }
+
+  function renderLayout() {
+    for (const panel of panels) {
+      const { name, node, control, scroll } = panel;
+      const { position, slot } = settings.layout.panels[name];
+      const key = slotKey(position, slot);
+      const host = $("slot-" + key);
+      const visible = activeSlots.get(key) === name;
+      const activity = $("activity-" + position);
+      if (!node.hidden && scroll) panel.scrollTop = scroll.scrollTop;
+      if (control.parentElement !== activity) activity.append(control);
+      if (node.parentElement !== host) host.append(node);
+      node.hidden = !visible;
+      control.setAttribute("aria-pressed", String(visible));
+    }
+    for (const side of sides) {
+      $("activity-" + side).hidden = !Object.values(settings.layout.panels).some(panel => panel.position === side);
+      const first = $("slot-" + slotKey(side, 1));
+      const second = $("slot-" + slotKey(side, 2));
+      first.hidden = !activeSlots.has(slotKey(side, 1));
+      second.hidden = !activeSlots.has(slotKey(side, 2));
+      $("dock-" + side).hidden = first.hidden && second.hidden;
+    }
+    for (const { node, scroll, scrollTop } of panels) {
+      if (!node.hidden && scroll && scrollTop !== undefined) scroll.scrollTop = scrollTop;
+    }
+    terminalToggle.setAttribute("aria-expanded", String(!$("panel-terminal").hidden));
+  }
+
+  function togglePanel(name) {
+    const { position, slot } = settings.layout.panels[name];
+    const key = slotKey(position, slot);
+    if (activeSlots.get(key) === name) activeSlots.delete(key);
+    else activeSlots.set(key, name);
+    renderLayout();
+    const terminal = $("panel-terminal");
+    if (name === "terminal" && !terminal.hidden) terminal.dispatchEvent(new Event("nod:terminal-shown"));
+  }
+
+  function sizeRange(side) {
+    return side === "left" || side === "right" ? [180, 600] : [120, 700];
+  }
+
+  function setDockSize(side, requested) {
+    const [min, max] = sizeRange(side);
+    const size = Math.min(max, Math.max(min, Math.round(requested)));
+    dockSizes[side] = size;
+    workspace.style.setProperty("--" + side + "-size", size + "px");
+    const handle = $("dock-" + side).querySelector(".dock-resize");
+    handle.setAttribute("aria-valuenow", String(size));
+  }
+
+  for (const side of sides) {
+    const dock = $("dock-" + side);
+    const handle = dock.querySelector(".dock-resize");
+    const horizontal = side === "left" || side === "right";
+    const direction = side === "left" || side === "top" ? 1 : -1;
+    const coordinate = event => horizontal ? event.clientX : event.clientY;
+    const [min, max] = sizeRange(side);
+    handle.setAttribute("aria-valuemin", String(min));
+    handle.setAttribute("aria-valuemax", String(max));
+    let drag;
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      const size = horizontal ? dock.offsetWidth : dock.offsetHeight;
+      drag = { id: event.pointerId, start: coordinate(event), size };
+      handle.setPointerCapture(drag.id);
+    });
+    handle.addEventListener("pointermove", event => {
+      if (drag?.id === event.pointerId) setDockSize(side, drag.size + direction * (coordinate(event) - drag.start));
+    });
+    handle.addEventListener("lostpointercapture", () => { drag = null; });
+    handle.addEventListener("keydown", event => {
+      const forward = horizontal ? "ArrowRight" : "ArrowDown";
+      const backward = horizontal ? "ArrowLeft" : "ArrowUp";
+      if (event.key !== forward && event.key !== backward) return;
+      event.preventDefault();
+      setDockSize(side, dockSizes[side] + direction * (event.key === forward ? 16 : -16));
+    });
+  }
+
+  function selectField(values) {
+    const field = element("select");
+    field.append(...values.map(value => option(String(value), value)));
+    return field;
+  }
+
+  function numberField(min, max) {
+    const field = element("input");
+    field.type = "number";
+    field.required = true;
+    field.min = min;
+    field.max = max;
+    return field;
+  }
+
+  function addField(container, name, label, field) {
+    field.name = name;
+    const wrapper = element("label", label);
+    wrapper.append(field);
+    container.append(wrapper);
+  }
+
+  for (const [name, label] of Object.entries(names)) {
+    const row = element("fieldset", null, "settings-panel-row");
+    row.append(element("legend", label));
+    addField(row, name + "-position", "Side", selectField(sides));
+    addField(row, name + "-slot", "Slot", selectField([1, 2]));
+    const visible = element("input");
+    visible.type = "checkbox";
+    addField(row, name + "-visible", "Initially visible", visible);
+    $("settings-panels").append(row);
+  }
+  for (const side of sides) addField($("settings-docks"), side, side, numberField(...sizeRange(side)));
+  addField($("settings-project-bar"), "bar-position", "Side", selectField([...sides, "hidden"]));
+  addField($("settings-project-bar"), "bar-size", "Size (px)", numberField(28, 320));
+
+  const field = name => form.elements.namedItem(name);
+
+  function populateSettings() {
+    const { project_bar, docks, panels } = settings.layout;
+    for (const [name, panel] of Object.entries(panels)) {
+      field(name + "-position").value = panel.position;
+      field(name + "-slot").value = panel.slot;
+      field(name + "-visible").checked = panel.visible;
+    }
+    for (const side of sides) field(side).value = docks[side].size;
+    field("bar-position").value = project_bar.position;
+    field("bar-size").value = project_bar.size;
+  }
+
+  async function runSettings(action) {
+    if (busy) return;
+    busy = true;
+    for (const control of form.elements) control.disabled = true;
+    try {
+      await action();
+    } catch (error) {
+      status(errorMessage(error), true, dialog.open ? feedback : $("status"));
+    } finally {
+      for (const control of form.elements) control.disabled = false;
+      busy = false;
+    }
+  }
+
+  terminalToggle.addEventListener("click", () => togglePanel("terminal"));
+  applySettings(defaults);
+  if (!invoke) return;
+  const open = $("open-settings");
+  open.addEventListener("click", () => {
+    populateSettings();
+    status("", false, feedback);
+    dialog.showModal();
+    open.setAttribute("aria-expanded", "true");
+  });
+  $("close-settings").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => open.setAttribute("aria-expanded", "false"));
+  dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
+
+  $("reload-settings").addEventListener("click", () => runSettings(async () => {
+    applySettings(await invoke("get_app_settings"));
+    populateSettings();
+    status("Settings reloaded.", false, feedback);
+  }));
+  $("open-settings-file").addEventListener("click", () => runSettings(async () => {
+    await invoke("open_settings_in_editor", { editor: $("settings-editor").value });
+    status("Opened settings.json.", false, feedback);
+  }));
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const layout = {
+      project_bar: { position: field("bar-position").value, size: field("bar-size").valueAsNumber },
+      docks: Object.fromEntries(sides.map(side => [side, { size: field(side).valueAsNumber }])),
+      panels: Object.fromEntries(Object.keys(names).map(name => [name, {
+        position: field(name + "-position").value,
+        slot: Number(field(name + "-slot").value),
+        visible: field(name + "-visible").checked,
+      }])),
+    };
+    void runSettings(async () => {
+      applySettings(await invoke("save_app_settings", { settings: { version: settings.version, layout } }));
+      dialog.close();
+    });
+  });
+
+  open.disabled = true;
+  void runSettings(async () => applySettings(await invoke("get_app_settings")))
+    .finally(() => { open.disabled = false; });
+}
+
 function setup() {
   setupTerminalPane();
+  setupLayout();
   if (!invoke) {
     status("Tauri runtime not detected.", true);
     return;
   }
+  $("add-project").addEventListener("click", () => changeProjects(() => invoke("add_project_via_dialog")));
   $("refresh").addEventListener("click", () => refreshRepository(true));
   for (const id of ["scope", "base-ref", "target-ref"]) {
     $(id).addEventListener("change", () => {
       updateScopeControls();
       if (state.selection?.kind === "diff") clearViewer();
-      if (state.tab === "changed") void loadFiles();
-    });
-  }
-  for (const tab of ["changed", "all"]) {
-    $(`${tab}-tab`).addEventListener("click", () => {
-      if (state.tab === tab) return;
-      state.tab = tab;
       void loadFiles();
     });
   }
@@ -1503,6 +1839,7 @@ function setup() {
   }
   $("open-editor").addEventListener("click", openEditor);
   $("file-list").addEventListener("keydown", handleFileListKey);
+  $("project-file-list").addEventListener("keydown", handleFileListKey);
   $("find-file").addEventListener("click", () => openSearch("file"));
   $("find-text").addEventListener("click", () => openSearch("grep"));
   $("search-form").addEventListener("submit", search);
@@ -1513,7 +1850,7 @@ function setup() {
 
   const handleHistoryShortcut = setupHistoryShortcuts();
   window.addEventListener("keydown", event => {
-    if (event.defaultPrevented || $("terminal-rename").open) return;
+    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open) return;
     if (handleHistoryShortcut(event)) return;
     const key = event.key.toLowerCase();
     const command = (event.ctrlKey || event.metaKey) && !event.altKey;

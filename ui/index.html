@@ -13,23 +13,86 @@
 <body>
   <header class="app-bar">
     <div class="brand">nod</div>
-    <span id="repo-path"></span>
     <div class="toolbar">
       <button id="find-file" type="button">Find file <kbd>⌘/Ctrl P</kbd></button>
       <button id="find-text" type="button">Find in files <kbd>⌘/Ctrl ⇧ F</kbd></button>
-      <button id="terminal-toggle" type="button" aria-expanded="false" aria-controls="terminal-pane">Terminal</button>
-      <button id="open-shortcuts" type="button">Shortcuts</button>
+      <button id="terminal-toggle" class="icon-button" type="button" aria-label="Terminal" title="Terminal" aria-expanded="false" aria-controls="panel-terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></button>
+      <button id="open-shortcuts" class="icon-button" type="button" aria-label="Shortcuts" title="Shortcuts" aria-expanded="false" aria-controls="shortcuts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h1m4 0h1m4 0h1M6 12h1m4 0h1m4 0h1M7 15h10"/></svg></button>
+      <button id="open-settings" class="icon-button" type="button" aria-label="Settings" title="Settings" aria-expanded="false" aria-controls="settings-dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--surface)"/><circle cx="15" cy="12" r="2" fill="var(--surface)"/><circle cx="10" cy="18" r="2" fill="var(--surface)"/></svg></button>
     </div>
   </header>
   <div class="workspace" id="workspace">
-    <aside class="sidebar" aria-label="Repository navigation">
-      <section class="worktrees">
-        <header class="section-bar">
-          <h2>Worktrees</h2>
-          <button id="refresh" type="button">Refresh</button>
+    <div id="project-bar"><span id="repo-path"></span></div>
+    <div class="dock-frame">
+      <div class="activity-bar" id="activity-top" role="group" aria-label="top panels" hidden></div>
+      <div class="dock" id="dock-top" hidden>
+        <div class="dock-slot" id="slot-top-1" hidden></div>
+        <div class="dock-slot" id="slot-top-2" hidden></div>
+        <div class="dock-resize" role="separator" aria-label="Resize top dock"
+          aria-orientation="horizontal" tabindex="0"></div>
+      </div>
+      <div class="activity-bar" id="activity-left" role="group" aria-label="left panels" hidden></div>
+      <div class="dock" id="dock-left" hidden>
+        <div class="dock-slot" id="slot-left-1" hidden></div>
+        <div class="dock-slot" id="slot-left-2" hidden></div>
+        <div class="dock-resize" role="separator" aria-label="Resize left dock"
+          aria-orientation="vertical" tabindex="0"></div>
+      </div>
+      <div class="activity-bar" id="activity-right" role="group" aria-label="right panels" hidden></div>
+      <div class="dock" id="dock-right" hidden>
+        <div class="dock-slot" id="slot-right-1" hidden></div>
+        <div class="dock-slot" id="slot-right-2" hidden></div>
+        <div class="dock-resize" role="separator" aria-label="Resize right dock"
+          aria-orientation="vertical" tabindex="0"></div>
+      </div>
+      <div class="activity-bar" id="activity-bottom" role="group" aria-label="bottom panels" hidden></div>
+      <div class="dock" id="dock-bottom" hidden>
+        <div class="dock-slot" id="slot-bottom-1" hidden></div>
+        <div class="dock-slot" id="slot-bottom-2" hidden></div>
+        <div class="dock-resize" role="separator" aria-label="Resize bottom dock"
+          aria-orientation="horizontal" tabindex="0"></div>
+      </div>
+      <main class="viewer">
+        <header class="viewer-bar">
+          <div class="segments" role="group" aria-label="File history">
+            <button id="history-back" type="button" aria-label="Back" disabled>←</button>
+            <button id="history-forward" type="button" aria-label="Forward" disabled>→</button>
+          </div>
+          <div id="viewer-path">Review</div>
+          <div class="toolbar">
+            <button id="toggle-blame" type="button" aria-pressed="false" disabled>Annotate</button>
+            <div id="md-modes" class="segments" role="group" aria-label="Markdown view" hidden>
+              <button id="md-source" type="button" aria-pressed="true">Source</button>
+              <button id="md-preview" type="button" aria-pressed="false">Preview</button>
+            </div>
+            <div id="diff-modes" class="segments" role="group" aria-label="Diff layout" hidden>
+              <button id="unified" type="button" aria-pressed="true">Unified</button>
+              <button id="split" type="button" aria-pressed="false">Split</button>
+            </div>
+            <select id="editor" aria-label="External editor">
+              <option value="code">VS Code</option>
+              <option value="cursor">Cursor</option>
+              <option value="zed">Zed</option>
+            </select>
+            <button id="open-editor" type="button" disabled>Open</button>
+          </div>
         </header>
-        <div id="worktrees"></div>
-      </section>
+        <div id="warning" class="warning" role="status" hidden></div>
+        <div id="viewer-content" class="viewer-content"><p class="empty">Select a file to review.</p></div>
+      </main>
+    </div>
+    <section id="panel-projects" class="panel" aria-labelledby="projects-title" hidden>
+      <header class="section-bar">
+        <h2 id="projects-title">Worktrees</h2>
+        <div class="toolbar">
+          <button id="add-project" type="button" aria-label="Add project" title="Add project">+</button>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+      </header>
+      <div id="worktrees"></div>
+    </section>
+    <section id="panel-diff-files" class="panel" aria-labelledby="changed-title" hidden>
+      <header class="section-bar"><h2 id="changed-title">Changed Files</h2></header>
       <section class="scope" aria-label="Diff scope">
         <label for="scope">Scope</label>
         <select id="scope" disabled>
@@ -40,47 +103,17 @@
         <label id="base-control" hidden>From <select id="base-ref"></select></label>
         <label id="target-control" hidden><span id="target-label">Commit</span> <select id="target-ref"></select></label>
       </section>
-      <div class="tabs" role="group" aria-label="File lists">
-        <button id="changed-tab" type="button" aria-pressed="true">Changed Files</button>
-        <button id="all-tab" type="button" aria-pressed="false">All Files</button>
-      </div>
-      <div id="changed-actions" class="section-bar">
+      <div class="section-bar">
         <span id="changed-count"></span>
         <button id="mark-all" type="button" disabled>Mark all viewed</button>
       </div>
-      <div id="file-list" class="file-list" role="group" aria-label="File list" tabindex="0"></div>
-    </aside>
-    <main class="viewer">
-      <header class="viewer-bar">
-        <div class="segments" role="group" aria-label="File history">
-          <button id="history-back" type="button" aria-label="Back" disabled>←</button>
-          <button id="history-forward" type="button" aria-label="Forward" disabled>→</button>
-        </div>
-        <div id="viewer-path">Review</div>
-        <div class="toolbar">
-          <button id="toggle-blame" type="button" aria-pressed="false" disabled>Annotate</button>
-          <div id="md-modes" class="segments" role="group" aria-label="Markdown view" hidden>
-            <button id="md-source" type="button" aria-pressed="true">Source</button>
-            <button id="md-preview" type="button" aria-pressed="false">Preview</button>
-          </div>
-          <div id="diff-modes" class="segments" role="group" aria-label="Diff layout" hidden>
-            <button id="unified" type="button" aria-pressed="true">Unified</button>
-            <button id="split" type="button" aria-pressed="false">Split</button>
-          </div>
-          <select id="editor" aria-label="External editor">
-            <option value="code">VS Code</option>
-            <option value="cursor">Cursor</option>
-            <option value="zed">Zed</option>
-          </select>
-          <button id="open-editor" type="button" disabled>Open</button>
-        </div>
-      </header>
-      <div id="warning" class="warning" role="status" hidden></div>
-      <div id="viewer-content" class="viewer-content"><p class="empty">Select a file to review.</p></div>
-    </main>
-    <section id="terminal-pane" aria-label="Terminal" hidden>
-      <div id="terminal-resize" role="separator" aria-label="Terminal height" aria-orientation="horizontal"
-        aria-valuemin="0" aria-valuemax="100" aria-valuenow="40" tabindex="0"></div>
+      <div id="file-list" class="file-list" role="group" aria-label="Changed files" tabindex="0"></div>
+    </section>
+    <section id="panel-project-files" class="panel" aria-labelledby="all-files-title" hidden>
+      <header class="section-bar"><h2 id="all-files-title">All Files</h2></header>
+      <div id="project-file-list" class="file-list" role="group" aria-label="All files" tabindex="0"></div>
+    </section>
+    <section id="panel-terminal" class="panel" aria-label="Terminal" hidden>
       <div class="terminal-bar">
         <button id="terminal-new" type="button" disabled>New tab</button>
         <div id="terminal-tabs" role="group" aria-label="Terminal sessions"></div>
@@ -92,6 +125,43 @@
     </section>
   </div>
   <footer id="status" role="status">Loading repository…</footer>
+  <template id="panel-icons">
+    <span data-icon="projects"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18m-12 0v11"/></svg></span>
+    <span data-icon="diff-files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h5m-2.5-2.5v5M8 17h5"/></svg></span>
+    <span data-icon="project-files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z"/></svg></span>
+    <span data-icon="terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span>
+  </template>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <form id="settings-form">
+      <header class="section-bar">
+        <h2 id="settings-title">Layout settings</h2>
+        <button id="close-settings" type="button">Close</button>
+      </header>
+      <fieldset>
+        <legend>Panels</legend>
+        <div id="settings-panels"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Default dock sizes (px)</legend>
+        <div id="settings-docks"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Project path bar</legend>
+        <div id="settings-project-bar"></div>
+      </fieldset>
+      <div class="toolbar settings-actions">
+        <select id="settings-editor" aria-label="Settings editor">
+          <option value="code">VS Code</option>
+          <option value="cursor">Cursor</option>
+          <option value="zed">Zed</option>
+        </select>
+        <button id="open-settings-file" type="button">Open settings.json</button>
+        <button id="reload-settings" type="button">Reload settings.json</button>
+        <button type="submit">Save</button>
+      </div>
+      <p id="settings-status" role="status"></p>
+    </form>
+  </dialog>
   <dialog id="search" aria-labelledby="search-title">
     <form id="search-form" role="search">
       <header class="section-bar">

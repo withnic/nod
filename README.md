@@ -83,7 +83,7 @@ cargo test --workspace
 
 ## Run
 
-Run `nod [path]` with the binary on `PATH`, or use either command below
+Run `nod [path...]` with the binary on `PATH`, or use either command below
 from the workspace.
 
 ```sh
@@ -109,9 +109,9 @@ error.
 | `Enter` on the open file in **Changed Files** | Mark the file viewed. |
 | `↑` / `↓` in the file list | Open the previous or next visible file. |
 | `Escape` | Dismiss the search dialog. |
-| `↑/↓` on the terminal divider | Increase or decrease the terminal height. |
+| Arrow keys on a dock divider | Resize the dock along its width or height. |
 | `Enter`, `Backspace`, arrow keys in the terminal | Send input to the active shell. |
-| `Ctrl+C`, `Ctrl+D` in the terminal | Send the interrupt and EOF input bytes to the active shell. |
+| `Ctrl+C`, `Ctrl+D` in the terminal | Copy the selection with Ctrl+C, or interrupt the shell when there is no selection. Ctrl+D sends EOF input. |
 
 ## 手動確認手順
 
@@ -159,3 +159,58 @@ error.
    on stderr may be absent in the calling terminal. Compare with
    `cargo run -p nod -- --help` and `cargo run -p nod -- --unknown` to check
    stdout and stderr with a debug build.
+
+### Phase 09 review features
+
+Use **+** in **Worktrees** to add another Git repository, or pass multiple
+paths with `nod path1 path2`. Each project has its own worktree group. Select
+any worktree to change the review target and project path. Use **×** to remove
+a project from the list.
+
+Use the **Settings** gear to assign Projects, Changed Files, All Files and
+Terminal to either slot on any edge. Set their initial visibility, default dock
+sizes and project path bar position or size. The outer icon bars toggle panels
+for the current window. Drag a dock divider to resize it for the current
+window. **Save** writes the default layout to `settings.json`.
+**Open settings.json** uses the selected Code, Cursor or Zed editor, and
+**Reload settings.json** applies external edits.
+
+**Annotate** shows blame on tracked source lines in file and diff views.
+Markdown files have **Source** and **Preview** modes, supported images open
+inline, and ignored entries are dimmed in **All Files**. Both search modes
+support current-worktree, current-project and all-project scopes, extension
+filters and an **Include test files** checkbox.
+
+### Phase 09 manual checks
+
+1. Add a second repository with **+** and select worktrees across both projects.
+   Check the project path, scope, diff data, dirty and viewed counts, and Back
+   and Forward across projects. Use **Refresh**, remove a project with **×**,
+   and restart while retaining a project to check persistence. Remove the last
+   project and check the **Add project** prompt.
+2. Set **Changed Files** and **All Files** to the same side and slot. Open All
+   Files, expand a folder and scroll. Switch via the outer icons and switch
+   back. Check that the folder, selected item and scroll position persist.
+   Click the active icon again to hide the panel, then reopen it.
+3. Open `settings.json` from Settings. Set `diff_files` to `right` slot `1` and
+   `project_files` to `right` slot `2`, with both visible, then reload. Check
+   vertical stacking and that either remaining panel fills the dock when the
+   other is hidden. Hide both and check that only the icon bar remains. Move
+   panels to the top, bottom and left, test horizontal slot placement on the
+   top and bottom, and resize each dock. Move the path bar to all four sides
+   and test Hidden. Save and relaunch to verify the saved layout. Tab to the
+   Terminal, Shortcuts, Settings and outer icons and check tooltips, focus and
+   active state. Move or hide an open terminal and verify its tabs and output
+   persist and resize with the dock.
+4. Toggle **Annotate** in a tracked file and in Unified and Split diffs.
+   Switch a Markdown file containing bold text, headings and a table between
+   **Source** and **Preview**. Open a JPG or PNG and check its size and
+   dimensions. Inspect an ignored file and directory in **All Files**.
+   Search across both projects with an extension filter, toggle **Include
+   test files**, and open a result from the other project.
+5. On Windows, select terminal text and press `Ctrl+C`, then verify the copied
+   text. With no selection, start a long-running shell command and verify
+   `Ctrl+C` interrupts it. Paste a short Japanese string with `Ctrl+V`,
+   `Ctrl+Shift+V`, right-click with no selection, and Hex while the terminal
+   has focus. Check that each paste inserts the text once. Right-click a
+   selection to verify copy and selection clearing.
