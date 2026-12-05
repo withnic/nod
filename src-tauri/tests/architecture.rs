@@ -233,6 +233,7 @@ fn tauri_conf_is_valid() {
     let windows = conf["app"]["windows"].as_array().expect("app.windows");
     assert_eq!(windows.len(), 1);
     assert_eq!(windows[0]["label"], "main");
+    assert_eq!(windows[0]["create"], false);
 
     let csp = conf["app"]["security"]["csp"].as_str().expect("csp string");
     let directives: BTreeMap<&str, Vec<&str>> = csp
@@ -285,7 +286,7 @@ fn bundle_icons_exist_and_pngs_are_rgba() {
 #[test]
 fn capabilities_grant_only_minimal_permissions() {
     let cap = read_json(&tauri_dir().join("capabilities").join("default.json"));
-    assert_eq!(cap["windows"], serde_json::json!(["main"]));
+    assert_eq!(cap["windows"], serde_json::json!(["main", "win-*"]));
     let perms = cap["permissions"].as_array().expect("permissions array");
     let actual: BTreeSet<String> = perms
         .iter()
@@ -296,10 +297,14 @@ fn capabilities_grant_only_minimal_permissions() {
         })
         .collect();
     assert_eq!(actual.len(), perms.len(), "duplicate permissions");
-    let expected: BTreeSet<String> = ["core:window:default"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let expected: BTreeSet<String> = [
+        "core:window:default",
+        "core:event:allow-listen",
+        "core:event:allow-unlisten",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(actual, expected);
 }
 
@@ -329,6 +334,8 @@ fn all_ipc_commands_are_registered() {
         "git_cmds::list_worktree_diff",
         "git_cmds::get_diff_file_detail",
         "git_cmds::set_file_viewed",
+        "git_cmds::list_project_tree",
+        "git_cmds::read_project_file",
         "git_cmds::list_worktree_tree",
         "git_cmds::read_worktree_file",
         "git_cmds::search_worktrees",
@@ -337,6 +344,10 @@ fn all_ipc_commands_are_registered() {
         "git_cmds::get_app_settings",
         "git_cmds::save_app_settings",
         "git_cmds::open_settings_in_editor",
+        "github_cmds::list_pull_requests",
+        "github_cmds::checkout_pull_request",
+        "github_cmds::update_pull_request_worktree",
+        "github_cmds::open_github_url",
         "pty_cmds::pty_spawn",
         "pty_cmds::pty_write",
         "pty_cmds::pty_resize",
@@ -353,7 +364,7 @@ fn all_ipc_commands_are_registered() {
 fn frontend_invokes_only_registered_commands() {
     let source = read(&workspace_root().join("ui/app.js"));
     let commands = registered_ipc_commands();
-    assert_eq!(commands.len(), 20);
+    assert_eq!(commands.len(), 26);
     let registered: BTreeSet<_> = commands
         .iter()
         .map(|name| name.rsplit("::").next().expect("command name"))

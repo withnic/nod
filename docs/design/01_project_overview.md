@@ -11,30 +11,34 @@
   1. 複数 worktree にまたがる AI の並列変更を、重い IDE を複数ウィンドウ立ち上げずに単一ウィンドウで瞬時に切り替えてレビューしたい。
   2. 未コミット差分（Untracked 含む）とブランチ分岐点（`merge-base`）からのコミット履歴差分を行き来しながら、ファイル単位のレビュー済み状態（`viewed`）と再編集時の自動リセットを確実に管理したい。
   3. レビューしながら選択中 worktree に連動する本物の対話ターミナルでテスト実行・AI CLI 確認・コミットまで完結させたい。
+  4. GitHub の PR のレビュー状態・CI の結果をブラウザを開かずに確かめ、手元に worktree のない PR も同じ画面でレビューしたい。
 
 ## 2. 全体ワークフロー
 
-1. ユーザーがターミナルから `nod [path...]`（未指定時はカレントディレクトリ、または保存済みプロジェクト）で起動する。
+1. ユーザーがターミナルから `nod [path...]`（未指定時は保存したウィンドウの復元、なければカレントディレクトリ）で起動する。nod がすでに動いていれば、新しい nod は引数を渡して終わり、動いている nod がパスを開く。既定（`-e`）はそのパスを開いているウィンドウを前に出し、なければ新しいウィンドウで開く。`-a` は最後にフォーカスしたウィンドウに足し、`-r` はその中身を入れ替え、`-n` は常に新しいウィンドウで開く。`--version` / `--help` は Windows のリリースビルドでも呼び出したターミナルに表示する。
 2. `nod` が `.bare` リポジトリまたは通常 Git リポジトリを自動検出し、登録済み複数プロジェクト配下の全 `worktree` のブランチ名・未コミット変更件数（`dirty_count`）・`viewed` 進捗を一覧表示する。UI の追加ボタン（OS ネイティブフォルダ選択）からプロジェクトを追加・取り外しできる。
-3. ユーザーは左ペイン（または `Alt+1..9`）で対象プロジェクト・worktree を切り替え、スコープ（`Uncommitted` / 個別コミット / 範囲指定）を選択して差分（Unified / Side-by-Side）や任意ファイル全文を確認する。必要に応じて `Annotate`（`git blame`）のオン／オフ切替、Markdown の `Source`（構文色分け）/ `Preview` 切替、画像プレビュー（JPG/PNG 等）を利用でき、All Files ツリーでは `.gitignore` 対象が暗く表示される。
+3. ユーザーは左ペイン（または `Alt+1..9`）で対象プロジェクト・worktree を切り替え、スコープ（`Uncommitted` / 個別コミット / 範囲指定）を選択して差分（Unified / Side-by-Side）や任意ファイル全文を確認する。必要に応じて `Annotate`（`git blame`）のオン／オフ切替、Markdown の `Source`（構文色分け）/ `Preview` 切替、画像プレビュー（JPG/PNG 等）を利用でき、Worktree Files ツリー（選択中の worktree の中身）では `.gitignore` 対象が暗く表示される。Project Files ツリーでは、プロジェクトの一番上（`.bare` の親）から全部の worktree と親フォルダのファイル（`AGENTS.md` など）を見渡せ、worktree の中のファイルはその worktree のファイルとして開ける。
 4. 確認し終えたファイルに `viewed` をチェックする。ファイルが後から再編集されて内容ハッシュが変わった場合は自動的に `viewed` がリセット（Stale Reset）される。
 5. 必要に応じて worktree 指定・プロジェクト指定・全プロジェクト横断のファイル名検索・コード全文検索（`Ctrl/Cmd+P`, `Ctrl/Cmd+Shift+F`、拡張子フィルタ・テストファイル含める/除外対応）、許可リスト内の外部エディタ起動、または worktree 連動統合ターミナル（クリップボード対応）でテスト実行・コミットを行う。
-6. 検索結果の一致箇所は明るい緑で表示する。開いたファイルや差分には履歴ボタンまたは変更可能なショートカットで戻れる。4 パネルの配置・初期表示、ドックの既定サイズ、プロジェクトパス表示バーは `settings.json` で設定する。外枠アイコンでの表示切替とドックのドラッグ調整は現在のウィンドウに適用する。設定の保存・再読込で初期レイアウトを適用し、既存のパネル DOM とターミナルセッションを保持する。
+6. ログイン済みの GitHub CLI（`gh`）があれば、Pull Requests パネルで選択中プロジェクトの開いている PR の一覧（レビュー状態・CI の結果）を見られ、Worktrees 一覧の対応する worktree にもバッジが付く。手元に worktree のない PR を選ぶと、既存の worktree の隣に `pr/<番号>` ブランチの worktree として取り込んで選択する。取り込んだ PR は Update で最新の head を fast-forward で取り直せる。
+7. 検索結果の一致箇所は明るい緑で表示する。開いたファイルや差分には履歴ボタンまたは変更可能なショートカットで戻れる。6 パネルの配置・初期表示、ドックの既定サイズ、プロジェクトパス表示バーは `settings.jsonc` で設定する。外枠アイコンでの表示切替とドックのドラッグ調整は現在のウィンドウに適用する。設定の保存・再読込で初期レイアウトを適用し、既存のパネル DOM とターミナルセッションを保持する。
 
 ## 3. スコープ定義
 
 | 区分 | 項目 | 内容・仕様 |
 | :---- | :---- | :---- |
-| **In-Scope** | 基盤・起動・複数プロジェクト | Rust（Cargo workspace）+ Tauri v2 デスクトップアプリ。`nod [path...]` CLI 起動、`.bare` / 通常リポジトリの自動検出と全 worktree 列挙、ネイティブフォルダ選択による複数プロジェクトの追加・取り外し・永続化。フロントエンド（`ui/`）は Node.js ビルド不要の Vanilla JS（ES2022）+ CSS + HTML。 |
+| **In-Scope** | 基盤・起動・複数プロジェクト | Rust（Cargo workspace）+ Tauri v2 デスクトップアプリ。`nod [-e|-a|-r|-n] [path...]` CLI 起動（シングルインスタンスで 1 つの nod に集め、開くウィンドウを選ぶ）、ウィンドウごとのプロジェクトの一覧と終了時のウィンドウの復元、`.bare` / 通常リポジトリの自動検出と全 worktree 列挙、ネイティブフォルダ選択による複数プロジェクトの追加・取り外し・永続化。フロントエンド（`ui/`）は Node.js ビルド不要の Vanilla JS（ES2022）+ CSS + HTML。 |
 | | 差分ビューア & コミット選択 & Annotate | `Uncommitted`（Staged / Unstaged / Untracked 統合）、`merge-base` からのコミット一覧、個別コミット／範囲指定 diff。Unified / Side-by-Side（Split）切替、キーワードハイライト、オンデマンド `git blame`（Annotate）オン／オフ表示、バイナリ安全スキップ、2MB 切り詰め。 |
 | | `viewed` 進捗管理 | worktree・スコープ・パス・`content_hash` に紐づくローカル JSON アトミック永続化。再編集時の Stale Reset、7 日経過エントリの GC。 |
-| | ファイル閲覧・Markdown・画像・高速検索 | 全ファイルツリー閲覧（`.gitignore` 対象の暗色表示）・全文プレビュー・Markdown `Source`（構文色分け）/ `Preview`（DOM 安全レンダリング）切替・画像プレビュー（JPG/PNG/GIF/WebP、5MB 上限）。`ignore` クレートによる並列ファイル名検索・コード全文検索（単一 worktree / プロジェクト / 全プロジェクト横断、大文字小文字区別、正規表現、拡張子フィルタ、テストファイル含める/除外）。 |
+| | ファイル閲覧・Markdown・画像・高速検索 | Worktree Files（選択中の worktree）と Project Files（プロジェクトの一番上から全 worktree と親フォルダを見渡すツリー。worktree の外のファイルは読み取り専用）。全ファイルツリー閲覧（`.gitignore` 対象の暗色表示）・全文プレビュー・Markdown `Source`（構文色分け）/ `Preview`（DOM 安全レンダリング）切替・画像プレビュー（JPG/PNG/GIF/WebP、5MB 上限）。`ignore` クレートによる並列ファイル名検索・コード全文検索（単一 worktree / プロジェクト / 全プロジェクト横断、大文字小文字区別、正規表現、拡張子フィルタ、テストファイル含める/除外）。 |
 | | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従、クリップボード（Windows `Ctrl+C`/`Ctrl+V`・右クリック・外部貼り付けアプリ対応）。フロントエンドは同梱の xterm.js で端末を描画する。タブ名の既定は Worktrees 一覧と同じ `プロジェクト名: ブランチ名` に連番を付けたもの（例: `nod: main · 1`）で、変更もでき、各タブのタイトル・閉じるボタン・端末背景を同系色で表示する。 |
-| | 本体設定・UI | `settings.json` による 4 つの独立パネル（プロジェクト/Worktree・Diff ファイル一覧・プロジェクトファイル一覧・統合ターミナル）とプロジェクトパス表示バーの上下左右配置・スロット並置（1 つ目/2 つ目、片方非表示時は自動詰め）・既定サイズ変更。外枠アクティビティバーのアイコンボタンで同じ側のパネルを中身維持のまま切替可能（上側のパネルのアイコンは専用の帯を作らず、左側のアイコン列の一番上に置く）。ヘッダーボタン（Terminal / Shortcuts / Settings）と Refresh（Worktrees・Changed Files）のアイコン化。 |
+| | 本体設定・UI | `settings.jsonc` による 4 つの独立パネル（プロジェクト/Worktree・Diff ファイル一覧・プロジェクトファイル一覧・統合ターミナル）とプロジェクトパス表示バーの上下左右配置・スロット並置（1 つ目/2 つ目、片方非表示時は自動詰め）・既定サイズ変更。外枠アクティビティバーのアイコンボタンで同じ側のパネルを中身維持のまま切替可能（上側のパネルのアイコンは専用の帯を作らず、左側のアイコン列の一番上に置く）。ヘッダーボタン（Terminal / Shortcuts / Settings）と Refresh（Worktrees・Changed Files）のアイコン化。 |
+| | GitHub PR 連携 | ログイン済みの `gh` CLI を Rust 側から起動して、開いている PR（最大 100 件）の一覧・レビュー状態・CI の結果を取得し、Pull Requests パネルと Worktrees 一覧のバッジに表示する。手元に worktree のない PR は `gh pr checkout --worktree` で既存の worktree の隣に取り込み、取り込んだ PR は fast-forward で更新できる。nod はトークンを持たず、`gh` がない・未ログインのときは外枠のアイコンを薄くしてパネルに案内を出す。`settings.jsonc` の `github.enabled`（既定オン）でオフにすると `gh` を呼ばない。PR の取得は起動時・パネルや Worktrees の Refresh・プロジェクト切替時などで、定期取得はしない。PR 番号・CI のアイコンから `https://github.com/` の PR・CI のページだけを既定のブラウザで開ける。 |
+| | 選んだ行をターミナルへ送る | ファイル表示・差分表示で選んだ行の場所（`パス:行`、コミット・範囲では `(at <短い SHA>)` 付き）を、ボタンか `Ctrl/Cmd+Shift+L` で統合ターミナルの今のタブの入力欄へ貼り付ける（Enter は送らない）。別の worktree のタブには絶対パスで送る。形は `settings.jsonc` の `terminal.send_template` で変えられる。制御文字を含むパスは送らない。 |
 | | 外部エディタ起動 | 許可リスト制（`code` / `cursor` / `zed` の 3 種のみ）による検証済み絶対パスでの外部エディタ起動。 |
 | | 将来拡張予約 | `LspLocation` / `LspServerConfig` / `LspManager` トレイトの型定義予約のみ（実プロセス起動なし）。 |
 | | 対象環境 | macOS / Windows 11 / Linux（XDG 状態パス、`$SHELL` / `/bin/sh` フォールバック対応）。 |
-| **Out-of-Scope** | やらないこと | LSP サーバーの実起動（定義ジャンプ・ホバー・補完・リファクタリング）、ステップ実行デバッガ、GitHub PR API とのリモート同期、独自プラグイン／マーケットプレイス、Node.js ビルドツールチェーン依存。 |
+| **Out-of-Scope** | やらないこと | LSP サーバーの実起動（定義ジャンプ・ホバー・補完・リファクタリング）、ステップ実行デバッガ、GitHub への書き込み（PR へのコメント・レビュー送信、PR の作成・マージ・クローズ）と取り込んだ PR の worktree の nod からの削除、PR のポーリング・通知、独自プラグイン／マーケットプレイス、Node.js ビルドツールチェーン依存。 |
 
 ## 4. 非機能要件・受け入れ基準
 
@@ -43,13 +47,15 @@
   * worktree 切替時の差分・検索応答は 100ms 以内を目標とする。
   * すべての読み取り系 Git サブプロセスに `GIT_OPTIONAL_LOCKS=0` と `-c core.quotepath=false` を付与し、裏で動作する AI エージェントの Git 操作と `index.lock` 競合を起こさない。
 * **安全性・セキュリティ**:
-  * Tauri v2 の Capabilities と CSP で不要なシステム API・外部ネットワーク通信を遮断する。
+  * Tauri v2 の Capabilities と CSP で不要なシステム API・外部ネットワーク通信を遮断する。外部と通信するのは、GitHub PR 連携のために Rust 側から起動する `gh` CLI だけとする（WebView からは通信しない）。
+  * nod が Git に書き込むのは、PR の取り込み（`pr/<番号>` ブランチの worktree 作成）と、取り込んだ PR の fast-forward 更新だけとする。その間はフックと fsmonitor を無効にし、PR の中身のスクリプトを動かさない。
   * すべてのファイル・ディレクトリ操作で `path_guard` により対象 `worktree.path` 配下（シンボリックリンク解決後）であることを厳密検証し、パストラバーサルを拒否する。
   * 外部エディタ起動は許可リスト制とし、任意コマンド実行（コマンドインジェクション）を防止する。
   * 統合ターミナルは起動時の `cwd` を検証済み `worktree.path` に固定し、セッション終了時およびアプリ終了時（`RunEvent::Exit`）に全子プロセスを確実に終了・回収する。
 * **配布・実行形態**:
   * Node.js / npm なしで `cargo build` によりビルド可能な Rust + Tauri v2 ネイティブバイナリ。
   * Windows x64 では `build-windows.cmd` で、UI を埋め込んだ単体の `nod.exe` と NSIS セットアップを生成する。実行環境では Git と WebView2 Runtime を使う。
+  * 設定（`settings.jsonc`、コメント可）・プロジェクトの一覧・`viewed` の記録は、インストーラー版の本体とは別の場所（Windows は `%APPDATA%\nod`）に置き、アンインストールしても残す。
   * Windows の引数なし起動では、カレントディレクトリからリポジトリを検出できず、利用可能な保存済みプロジェクトもない場合に、ネイティブのフォルダー選択を開く。
 * **完了条件（受け入れ基準）**:
   - [ ] Cargo workspace 構成（`crates/nod-core` + `src-tauri`）で `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべて通過する。

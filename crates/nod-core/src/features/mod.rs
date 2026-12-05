@@ -1,9 +1,10 @@
 //! Vertical feature slices. Allowed inter-feature dependency direction:
-//! `repo` -> `diff` -> `viewed` (never the reverse). `search`, `terminal`,
+//! `github` -> `repo` -> `diff` -> `viewed` (never the reverse). `search`, `terminal`,
 //! `editor` and `lsp` depend on no other feature.
 
 pub mod diff;
 pub mod editor;
+pub mod github;
 pub mod lsp;
 pub mod repo;
 pub mod search;

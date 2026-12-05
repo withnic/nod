@@ -22,7 +22,7 @@ fn start(fixture: &GitFixture, path: &Path) -> NodService {
 
 fn changes(service: &NodService, id: &str) -> Vec<DiffFileSummary> {
     service
-        .list_worktree_diff(id, DiffScopeType::Uncommitted, None, None)
+        .list_worktree_diff("main", id, DiffScopeType::Uncommitted, None, None)
         .unwrap()
 }
 
@@ -36,7 +36,7 @@ fn empty_normal_repository_combines_staged_and_untracked() {
     fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
 
     let service = start(&fixture, &repo);
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     assert!(!context.is_bare);
     assert_eq!(context.root_dir, normalize_path(&repo).unwrap());
     assert_eq!(
@@ -48,21 +48,24 @@ fn empty_normal_repository_combines_staged_and_untracked() {
     };
     assert!(wt.head_sha.is_empty());
     assert_eq!(wt.dirty_count, 2);
-    assert!(service.list_worktree_commits(&wt.id).unwrap().is_empty());
+    assert!(service
+        .list_worktree_commits("main", &wt.id)
+        .unwrap()
+        .is_empty());
     let results = changes(&service, &wt.id);
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].status, FileStatus::A);
     assert_eq!(results[1].status, FileStatus::Untracked);
     for (path, text) in [("staged.txt", "staged\n"), ("untracked.txt", "untracked\n")] {
         let detail = service
-            .get_diff_file_detail(&wt.id, path, DiffScopeType::Uncommitted, None, None)
+            .get_diff_file_detail("main", &wt.id, path, DiffScopeType::Uncommitted, None, None)
             .unwrap();
         assert_eq!(detail.target_ref, WORKTREE_TARGET_REF);
         assert_eq!(detail.new_content.as_deref(), Some(text));
         assert!(detail.unified_diff.contains(&format!("+{text}")));
     }
     assert!(matches!(
-        service.list_worktree_tree("missing", None),
+        service.list_worktree_tree("main", "missing", None),
         Err(AppError::NotFound(_))
     ));
 }
@@ -121,8 +124,11 @@ fn discovers_bare_worktrees_and_refreshes_context() {
         &["worktree", "add", "-b", "review", "../review", "main"],
     );
 
+    fs::write(fixture.path().join(".git"), "gitdir: ./.bare\n").unwrap();
+    fs::write(fixture.path().join("AGENTS.md"), "# Project instructions\n").unwrap();
+
     let service = start(&fixture, fixture.path());
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     assert!(context.is_bare);
     assert_eq!(context.root_dir, normalize_path(fixture.path()).unwrap());
     assert_eq!(context.bare_dir, normalize_path(&bare).unwrap());
@@ -145,14 +151,124 @@ fn discovers_bare_worktrees_and_refreshes_context() {
         .iter()
         .any(|wt| wt.branch == "review" && !wt.is_main));
 
+    fs::create_dir(fixture.path().join("review/src")).unwrap();
+    fs::write(
+        fixture.path().join("review/src/example.txt"),
+        "linked worktree\n",
+    )
+    .unwrap();
+    let project_id = &service.get_workspace_context("main").unwrap().projects[0].id;
+    let root = service.list_project_tree("main", project_id, None).unwrap();
+    assert!(root
+        .iter()
+        .all(|entry| !matches!(entry.name.as_str(), ".git" | ".bare")));
+    assert_eq!(
+        root.iter()
+            .filter_map(|entry| entry.worktree.as_ref().map(|wt| (entry, wt)))
+            .map(|(entry, wt)| (entry.path.as_str(), wt.branch.as_str()))
+            .collect::<Vec<_>>(),
+        [("main", "main"), ("review", "review")]
+    );
+    for entry in root.iter().filter(|entry| entry.worktree.is_some()) {
+        let worktree = entry.worktree.as_ref().unwrap();
+        assert!(
+            entry.is_dir
+                && context
+                    .worktrees
+                    .iter()
+                    .any(|wt| wt.id == worktree.worktree_id)
+        );
+    }
+    let instructions = service
+        .read_project_file("main", project_id, "AGENTS.md")
+        .unwrap();
+    assert_eq!(instructions.content, "# Project instructions\n");
+    assert_eq!(instructions.language, "markdown");
+    assert!(instructions.worktree_id.is_empty());
+    for path in [
+        "..",
+        "review/../AGENTS.md",
+        "/AGENTS.md",
+        "C:/AGENTS.md",
+        ".git",
+        ".bare",
+        "review/.git",
+    ] {
+        assert!(
+            matches!(
+                service.list_project_tree("main", project_id, Some(path)),
+                Err(AppError::PathOutOfBounds(_))
+            ),
+            "{path}"
+        );
+        assert!(
+            matches!(
+                service.read_project_file("main", project_id, path),
+                Err(AppError::PathOutOfBounds(_))
+            ),
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        service.list_project_tree("main", project_id, Some("review/src")),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        service.read_project_file("main", project_id, "review/src/example.txt"),
+        Err(AppError::InvalidInput(_))
+    ));
+    #[cfg(windows)]
+    assert!(matches!(
+        service.read_project_file("main", project_id, "REVIEW/src/example.txt"),
+        Err(AppError::PathOutOfBounds(_) | AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.list_project_tree("main", "unknown", None),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.read_project_file("main", "unknown", "AGENTS.md"),
+        Err(AppError::NotFound(_))
+    ));
+
     fixture.git(&bare, &["worktree", "add", "-b", "late", "../late", "main"]);
-    let current = service.get_repo_context().unwrap();
+    let current = service.get_repo_context("main").unwrap();
     assert_eq!(current.worktrees.len(), 3);
     assert!(current.worktrees.iter().any(|wt| wt.name == "late"));
     let linked = start(&fixture, &fixture.path().join("review"))
-        .get_repo_context()
+        .get_repo_context("main")
         .unwrap();
     assert_eq!(linked, current);
+}
+
+#[test]
+fn normal_project_tree_represents_the_root_worktree_as_one_entry() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::write(repo.join("README.md"), "worktree file").unwrap();
+    let service = start(&fixture, &repo);
+    let workspace = service.get_workspace_context("main").unwrap();
+    let project = &workspace.projects[0];
+    let entries = service
+        .list_project_tree("main", &project.id, None)
+        .unwrap();
+    let [root] = entries.as_slice() else {
+        panic!("expected the root worktree as the only entry");
+    };
+    assert_eq!(root.name, "repo");
+    assert!(root.path.is_empty() && root.is_dir);
+    assert_eq!(
+        root.worktree.as_ref().unwrap().worktree_id,
+        project.repo.worktrees[0].id
+    );
+    assert!(matches!(
+        service.read_project_file("main", &project.id, "README.md"),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        service.list_project_tree("main", &project.id, Some("src")),
+        Err(AppError::InvalidInput(_))
+    ));
 }
 
 #[test]
@@ -191,7 +307,7 @@ fn lists_and_reads_all_diff_scopes_including_renames_and_conflicts() {
     fs::write(repo.join("untracked_dir/sub/file.txt"), "nested\n").unwrap();
 
     let service = start(&fixture, &repo);
-    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let id = &service.get_repo_context("main").unwrap().worktrees[0].id;
     let results = changes(&service, id);
     let expected = [
         ("conflict.txt", FileStatus::U, "<<<<<<< HEAD"),
@@ -209,7 +325,7 @@ fn lists_and_reads_all_diff_scopes_including_renames_and_conflicts() {
         let summary = results.iter().find(|file| file.path == path).unwrap();
         assert_eq!(summary.status, status, "{path}");
         let detail = service
-            .get_diff_file_detail(id, path, DiffScopeType::Uncommitted, None, None)
+            .get_diff_file_detail("main", id, path, DiffScopeType::Uncommitted, None, None)
             .unwrap();
         assert_eq!(&detail.summary, summary);
         assert!(detail.new_content.unwrap().contains(text));
@@ -224,13 +340,13 @@ fn lists_and_reads_all_diff_scopes_including_renames_and_conflicts() {
         (DiffScopeType::Range, Some("from"), format!("{from}..{to}")),
     ] {
         let files = service
-            .list_worktree_diff(id, scope, Some("to"), base)
+            .list_worktree_diff("main", id, scope, Some("to"), base)
             .unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "conflict.txt");
         assert_eq!(files[0].content_hash, sha256_hex(b"main\n"));
         let detail = service
-            .get_diff_file_detail(id, "conflict.txt", scope, Some("to"), base)
+            .get_diff_file_detail("main", id, "conflict.txt", scope, Some("to"), base)
             .unwrap();
         assert_eq!(detail.target_ref, reference);
         assert_eq!(detail.summary, files[0]);
@@ -242,7 +358,7 @@ fn lists_and_reads_all_diff_scopes_including_renames_and_conflicts() {
         assert!(detail.unified_diff.contains("+main\n"));
     }
     assert_eq!(to.len(), 40);
-    let commits = service.list_worktree_commits(id).unwrap();
+    let commits = service.list_worktree_commits("main", id).unwrap();
     assert_eq!(
         commits.iter().map(|commit| &commit.sha).collect::<Vec<_>>(),
         [&from, &to]
@@ -255,12 +371,13 @@ fn persists_viewed_removes_it_and_resets_after_edits() {
     let repo = fixture.init(false);
     fs::write(repo.join("review.txt"), "review\n").unwrap();
     let service = start(&fixture, &repo);
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     let id = &context.worktrees[0].id;
     let initial = changes(&service, id).remove(0);
     let set = |service: &NodService, viewed| {
         service
             .set_file_viewed(
+                "main",
                 id,
                 DiffScopeType::Uncommitted,
                 WORKTREE_TARGET_REF,
@@ -274,7 +391,7 @@ fn persists_viewed_removes_it_and_resets_after_edits() {
     let reopened = start(&fixture, &repo);
     assert!(changes(&reopened, id)[0].viewed);
     assert_eq!(
-        reopened.get_repo_context().unwrap().worktrees[0].viewed_count,
+        reopened.get_repo_context("main").unwrap().worktrees[0].viewed_count,
         1
     );
 
@@ -291,13 +408,14 @@ fn persists_viewed_removes_it_and_resets_after_edits() {
     assert_ne!(edited.content_hash, initial.content_hash);
     assert!(!edited.viewed);
     assert_eq!(
-        reopened.get_repo_context().unwrap().worktrees[0].viewed_count,
+        reopened.get_repo_context("main").unwrap().worktrees[0].viewed_count,
         0
     );
 
     for path in ["../x", ".git/config"] {
         assert!(matches!(
             service.set_file_viewed(
+                "main",
                 id,
                 DiffScopeType::Uncommitted,
                 WORKTREE_TARGET_REF,
@@ -310,6 +428,7 @@ fn persists_viewed_removes_it_and_resets_after_edits() {
     }
     assert!(matches!(
         service.set_file_viewed(
+            "main",
             "missing",
             DiffScopeType::Uncommitted,
             WORKTREE_TARGET_REF,
@@ -348,14 +467,14 @@ fn browses_files_and_searches_one_or_all_worktrees() {
     fs::write(repo.join("large.txt"), &large).unwrap();
 
     let service = start(&fixture, &repo);
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     let wt = context
         .worktrees
         .iter()
         .find(|wt| wt.name == "repo")
         .unwrap();
     let id = &wt.id;
-    let root = service.list_worktree_tree(id, None).unwrap();
+    let root = service.list_worktree_tree("main", id, None).unwrap();
     assert!(root
         .iter()
         .any(|entry| entry.name == ".github" && entry.is_dir));
@@ -364,20 +483,22 @@ fn browses_files_and_searches_one_or_all_worktrees() {
         .any(|entry| entry.name == "ignored" && entry.is_dir));
     assert!(root.iter().all(|entry| entry.name != ".git"));
     let workflows = service
-        .list_worktree_tree(id, Some(".github/workflows"))
+        .list_worktree_tree("main", id, Some(".github/workflows"))
         .unwrap();
     assert_eq!(workflows[0].path, ".github/workflows/ci.yml");
-    let file = service.read_worktree_file(id, &workflows[0].path).unwrap();
+    let file = service
+        .read_worktree_file("main", id, &workflows[0].path)
+        .unwrap();
     assert_eq!(file.language, "yaml");
     assert_eq!(file.content, format!("first\n{line}\n"));
-    let binary = service.read_worktree_file(id, "binary").unwrap();
+    let binary = service.read_worktree_file("main", id, "binary").unwrap();
     assert!(binary.is_binary && binary.content.is_empty());
-    let trimmed = service.read_worktree_file(id, "large.txt").unwrap();
+    let trimmed = service.read_worktree_file("main", id, "large.txt").unwrap();
     assert!(trimmed.truncated && !trimmed.is_binary);
     assert_eq!(trimmed.content.len(), MAX_FILE_TEXT_BYTES - 1);
     assert!(large.starts_with(&trimmed.content));
     assert!(matches!(
-        service.read_worktree_file(id, ".git/config"),
+        service.read_worktree_file("main", id, ".git/config"),
         Err(AppError::PathOutOfBounds(_))
     ));
 
@@ -391,18 +512,18 @@ fn browses_files_and_searches_one_or_all_worktrees() {
         extensions: Vec::new(),
         include_tests: true,
     };
-    let results = service.search_worktrees(&query).unwrap();
+    let results = service.search_worktrees("main", &query).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].path, ".github/workflows/ci.yml");
     assert_eq!(results[0].line, None);
     assert_eq!(results[0].match_ranges, vec![[18, 24]]);
     query.worktree_id = "all".to_owned();
-    assert_eq!(service.search_worktrees(&query).unwrap().len(), 2);
+    assert_eq!(service.search_worktrees("main", &query).unwrap().len(), 2);
     query.pattern = "Needle[0-9]{2}".to_owned();
     query.mode = SearchMode::Grep;
     query.regex = true;
     query.case_sensitive = true;
-    let results = service.search_worktrees(&query).unwrap();
+    let results = service.search_worktrees("main", &query).unwrap();
     assert_eq!(results.len(), 2);
     let hidden = results.iter().find(|hit| hit.worktree_id == *id).unwrap();
     assert_eq!(hidden.path, ".github/workflows/ci.yml");
@@ -412,12 +533,12 @@ fn browses_files_and_searches_one_or_all_worktrees() {
     assert_eq!(text.chars().count(), 512);
     assert!(line.starts_with(text));
     query.case_sensitive = false;
-    assert_eq!(service.search_worktrees(&query).unwrap().len(), 3);
+    assert_eq!(service.search_worktrees("main", &query).unwrap().len(), 3);
     query.max_results = 1;
-    assert_eq!(service.search_worktrees(&query).unwrap().len(), 1);
+    assert_eq!(service.search_worktrees("main", &query).unwrap().len(), 1);
     query.worktree_id.clone_from(id);
     assert_eq!(
-        service.search_worktrees(&query).unwrap()[0].path,
+        service.search_worktrees("main", &query).unwrap()[0].path,
         hidden.path
     );
 }
@@ -440,7 +561,7 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
 
     let state = AppState::new(start(&fixture, &other), PtyManager::default());
     let service = state.service();
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     assert_eq!(
         state.repository_root(),
         Some(normalize_path(&repo).unwrap())
@@ -451,20 +572,23 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
         let is_other = wt.branch == "other";
         let cwd = if is_other { &other } else { &repo };
         assert_eq!(
-            service.terminal_cwd(&wt.id).unwrap(),
+            service.terminal_cwd("main", &wt.id).unwrap(),
             dunce::canonicalize(cwd).unwrap()
         );
         let results = service
-            .search_worktrees(&SearchQuery {
-                worktree_id: wt.id.clone(),
-                pattern: "review".into(),
-                mode: SearchMode::Grep,
-                case_sensitive: true,
-                regex: false,
-                max_results: 10,
-                extensions: Vec::new(),
-                include_tests: true,
-            })
+            .search_worktrees(
+                "main",
+                &SearchQuery {
+                    worktree_id: wt.id.clone(),
+                    pattern: "review".into(),
+                    mode: SearchMode::Grep,
+                    case_sensitive: true,
+                    regex: false,
+                    max_results: 10,
+                    extensions: Vec::new(),
+                    include_tests: true,
+                },
+            )
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(
@@ -476,7 +600,7 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
             })
         );
         assert!(matches!(
-            service.read_worktree_file(&wt.id, "../review.txt"),
+            service.read_worktree_file("main", &wt.id, "../review.txt"),
             Err(AppError::PathOutOfBounds(_))
         ));
 
@@ -484,6 +608,7 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
         for viewed in [true, false] {
             service
                 .set_file_viewed(
+                    "main",
                     &wt.id,
                     DiffScopeType::Uncommitted,
                     WORKTREE_TARGET_REF,
@@ -496,7 +621,7 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
         }
     }
     assert!(matches!(
-        service.terminal_cwd("../other"),
+        service.terminal_cwd("main", "../other"),
         Err(AppError::NotFound(_))
     ));
 }
@@ -539,7 +664,7 @@ fn workspace_routes_diff_and_viewed_to_each_repository() {
     }
     let state = tempfile::tempdir().unwrap();
     let service = start_workspace(state.path(), &roots, []).unwrap();
-    let workspace = service.get_workspace_context().unwrap();
+    let workspace = service.get_workspace_context("main").unwrap();
     assert_eq!(workspace.projects.len(), 2);
     let [a, b] = workspace.projects.as_slice() else {
         panic!("expected two projects");
@@ -559,16 +684,19 @@ fn workspace_routes_diff_and_viewed_to_each_repository() {
     assert_ne!(first_id, second_id);
 
     let matches = service
-        .search_worktrees(&SearchQuery {
-            worktree_id: "all".into(),
-            pattern: "shared.txt".into(),
-            mode: SearchMode::File,
-            case_sensitive: false,
-            regex: false,
-            max_results: 10,
-            extensions: Vec::new(),
-            include_tests: true,
-        })
+        .search_worktrees(
+            "main",
+            &SearchQuery {
+                worktree_id: "all".into(),
+                pattern: "shared.txt".into(),
+                mode: SearchMode::File,
+                case_sensitive: false,
+                regex: false,
+                max_results: 10,
+                extensions: Vec::new(),
+                include_tests: true,
+            },
+        )
         .unwrap();
     let worktree_ids: Vec<_> = matches.iter().map(|hit| hit.worktree_id.as_str()).collect();
     assert_eq!(worktree_ids, [first_id.as_str(), second_id.as_str()]);
@@ -581,6 +709,7 @@ fn workspace_routes_diff_and_viewed_to_each_repository() {
         assert!(!file.viewed);
         service
             .set_file_viewed(
+                "main",
                 id,
                 DiffScopeType::Uncommitted,
                 WORKTREE_TARGET_REF,
@@ -599,32 +728,36 @@ fn workspace_routes_diff_and_viewed_to_each_repository() {
     assert!(changes(&service, first_id)[0].viewed);
     assert!(changes(&service, second_id)[0].viewed);
 
-    service.remove_project(&a.id).unwrap();
+    service.remove_project("main", &a.id).unwrap();
     assert_eq!(
-        service.get_repo_context().unwrap().root_dir,
+        service.get_repo_context("main").unwrap().root_dir,
         b.repo.root_dir
     );
     assert!(matches!(
-        service.list_worktree_commits(first_id),
+        service.list_worktree_commits("main", first_id),
         Err(AppError::NotFound(_))
     ));
     assert!(matches!(
-        service.remove_project(&a.id),
+        service.remove_project("main", &a.id),
         Err(AppError::NotFound(_))
     ));
     let reopened = start_workspace(state.path(), &roots[1..], []).unwrap();
-    let reopened_workspace = reopened.get_workspace_context().unwrap();
+    let reopened_workspace = reopened.get_workspace_context("main").unwrap();
     assert_eq!(reopened_workspace.projects.len(), 1);
     assert_eq!(reopened_workspace.projects[0].id, b.id);
     assert_eq!(
         reopened_workspace.projects[0].repo.worktrees[0].viewed_count,
         1
     );
-    service.remove_project(&b.id).unwrap();
-    assert!(service.get_workspace_context().unwrap().projects.is_empty());
-    assert_eq!(service.repository_root(), None);
+    service.remove_project("main", &b.id).unwrap();
+    assert!(service
+        .get_workspace_context("main")
+        .unwrap()
+        .projects
+        .is_empty());
+    assert_eq!(service.repository_root("main"), None);
     assert!(matches!(
-        service.get_repo_context(),
+        service.get_repo_context("main"),
         Err(AppError::NotFound(_))
     ));
 }
@@ -642,7 +775,7 @@ fn workspace_restores_saved_order_and_skips_unavailable_repositories() {
     fs::rename(&roots[1], second.path().join("relocated")).unwrap();
 
     let reopened = start_workspace(state.path(), &roots[2..], []).unwrap();
-    let workspace = reopened.get_workspace_context().unwrap();
+    let workspace = reopened.get_workspace_context("main").unwrap();
     let roots_in_order: Vec<_> = workspace
         .projects
         .iter()
@@ -660,6 +793,272 @@ fn workspace_restores_saved_order_and_skips_unavailable_repositories() {
         Some(workspace.projects[1].id.clone())
     );
     assert_eq!(fs::read(registry).unwrap(), before);
+}
+
+#[test]
+fn workspace_restores_and_saves_only_the_first_window() {
+    use nod_core::features::repo::port::ProjectsStore;
+    use nod_core::features::repo::projects::{ProjectEntry, ProjectsState, WindowEntry};
+    use nod_lib::infra::projects_repo::ProjectsRepo;
+
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let third = GitFixture::new();
+    let first_path = first.init(false);
+    let a = normalize_path(&first_path).unwrap();
+    let b = normalize_path(&second.init(false)).unwrap();
+    let other = normalize_path(&third.init(false)).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let missing = format!("{}/missing", normalize_path(state.path()).unwrap());
+    let store = ProjectsRepo::with_base_dir(state.path());
+    let mut saved = ProjectsState::default();
+    saved.prepend([&other, &a, &b, &missing].map(|root| ProjectEntry {
+        root_dir: root.clone(),
+    }));
+    saved.windows = vec![
+        WindowEntry {
+            projects: vec![missing.clone(), a.clone(), b.clone()],
+            active: Some(b.clone()),
+        },
+        WindowEntry {
+            projects: vec![other.clone()],
+            active: Some(other),
+        },
+    ];
+    store.save(&saved).unwrap();
+    let reopened = start_workspace(state.path(), &[], [Some(first_path.clone())]).unwrap();
+    assert_eq!(reopened.repository_root("main"), Some(b.clone()));
+    let workspace = reopened.get_workspace_context("main").unwrap();
+    assert_eq!(
+        workspace
+            .projects
+            .iter()
+            .map(|project| &project.repo.root_dir)
+            .collect::<Vec<_>>(),
+        [&a, &b]
+    );
+    reopened.add_project_via_dialog("main").unwrap().unwrap();
+    reopened.save_windows().unwrap();
+    saved.windows[0].active = Some(a.clone());
+    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(
+        start_workspace(state.path(), &[], [])
+            .unwrap()
+            .repository_root("main"),
+        Some(a.clone())
+    );
+
+    saved.windows[0].active = Some(missing.clone());
+    store.save(&saved).unwrap();
+    let fallback = start_workspace(state.path(), &[], []).unwrap();
+    assert_eq!(fallback.repository_root("main"), Some(a.clone()));
+    fallback.save_windows().unwrap();
+    assert_eq!(
+        store.load().unwrap().windows[0].projects,
+        saved.windows[0].projects
+    );
+
+    saved.windows[0].projects = vec![missing.clone()];
+    store.save(&saved).unwrap();
+    let fallback = start_workspace(state.path(), &[first_path], []).unwrap();
+    assert_eq!(fallback.repository_root("main"), Some(a.clone()));
+    assert_eq!(
+        fallback
+            .get_workspace_context("main")
+            .unwrap()
+            .projects
+            .len(),
+        1
+    );
+    assert_eq!(store.load().unwrap().windows[0].projects, [a, missing]);
+}
+
+#[test]
+fn window_labels_scope_projects_search_worktrees_and_pull_requests() {
+    use nod_core::features::repo::windows::OpenMode;
+    use nod_lib::app::detect_repositories;
+
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let a = first.init(false);
+    let b = second.init(false);
+    for root in [&a, &b] {
+        fs::write(
+            root.join("window.txt"),
+            "window search
+",
+        )
+        .unwrap();
+    }
+    let state = tempfile::tempdir().unwrap();
+    let service = start_workspace(state.path(), &[a], []).unwrap();
+    let open = |mode| {
+        service
+            .open_repositories(mode, detect_repositories(std::slice::from_ref(&b)).unwrap())
+            .unwrap()
+    };
+    let second_window = open(OpenMode::Existing);
+    assert_eq!(second_window.label, "win-1");
+    assert!(second_window.created);
+    let workspace = |label| service.get_workspace_context(label).unwrap();
+    let main = workspace("main");
+    let second = workspace("win-1");
+    let [a] = main.projects.as_slice() else {
+        panic!("expected one project in main")
+    };
+    let [b] = second.projects.as_slice() else {
+        panic!("expected one project in win-1")
+    };
+    for (label, visible, hidden) in [("main", a, b), ("win-1", b, a)] {
+        assert_eq!(
+            service
+                .list_project_tree(label, &visible.id, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            service.list_project_tree(label, &hidden.id, None),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.read_project_file(label, &hidden.id, "window.txt"),
+            Err(AppError::NotFound(_))
+        ));
+        let mut query = SearchQuery {
+            worktree_id: format!("project:{}", visible.id),
+            pattern: "window.txt".into(),
+            mode: SearchMode::File,
+            case_sensitive: false,
+            regex: false,
+            max_results: 10,
+            extensions: Vec::new(),
+            include_tests: true,
+        };
+        for scope in [
+            query.worktree_id.clone(),
+            "all".into(),
+            visible.repo.worktrees[0].id.clone(),
+        ] {
+            query.worktree_id = scope;
+            let matches = service.search_worktrees(label, &query).unwrap();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].worktree_id, visible.repo.worktrees[0].id);
+        }
+        query.worktree_id = format!("project:{}", hidden.id);
+        assert!(matches!(
+            service.search_worktrees(label, &query),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.terminal_cwd(label, &hidden.repo.worktrees[0].id),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.list_pull_requests(label, &hidden.id),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.remove_project(label, &hidden.id),
+            Err(AppError::NotFound(_))
+        ));
+    }
+    service.focus_window("main").unwrap();
+    let added = open(OpenMode::Add);
+    assert_eq!(added.label, "main");
+    assert_eq!(added.select_project_id.as_deref(), Some(b.id.as_str()));
+    assert_eq!(workspace("main").projects.len(), 2);
+    service.remove_project("main", &b.id).unwrap();
+    assert_eq!(workspace("main"), main);
+    assert_eq!(workspace("win-1"), second);
+    assert_eq!(open(OpenMode::Reuse).label, "main");
+    assert_eq!(workspace("main"), second);
+    assert_eq!(open(OpenMode::Existing).label, "main");
+}
+
+#[test]
+fn restores_open_windows_and_saves_window_closures() {
+    use nod_core::features::repo::port::ProjectsStore;
+    use nod_core::features::repo::projects::{ProjectsState, WindowEntry};
+    use nod_lib::infra::projects_repo::ProjectsRepo;
+
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let first = normalize_path(&first.init(false)).unwrap();
+    let second = normalize_path(&second.init(false)).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let missing = normalize_path(state.path()).unwrap() + "/missing";
+    let window = |projects, active| WindowEntry {
+        projects,
+        active: Some(active),
+    };
+    let dormant = window(vec![missing.clone()], missing.clone());
+    let primary = window(vec![first.clone(), missing.clone()], missing.clone());
+    let secondary = window(vec![second.clone(), first.clone()], first.clone());
+    let store = ProjectsRepo::with_base_dir(state.path());
+    store
+        .save(&ProjectsState {
+            windows: vec![dormant.clone(), primary, secondary.clone()],
+            ..ProjectsState::default()
+        })
+        .unwrap();
+
+    let restore = || start_workspace(state.path(), &[], []).unwrap();
+    let service = restore();
+    assert_eq!(service.window_labels().unwrap(), ["main", "win-1"]);
+    assert_eq!(
+        service
+            .get_workspace_context("main")
+            .unwrap()
+            .projects
+            .len(),
+        1
+    );
+    assert_eq!(
+        service
+            .get_workspace_context("win-1")
+            .unwrap()
+            .projects
+            .len(),
+        2
+    );
+    assert_eq!(
+        service.repository_root("main").as_deref(),
+        Some(first.as_str())
+    );
+    assert_eq!(
+        service.repository_root("win-1").as_deref(),
+        Some(first.as_str())
+    );
+    service.save_windows().unwrap();
+    assert_eq!(restore().window_labels().unwrap(), ["main", "win-1"]);
+    assert_eq!(
+        store.load().unwrap().windows,
+        [
+            dormant.clone(),
+            window(vec![first.clone(), missing], first),
+            secondary.clone(),
+        ]
+    );
+
+    service.close_window("main").unwrap();
+    assert_eq!(service.window_labels().unwrap(), ["win-1"]);
+    assert_eq!(
+        store.load().unwrap().windows,
+        [dormant.clone(), secondary.clone()]
+    );
+    service.close_window("win-1").unwrap();
+    service.save_windows().unwrap();
+    assert!(service.window_labels().unwrap().is_empty());
+    assert_eq!(store.load().unwrap().windows, [dormant, secondary]);
+    let restarted = restore();
+    assert_eq!(restarted.window_labels().unwrap(), ["main"]);
+    assert_eq!(
+        restarted.get_workspace_context("main").unwrap().projects[0]
+            .repo
+            .root_dir,
+        second
+    );
 }
 
 #[test]
@@ -699,19 +1098,22 @@ fn dialog_adds_activates_and_cancels_without_duplicate_registration() {
         [Some(b.clone()), Some(a.clone()), None],
     )
     .unwrap();
-    let added = service.add_project_via_dialog().unwrap().unwrap();
+    let added = service.add_project_via_dialog("main").unwrap().unwrap();
     assert_eq!(added.repo.root_dir, normalize_path(&b).unwrap());
     assert_eq!(
-        service.get_workspace_context().unwrap().active_project_id,
+        service
+            .get_workspace_context("main")
+            .unwrap()
+            .active_project_id,
         Some(added.id)
     );
 
     let registry = state.path().join("projects.json");
     let before = fs::read(&registry).unwrap();
-    let existing = service.add_project_via_dialog().unwrap().unwrap();
+    let existing = service.add_project_via_dialog("main").unwrap().unwrap();
     assert_eq!(existing.repo.root_dir, normalize_path(&a).unwrap());
-    assert_eq!(service.add_project_via_dialog().unwrap(), None);
-    let workspace = service.get_workspace_context().unwrap();
+    assert_eq!(service.add_project_via_dialog("main").unwrap(), None);
+    let workspace = service.get_workspace_context("main").unwrap();
     assert_eq!(workspace.projects.len(), 2);
     assert_eq!(workspace.active_project_id, Some(existing.id));
     assert_eq!(fs::read(registry).unwrap(), before);
@@ -743,7 +1145,7 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
 
     let state = tempfile::tempdir().unwrap();
     let service = start_workspace(state.path(), &roots, []).unwrap();
-    let workspace = service.get_workspace_context().unwrap();
+    let workspace = service.get_workspace_context("main").unwrap();
     let a = &workspace.projects[0];
     let b = &workspace.projects[1];
     assert_eq!(a.repo.worktrees.len(), 2);
@@ -760,7 +1162,7 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
             extensions: vec![".GO".into(), "py".into(), " ".into(), "go".into()],
             include_tests: false,
         };
-        let hits = service.search_worktrees(&query).unwrap();
+        let hits = service.search_worktrees("main", &query).unwrap();
         assert_eq!(hits.len(), 6);
         for (project, worktree) in workspace.projects.iter().flat_map(|project| {
             project
@@ -785,7 +1187,7 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
         }
 
         query.include_tests = true;
-        let hits = service.search_worktrees(&query).unwrap();
+        let hits = service.search_worktrees("main", &query).unwrap();
         assert_eq!(hits.len(), 12);
         for test_file in ["needle_test.go", "test_needle.py"] {
             assert_eq!(hits.iter().filter(|hit| hit.path == test_file).count(), 3);
@@ -794,7 +1196,7 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
 
         query.extensions = vec![" MD ".into()];
         query.worktree_id = format!("project:{}", a.id);
-        let hits = service.search_worktrees(&query).unwrap();
+        let hits = service.search_worktrees("main", &query).unwrap();
         let mut ids: Vec<_> = hits
             .iter()
             .map(|hit| {
@@ -814,7 +1216,7 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
         assert_eq!(ids, expected);
 
         query.worktree_id = b_worktree.id.clone();
-        let hits = service.search_worktrees(&query).unwrap();
+        let hits = service.search_worktrees("main", &query).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].worktree_id, b_worktree.id);
         assert_eq!(hits[0].project_id, b.id);
@@ -822,13 +1224,13 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
 
         query.worktree_id = "project:missing".into();
         assert!(matches!(
-            service.search_worktrees(&query),
+            service.search_worktrees("main", &query),
             Err(AppError::NotFound(_))
         ));
     }
 
-    service.remove_project(&a.id).unwrap();
-    service.remove_project(&b.id).unwrap();
+    service.remove_project("main", &a.id).unwrap();
+    service.remove_project("main", &b.id).unwrap();
     for mode in [SearchMode::File, SearchMode::Grep] {
         let query = SearchQuery {
             worktree_id: "all".into(),
@@ -840,7 +1242,7 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
             extensions: Vec::new(),
             include_tests: true,
         };
-        assert!(service.search_worktrees(&query).unwrap().is_empty());
+        assert!(service.search_worktrees("main", &query).unwrap().is_empty());
     }
 }
 
@@ -865,9 +1267,9 @@ fn annotates_worktree_commit_and_range_and_skips_unavailable_files() {
     fs::remove_file(repo.join("deleted.txt")).unwrap();
 
     let service = start(&fixture, &repo);
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     let id = &context.worktrees[0].id;
-    let blame = |path, scope, target| service.get_file_blame(id, path, scope, target);
+    let blame = |path, scope, target| service.get_file_blame("main", id, path, scope, target);
 
     let worktree = blame("tracked.txt", Uncommitted, None).unwrap();
     assert_eq!(worktree.len(), 3);
@@ -929,9 +1331,9 @@ fn tree_reports_ignored_files_and_directories_and_reads_image_previews() {
     fs::write(repo.join("preview.jpeg"), b"\xff\xd8\xff").unwrap();
 
     let service = start(&fixture, &repo);
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     let id = &context.worktrees[0].id;
-    let entries = service.list_worktree_tree(id, None).unwrap();
+    let entries = service.list_worktree_tree("main", id, None).unwrap();
     let is_ignored = |name| {
         entries
             .iter()
@@ -943,13 +1345,23 @@ fn tree_reports_ignored_files_and_directories_and_reads_image_previews() {
     assert!(is_ignored("ignored"));
     assert!(!is_ignored("visible"));
     assert!(!is_ignored("preview.png"));
-    assert!(service.list_worktree_tree(id, Some("ignored")).unwrap()[0].is_ignored);
-    assert!(!service.list_worktree_tree(id, Some("visible")).unwrap()[0].is_ignored);
+    assert!(
+        service
+            .list_worktree_tree("main", id, Some("ignored"))
+            .unwrap()[0]
+            .is_ignored
+    );
+    assert!(
+        !service
+            .list_worktree_tree("main", id, Some("visible"))
+            .unwrap()[0]
+            .is_ignored
+    );
     for (path, expected) in [
         ("preview.png", "data:image/png;base64,iVBORw=="),
         ("preview.jpeg", "data:image/jpeg;base64,/9j/"),
     ] {
-        let content = service.read_worktree_file(id, path).unwrap();
+        let content = service.read_worktree_file("main", id, path).unwrap();
         assert!(content.is_binary && !content.truncated);
         assert_eq!(content.image_data_url.as_deref(), Some(expected));
     }

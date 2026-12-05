@@ -2,6 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const invoke = window.__TAURI__?.core.invoke;
+const defaultSendTemplate = "{path}:{lines}{at} ";
 const state = {
   projects: [],
   project: null,
@@ -14,17 +15,27 @@ const state = {
   changes: [],
   selection: null,
   document: null,
+  viewerLines: [],
+  gutterSelection: null,
+  highlightedLines: [],
+  sendTemplate: defaultSendTemplate,
   history: [],
   historyIndex: -1,
   commitRequest: 0,
   listRequest: 0,
   treeRequest: 0,
+  projectTrees: new Map(),
+  displayedProjectTree: null,
   worktreeButtons: new Map(),
   viewRequest: 0,
   repoRequest: 0,
   searchRequest: 0,
   savingViewed: false,
   viewedWrite: Promise.resolve(),
+  githubEnabled: false,
+  pullRequests: new Map(),
+  pullRequestRange: null,
+  worktreeNavigation: 0,
 };
 
 function element(tag, text, className) {
@@ -58,7 +69,9 @@ function status(message, isError = false, node = $("status")) {
 
 function renderWorktrees() {
   const list = $("worktrees");
-  const focusedTree = document.activeElement?.dataset.worktreeId;
+  const focused = document.activeElement;
+  const focusedTree = focused?.closest(".worktree-row")?.dataset.worktreeId;
+  const focusedControl = focused?.dataset.prControl;
   state.worktreeButtons.clear();
   if (!state.projects.length) {
     note(list, "Add project to start reviewing a Git repository.");
@@ -78,6 +91,7 @@ function renderWorktrees() {
     if (!project.repo.worktrees.length) {
       trees.append(element("span", project.name + ": no worktrees", "project-empty"));
     }
+    const pullRequests = state.githubEnabled ? state.pullRequests.get(project.id)?.byWorktree : null;
     for (const tree of project.repo.worktrees) {
       const progress = element("progress");
       progress.setAttribute("aria-label", tree.branch + " review progress");
@@ -85,18 +99,315 @@ function renderWorktrees() {
         if (tree.id !== state.worktree?.id) selectWorktree(tree.id, null, project.id);
       }, "worktree");
       item.title = tree.path;
-      item.dataset.worktreeId = tree.id;
       item.setAttribute("aria-pressed", String(tree.id === state.worktree?.id));
       const name = element("span", null, "worktree-name");
       name.append(element("span", project.name + ": ", "worktree-project"), tree.branch);
       item.append(name, element("small"), progress);
       updateWorktreeProgress(item, tree, state.worktrees.indexOf(tree));
       state.worktreeButtons.set(tree.id, item);
-      trees.append(item);
+      const row = element("div", null, "worktree-row");
+      row.dataset.worktreeId = tree.id;
+      row.append(item);
+      if (state.githubEnabled) {
+        const pr = pullRequests?.get(tree.id);
+        const number = /^pr\/([1-9]\d*)$/.exec(tree.branch)?.[1];
+        const imported = number && Number(number) <= 0xffffffff;
+        if (pr || imported) {
+          const actions = element("div", null, "pr-meta worktree-pr");
+          if (pr) {
+            const details = [pr.title, reviewStates[pr.review_decision]?.label, ciStates[pr.ci_state]?.label]
+              .filter(Boolean).join(" · ");
+            actions.title = details;
+            actions.append(pullRequestNumber(project.id, pr, details), ...pullRequestIndicators(project.id, pr));
+          }
+          if (imported) actions.append(pullRequestUpdate(project.id, number, tree.id, true));
+          row.append(actions);
+        }
+      }
+      trees.append(row);
     }
     return group;
   }));
-  state.worktreeButtons.get(focusedTree)?.focus({ preventScroll: true });
+  const item = state.worktreeButtons.get(focusedTree);
+  const control = focusedControl && item?.parentElement.querySelector(`[data-pr-control="${focusedControl}"]`);
+  (control || item)?.focus({ preventScroll: true });
+}
+
+const githubUnavailable = {
+  gh_not_found: "Install GitHub CLI (gh) and make sure it is on PATH.",
+  not_authenticated: "Run gh auth login to sign in to GitHub.",
+  not_github_repo: "This project has no GitHub remote that gh can use.",
+  no_worktree: "This project has no worktree where gh can run.",
+};
+const reviewStates = {
+  approved: { icon: "✓", label: "Approved" },
+  changes_requested: { icon: "!", label: "Changes requested" },
+  review_required: { icon: "◇", label: "Review required" },
+};
+const ciStates = {
+  success: { icon: "✓", label: "CI passed" },
+  failure: { icon: "×", label: "CI failed" },
+  pending: { icon: "◷", label: "CI running" },
+};
+
+function pullRequestState(projectId) {
+  if (!state.pullRequests.has(projectId)) {
+    state.pullRequests.set(projectId, { byWorktree: new Map(), operations: new Map() });
+  }
+  return state.pullRequests.get(projectId);
+}
+
+function refreshPullRequests(projectId = state.project?.id) {
+  if (!invoke || !state.githubEnabled || !projectId) return;
+  const cache = pullRequestState(projectId);
+  if (cache.pending) return cache.pending;
+  cache.listError = "";
+  cache.pending = invoke("list_pull_requests", { projectId }).then(response => {
+    cache.response = response;
+    cache.byWorktree.clear();
+    for (const pr of response.items) {
+      if (pr.local_worktree_id && !cache.byWorktree.has(pr.local_worktree_id)) {
+        cache.byWorktree.set(pr.local_worktree_id, pr);
+      }
+    }
+    if (state.githubEnabled) renderWorktrees();
+  }).catch(error => {
+    cache.listError = `Could not refresh pull requests. ${errorMessage(error)}`;
+  }).finally(() => {
+    cache.pending = null;
+    if (state.project?.id === projectId) renderPullRequests();
+  });
+  if (state.project?.id === projectId) renderPullRequests();
+  return cache.pending;
+}
+
+function refreshAllPullRequests() {
+  for (const project of state.projects) void refreshPullRequests(project.id);
+}
+
+function labelControl(node, label, title = label) {
+  node.setAttribute("aria-label", label);
+  node.title = title;
+  return node;
+}
+
+function pullRequestAction(text, kind, label, action, title = label) {
+  const control = button(text, event => {
+    event.stopPropagation();
+    if (state.githubEnabled && control.getAttribute("aria-disabled") !== "true") void action();
+  }, "pr-action");
+  control.dataset.prControl = kind;
+  return labelControl(control, label, title);
+}
+
+function pullRequestNumber(projectId, pr, details = pr.title) {
+  return pullRequestAction(`#${pr.number}`, "number", `Open on GitHub · #${pr.number}`,
+    () => openPullRequestUrl(projectId, pr.url), `Open on GitHub · ${details}`);
+}
+
+function pullRequestIndicators(projectId, pr) {
+  const indicators = [];
+  const review = reviewStates[pr.review_decision];
+  if (review) {
+    const icon = element("span", review.icon, `pr-indicator pr-review ${pr.review_decision}`);
+    icon.setAttribute("role", "img");
+    indicators.push(labelControl(icon, review.label));
+  }
+  const ci = ciStates[pr.ci_state];
+  if (ci) {
+    const icon = pr.ci_url
+      ? pullRequestAction(ci.icon, "ci", `Open CI · ${ci.label}`, () => openPullRequestUrl(projectId, pr.ci_url))
+      : labelControl(element("span", ci.icon), ci.label);
+    if (!pr.ci_url) {
+      icon.setAttribute("role", "img");
+      icon.addEventListener("click", event => event.stopPropagation());
+    }
+    icon.classList.add("pr-indicator", "pr-ci", pr.ci_state);
+    indicators.push(icon);
+  }
+  return indicators;
+}
+
+function pullRequestUpdate(projectId, number, worktreeId, fromWorktrees = false) {
+  const busy = state.pullRequests.get(projectId)?.operations.has(String(number));
+  const label = `${busy ? "Updating" : "Update"} PR #${number}`;
+  const control = pullRequestAction(busy ? "…" : "↻", "update", label,
+    () => updatePullRequest(projectId, number, worktreeId, fromWorktrees));
+  control.classList.add("pr-indicator");
+  if (busy) control.setAttribute("aria-disabled", "true");
+  return control;
+}
+
+function renderPullRequests() {
+  const project = state.project;
+  const cache = state.pullRequests.get(project?.id);
+  const list = $("pull-requests-list");
+  const projectName = $("pull-requests-project");
+  projectName.textContent = project?.name ?? "";
+  projectName.title = projectName.textContent;
+  const refresh = $("refresh-pull-requests");
+  refresh.disabled = !state.githubEnabled || !project;
+  refresh.setAttribute("aria-disabled", String(Boolean(cache?.pending)));
+  list.setAttribute("aria-busy", String(Boolean(cache?.pending)));
+  const unavailable = githubUnavailable[cache?.response?.status];
+  const activity = $("activity-pull-requests");
+  if (activity) {
+    activity.classList.toggle("pr-unavailable", Boolean(unavailable));
+    labelControl(activity, unavailable ? `Pull Requests · ${unavailable}` : "Pull Requests");
+  }
+  const feedback = $("pull-requests-status");
+  const message = [cache?.actionError, cache?.listError].filter(Boolean).join(" ");
+  status(message, Boolean(message), feedback);
+  feedback.hidden = !message;
+  if (!state.githubEnabled || !project || unavailable || !cache?.response?.items.length) {
+    const empty = unavailable || (!project ? "Select a project to see its pull requests."
+      : cache?.pending ? "Loading pull requests…" : cache?.response ? "No open pull requests." : "");
+    if (empty) note(list, empty);
+    else list.replaceChildren();
+    return;
+  }
+  const focused = document.activeElement;
+  const focusedRow = focused?.closest(".pr-row");
+  const focusedControl = focused?.dataset.prControl;
+  let nextFocus;
+  list.replaceChildren(...cache.response.items.map(pr => {
+    const row = element("div", null, "pr-row");
+    row.dataset.number = pr.number;
+    row.dataset.projectId = project.id;
+    const select = () => selectPullRequest(project.id, pr);
+    row.addEventListener("click", () => void select());
+    const summary = element("div", null, "pr-summary");
+    const title = element("button", pr.title || `Pull request #${pr.number}`, "pr-title");
+    title.type = "button";
+    title.title = title.textContent;
+    title.dataset.prControl = "select";
+    summary.append(pullRequestNumber(project.id, pr), title);
+    const meta = element("div", null, "pr-meta");
+    if (pr.author) meta.append(element("span", pr.author));
+    if (pr.is_draft) meta.append(element("span", "Draft", "pr-tag"));
+    meta.append(...pullRequestIndicators(project.id, pr));
+    if (pr.local_worktree_id) meta.append(element("span", "Local", "pr-tag"));
+    const operation = cache.operations.get(String(pr.number));
+    if (operation) {
+      title.setAttribute("aria-disabled", "true");
+      const progress = element("span", operation, "pr-progress");
+      progress.setAttribute("role", "status");
+      meta.append(progress);
+    }
+    if (pr.is_imported) meta.append(pullRequestUpdate(project.id, pr.number, pr.local_worktree_id));
+    row.append(summary, meta);
+    if (focusedRow?.dataset.projectId === project.id && focusedRow.dataset.number === row.dataset.number) {
+      nextFocus = row.querySelector(`[data-pr-control="${focusedControl}"]`) ?? title;
+    }
+    return row;
+  }));
+  nextFocus?.focus({ preventScroll: true });
+}
+
+function reportPullRequestError(projectId, message, fromWorktrees = false) {
+  pullRequestState(projectId).actionError = message;
+  if (!state.githubEnabled) return;
+  if (state.project?.id === projectId) renderPullRequests();
+  if (fromWorktrees || state.project?.id !== projectId || $("panel-pull-requests").hidden) {
+    status(message, true);
+  }
+}
+
+async function openPullRequestUrl(projectId, url) {
+  try {
+    await invoke("open_github_url", { url });
+  } catch (error) {
+    reportPullRequestError(projectId, `Could not open GitHub. ${errorMessage(error)}`);
+  }
+}
+
+function pullRequestError(error, number) {
+  const message = errorMessage(error);
+  if (message.includes("unknown_flag")) return "gh を更新してください。";
+  if (message.includes("branch_exists")) {
+    return `Branch pr/${number} already exists. Delete it with \`git branch -D pr/${number}\` and try again.`;
+  }
+  if (message.includes("not_fast_forward")) return "Update refused because the branch cannot fast-forward.";
+  if (message.includes("uncommitted changes")) return "Update refused because the worktree has uncommitted changes.";
+  return message;
+}
+
+async function runPullRequestOperation(projectId, number, progress, action, fromWorktrees = false) {
+  const cache = pullRequestState(projectId);
+  const key = String(number);
+  if (!state.githubEnabled || cache.operations.has(key)) return;
+  const previousError = cache.actionError;
+  cache.actionError = "";
+  if (previousError && $("status").textContent === previousError) status("");
+  cache.operations.set(key, progress);
+  renderPullRequests();
+  renderWorktrees();
+  try {
+    await action();
+  } catch (error) {
+    reportPullRequestError(projectId, pullRequestError(error, number), fromWorktrees);
+  } finally {
+    cache.operations.delete(key);
+    renderPullRequests();
+    renderWorktrees();
+  }
+}
+
+async function refreshAfterPullRequestChange(projectId, updatedWorktreeId = null) {
+  const cache = pullRequestState(projectId);
+  // A list started before the Git operation completed may still carry the old worktree mapping.
+  void Promise.resolve(cache.pending).then(() => {
+    if (state.projects.some(project => project.id === projectId)) return refreshPullRequests(projectId);
+  });
+  let result;
+  do {
+    result = await refreshRepository(true, null, { updatedWorktreeId });
+  } while (result === false);
+  if (!result) throw new Error("Could not reload worktrees after the PR operation. Refresh Worktrees and try again.");
+}
+
+function selectPullRequest(projectId, pr) {
+  const cache = pullRequestState(projectId);
+  if (!state.githubEnabled || projectId !== state.project?.id || cache.operations.has(String(pr.number))) return;
+  const select = id => {
+    const worktree = state.worktrees.find(tree => tree.id === id);
+    if (!worktree) throw new Error("The worktree is unavailable. Refresh pull requests and try again.");
+    const hasRange = Boolean(worktree.base_commit_sha && worktree.head_sha);
+    const sameWorktree = worktree.id === state.worktree?.id;
+    const scope = hasRange ? {
+      scope: "range",
+      baseRef: worktree.base_commit_sha,
+      targetRef: worktree.head_sha,
+    } : {
+      scope: $("scope").value,
+      baseRef: sameWorktree ? $("base-ref").value : "",
+      targetRef: sameWorktree ? $("target-ref").value : "",
+    };
+    cache.actionError = "";
+    selectWorktree(id, scope, projectId, hasRange);
+    renderPullRequests();
+  };
+  if (pr.local_worktree_id) {
+    try {
+      select(pr.local_worktree_id);
+    } catch (error) {
+      reportPullRequestError(projectId, errorMessage(error));
+    }
+    return;
+  }
+  const navigation = ++state.worktreeNavigation;
+  return runPullRequestOperation(projectId, pr.number, "Importing…", async () => {
+    const result = await invoke("checkout_pull_request", { projectId, number: pr.number });
+    await refreshAfterPullRequestChange(projectId);
+    if (state.githubEnabled && state.worktreeNavigation === navigation) select(result.worktree_id);
+  });
+}
+
+function updatePullRequest(projectId, number, worktreeId, fromWorktrees) {
+  return runPullRequestOperation(projectId, number, "Updating…", async () => {
+    await invoke("update_pull_request_worktree", { worktreeId });
+    await refreshAfterPullRequestChange(projectId, worktreeId);
+  }, fromWorktrees);
 }
 
 let changingProjects = false;
@@ -146,56 +457,84 @@ async function readAfterViewedWrite(read) {
   return result;
 }
 
-async function refreshRepository(reload = false, preferredProjectId = null) {
+async function refreshRepository(reload = false, preferredProjectId = null,
+  { allPullRequests = false, updatedWorktreeId = null } = {}) {
   const request = ++state.repoRequest;
   if (reload) status("Refreshing repository…");
   try {
     const workspace = await readAfterViewedWrite(() => invoke("get_workspace_context"));
-    if (request !== state.repoRequest) return;
+    if (request !== state.repoRequest) return false;
     state.projects = workspace.projects;
     const project = state.projects.find(item => item.id === (preferredProjectId ?? state.project?.id))
       ?? state.projects.find(item => item.id === workspace.active_project_id)
       ?? state.projects[0];
-    showProject(project);
+    const sameProject = project?.id === state.project?.id;
+    showProject(project, !allPullRequests);
+    if (reload && sameProject) void loadProjectTree();
     updateHistoryButtons();
     const selected = state.worktrees.find(tree => tree.id === state.worktree?.id);
     if (!selected) {
       selectWorktree(state.worktrees[0]?.id);
     } else {
+      const scope = diffArgs();
+      const pr = state.pullRequestRange;
       state.worktree = selected;
+      if (updatedWorktreeId === selected.id && pr?.worktreeId === selected.id && scope?.scope === "range"
+          && scope.baseRef === pr.baseRef && scope.targetRef === pr.targetRef
+          && selected.base_commit_sha && selected.head_sha) {
+        const range = { scope: "range", baseRef: selected.base_commit_sha, targetRef: selected.head_sha };
+        restoreScope(range);
+        state.pullRequestRange = { ...diffArgs(), projectId: project.id };
+      }
       renderWorktrees();
       if (reload) {
         const selection = state.selection;
         void loadCommits(selected);
         void loadFiles();
-        void loadProjectFiles();
-        if (selection) void openFile(selection.kind, selection.path, selection.search, false);
+        void loadWorktreeFiles();
+        if (selection) void openFile(selection.kind, selection.path, selection.search, false, selection.source);
       }
     }
+    if (allPullRequests) refreshAllPullRequests();
     if (reload) status(state.worktree ? "" : project ? "No worktrees found." : "Add project to start reviewing.");
+    return true;
   } catch (error) {
-    if (request === state.repoRequest) status(errorMessage(error), true);
+    if (request !== state.repoRequest) return false;
+    status(errorMessage(error), true);
   }
 }
 
-function showProject(project) {
+function showProject(project, fetchPullRequests = true) {
+  const changed = project?.id !== state.project?.id;
   state.project = project;
   state.worktrees = project?.repo.worktrees ?? [];
   const path = project?.repo.root_dir ?? "";
   $("repo-path").textContent = path;
   $("repo-path").title = path;
+  if (changed) {
+    ++state.worktreeNavigation;
+    void loadProjectTree();
+    renderPullRequests();
+    if (fetchPullRequests && project) void refreshPullRequests(project.id);
+  }
 }
 
 function projectForWorktree(id) {
   return state.projects.find(project => project.repo.worktrees.some(tree => tree.id === id));
 }
 
-function selectWorktree(id, scopeArgs = null, projectId = null) {
+function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest = false) {
   const project = projectId
     ? state.projects.find(item => item.id === projectId)
     : projectForWorktree(id);
   if (id != null && !project?.repo.worktrees.some(tree => tree.id === id)) return false;
-  if (project && project !== state.project) showProject(project);
+  ++state.worktreeNavigation;
+  if (project && project !== state.project) {
+    showProject(project);
+    void invoke("get_repo_context", { projectId: project.id }).catch(error => {
+      if (state.project?.id === project.id) status(errorMessage(error), true);
+    });
+  }
   const previousId = state.worktree?.id;
   state.worktree = state.worktrees.find(tree => tree.id === id) ?? null;
   state.commits = null;
@@ -203,10 +542,12 @@ function selectWorktree(id, scopeArgs = null, projectId = null) {
   $("base-ref").replaceChildren();
   $("target-ref").replaceChildren();
   restoreScope(scopeArgs);
+  state.pullRequestRange = fromPullRequest ? { ...diffArgs(), projectId } : null;
   renderWorktrees();
+  updateProjectTreeWorktrees();
   clearViewer();
   void loadFiles();
-  void loadProjectFiles();
+  void loadWorktreeFiles();
   if (state.worktree) void loadCommits(state.worktree);
   if (previousId !== state.worktree?.id) {
     window.dispatchEvent(new CustomEvent("nod:worktree-changed", {
@@ -310,11 +651,18 @@ async function loadFiles() {
     state.changes = files;
     renderChanges(args);
   } catch (error) {
-    if (request === state.listRequest) note(list, errorMessage(error));
+    if (request !== state.listRequest) return;
+    const message = errorMessage(error);
+    note(list, message);
+    const pr = state.pullRequestRange;
+    if (state.githubEnabled && pr?.worktreeId === args.worktreeId && args.scope === "range"
+        && pr.baseRef === args.baseRef && pr.targetRef === args.targetRef) {
+      reportPullRequestError(pr.projectId, `Could not load the pull request diff. ${message}`);
+    }
   }
 }
 
-// Re-read the diff list (and the open diff) without collapsing the All Files tree.
+// Re-read the diff list (and the open diff) without collapsing the Worktree Files tree.
 function refreshChangedFiles() {
   const worktree = state.worktree;
   if (!worktree) return;
@@ -328,9 +676,9 @@ function refreshChangedFiles() {
   }
 }
 
-async function loadProjectFiles() {
+async function loadWorktreeFiles() {
   const request = ++state.treeRequest;
-  const list = $("project-file-list");
+  const list = $("worktree-file-list");
   const worktreeId = state.worktree?.id;
   if (!worktreeId) {
     note(list, "No worktrees.");
@@ -339,9 +687,60 @@ async function loadProjectFiles() {
   note(list, "Loading files…");
   try {
     const entries = await invoke("list_worktree_tree", { worktreeId, dir: null });
-    if (request === state.treeRequest) renderTree(list, entries, worktreeId, request);
+    if (request === state.treeRequest) {
+      void renderTree(list, entries, { worktreeId, current: () => request === state.treeRequest });
+    }
   } catch (error) {
     if (request === state.treeRequest) note(list, errorMessage(error));
+  }
+}
+
+function saveProjectTreeScroll() {
+  const displayed = state.displayedProjectTree;
+  if (displayed && !displayed.loading && !$("panel-project-tree").hidden) {
+    displayed.view.scrollTop = $("project-tree-list").scrollTop;
+  }
+}
+
+async function loadProjectTree() {
+  saveProjectTreeScroll();
+  const project = state.project;
+  const list = $("project-tree-list");
+  $("project-tree-title").textContent = project?.name ?? "Project Files";
+  $("refresh-project-tree").disabled = !project;
+  if (!project) {
+    state.displayedProjectTree = null;
+    note(list, "No project selected.");
+    return;
+  }
+  const projectId = project.id;
+  if (!state.projectTrees.has(projectId)) {
+    state.projectTrees.set(projectId, { expanded: new Set(["/"]), scrollTop: 0 });
+  }
+  const view = state.projectTrees.get(projectId);
+  const displayed = { view, loading: true };
+  state.displayedProjectTree = displayed;
+  const current = () => state.displayedProjectTree === displayed;
+  note(list, "Loading files…");
+  try {
+    const rootEntries = await invoke("list_project_tree", { projectId, dir: null });
+    if (!current()) return;
+    const rootWorktree = rootEntries.length === 1 && rootEntries[0].path === "" && rootEntries[0].worktree;
+    const entries = rootWorktree ? rootEntries : [{ name: project.name, path: "", is_dir: true }];
+    await renderTree(list, entries, { projectId, view, rootEntries, current, prefix: "" });
+  } catch (error) {
+    if (current()) note(list, errorMessage(error));
+  } finally {
+    if (current()) {
+      displayed.loading = false;
+      if (!$("panel-project-tree").hidden) list.scrollTop = view.scrollTop;
+    }
+  }
+}
+
+function updateProjectTreeWorktrees() {
+  for (const summary of $("project-tree-list").querySelectorAll("summary[data-worktree-id]")) {
+    summary.setAttribute("aria-current", String(summary.dataset.worktreeId === state.worktree?.id));
   }
 }
 
@@ -448,8 +847,8 @@ async function persistViewed(args, changes, viewed, direction) {
   }
 }
 
-function fileButton(kind, path, label, className) {
-  const item = button(label, () => openFile(kind, path), className);
+function fileButton(kind, path, label, className, source = null) {
+  const item = button(label, () => openFile(kind, path, null, true, source), className);
   item.dataset.path = path;
   item.dataset.kind = kind;
   item.title = path;
@@ -458,7 +857,10 @@ function fileButton(kind, path, label, className) {
 
 function updateFileSelection() {
   for (const item of document.querySelectorAll(".file-list button[data-path]")) {
-    const current = item.dataset.kind === state.selection?.kind && item.dataset.path === state.selection.path;
+    const selection = state.selection;
+    const current = item.dataset.kind === selection?.kind && item.dataset.path === selection.path
+      && (!item.dataset.worktreeId || item.dataset.worktreeId === selection.args.worktreeId)
+      && (!item.dataset.projectId || item.dataset.projectId === selection.args.projectId);
     item.setAttribute("aria-current", String(current));
   }
 }
@@ -496,40 +898,79 @@ function handleFileListKey(event) {
   }
 }
 
-function renderTree(container, entries, worktreeId, request) {
+function renderTree(container, entries, context) {
   if (!entries.length) {
     note(container, "Empty directory.");
     return;
   }
+  const { worktreeId, projectId, view, rootEntries, current, prefix } = context;
   const fragment = document.createDocumentFragment();
+  const expanded = [];
   for (const entry of entries) {
+    const treePath = prefix ? prefix + "/" + entry.path : entry.path;
     if (!entry.is_dir) {
-      const file = fileButton("file", entry.path, entry.name, "tree-file");
+      const kind = worktreeId ? "file" : "project-file";
+      const source = projectId ? (worktreeId ? { worktreeId } : { projectId }) : null;
+      const identity = worktreeId ? { worktreeId } : { projectId };
+      const file = fileButton(kind, entry.path, entry.name, "tree-file", source);
+      Object.assign(file.dataset, identity);
       file.classList.toggle("is-ignored", entry.is_ignored === true);
       fragment.append(file);
       continue;
     }
     const directory = element("details", null, "directory");
     directory.classList.toggle("is-ignored", entry.is_ignored === true);
+    const summary = element("summary", entry.name);
+    const nestedWorktree = entry.worktree;
+    if (nestedWorktree) {
+      summary.dataset.worktreeId = nestedWorktree.worktree_id;
+      summary.append(element("span", nestedWorktree.branch, "tree-branch"));
+    }
     const children = element("div");
-    directory.append(element("summary", entry.name), children);
+    directory.append(summary, children);
     let requested = false;
-    directory.addEventListener("toggle", async () => {
-      if (!directory.open || requested) return;
+    const loadChildren = async () => {
+      if (requested || !current()) return;
       requested = true;
       note(children, "Loading directory…");
       try {
-        const descendants = await invoke("list_worktree_tree", { worktreeId, dir: entry.path });
-        if (request === state.treeRequest) renderTree(children, descendants, worktreeId, request);
+        let descendants;
+        let nestedContext = context;
+        if (nestedWorktree) {
+          const id = nestedWorktree.worktree_id;
+          descendants = await invoke("list_worktree_tree", { worktreeId: id, dir: null });
+          nestedContext = { ...context, worktreeId: id, prefix: treePath };
+        } else if (worktreeId) {
+          descendants = await invoke("list_worktree_tree", { worktreeId, dir: entry.path });
+        } else if (entry.path === "") {
+          descendants = rootEntries;
+        } else {
+          descendants = await invoke("list_project_tree", { projectId, dir: entry.path });
+        }
+        if (current()) await renderTree(children, descendants, nestedContext);
       } catch (error) {
+        if (current()) note(children, errorMessage(error));
         requested = false;
-        note(children, errorMessage(error));
+      }
+    };
+    const expansionPath = entry.path === "" && !nestedWorktree ? "/" : treePath;
+    directory.open = view?.expanded.has(expansionPath) ?? false;
+    directory.addEventListener("toggle", () => {
+      if (!current()) return;
+      if (directory.open) {
+        view?.expanded.add(expansionPath);
+        void loadChildren();
+      } else {
+        view?.expanded.delete(expansionPath);
       }
     });
     fragment.append(directory);
+    if (directory.open) expanded.push(loadChildren);
   }
   container.replaceChildren(fragment);
   updateFileSelection();
+  if (projectId) updateProjectTreeWorktrees();
+  return Promise.all(expanded.map(load => load()));
 }
 
 function clearViewer() {
@@ -540,8 +981,14 @@ function clearViewer() {
   updateFileSelection();
 }
 
+function locationAvailable(location) {
+  return location.kind === "project-file"
+    ? state.projects.some(project => project.id === location.args.projectId)
+    : Boolean(projectForWorktree(location.args.worktreeId));
+}
+
 function updateHistoryButtons() {
-  const available = location => projectForWorktree(location.args.worktreeId);
+  const available = locationAvailable;
   $("history-back").disabled = !state.history.slice(0, Math.max(0, state.historyIndex)).some(available);
   $("history-forward").disabled = !state.history.slice(state.historyIndex + 1).some(available);
 }
@@ -560,35 +1007,42 @@ function navigateHistory(direction) {
   for (let index = state.historyIndex + direction; index >= 0 && index < state.history.length; index += direction) {
     const location = state.history[index];
     const { worktreeId } = location.args;
-    if (!projectForWorktree(worktreeId)) continue;
+    if (!locationAvailable(location)) continue;
     state.historyIndex = index;
     updateHistoryButtons();
-    if (state.worktree?.id !== worktreeId) {
+    if (!location.source && state.worktree?.id !== worktreeId) {
       selectWorktree(worktreeId, location.args);
     } else if (location.kind === "diff") {
       restoreScope(location.args);
       void loadFiles();
     }
-    void openFile(location.kind, location.path, location.search, false);
+    void openFile(location.kind, location.path, location.search, false, location.source);
     return;
   }
 }
 
-async function openFile(kind, path, search = null, record = true) {
-  const args = kind === "diff" ? diffArgs() : { worktreeId: state.worktree?.id };
-  if (!args?.worktreeId) return;
+async function openFile(kind, path, search = null, record = true, source = null) {
+  const args = kind === "diff" ? diffArgs() : source ?? { worktreeId: state.worktree?.id };
+  const location = { kind, path, search, args, source };
+  if (!args || !locationAvailable(location)) return;
+  const worktree = projectForWorktree(args.worktreeId)?.repo.worktrees.find(tree => tree.id === args.worktreeId);
   const request = ++state.viewRequest;
   const listRequest = state.listRequest;
-  const selection = { kind, path, search, args, blame: null, blamePending: false, blameError: null };
+  const selection = {
+    ...location, worktreePath: worktree?.path,
+    blame: null, blamePending: false, blameError: null,
+  };
   state.selection = selection;
-  if (record) rememberFile({ kind, path, search, args });
+  if (record) rememberFile(location);
   state.document = null;
   renderViewer();
   updateFileSelection();
   try {
     const result = kind === "diff"
       ? await readAfterViewedWrite(() => invoke("get_diff_file_detail", { ...args, path }))
-      : await invoke("read_worktree_file", { ...args, path });
+      : kind === "project-file"
+        ? await invoke("read_project_file", { ...args, path })
+        : await invoke("read_worktree_file", { ...args, path });
     if (request !== state.viewRequest) return;
     state.document = result;
     if (search && result.language === "markdown") state.markdownMode = "source";
@@ -612,7 +1066,8 @@ async function openFile(kind, path, search = null, record = true) {
 
 function canAnnotate() {
   const result = state.document;
-  return result && !(state.selection.kind === "diff" ? result.summary.is_binary : result.is_binary);
+  return result && state.selection.args.worktreeId
+    && !(state.selection.kind === "diff" ? result.summary.is_binary : result.is_binary);
 }
 
 async function loadBlame() {
@@ -677,8 +1132,150 @@ function lines(text) {
   return result;
 }
 
-function gutter(number) {
-  return element("span", number, "line-number");
+function appendViewerLine(grid, cell, { before = null, after = null, side = null } = {}) {
+  const numbers = side === "before" ? [before]
+    : side === "after" || grid.classList.contains("file") ? [after] : [before, after];
+  const gutters = numbers.map(number => {
+    const gutter = element("span", number, "line-number");
+    if (number !== null) {
+      if (before !== null) gutter.dataset.beforeLine = before;
+      if (after !== null) gutter.dataset.afterLine = after;
+      gutter.dataset.lineIndex = state.viewerLines.length;
+    }
+    return gutter;
+  });
+  if (before !== null || after !== null) state.viewerLines.push({ before, after, side, gutters, cell });
+  grid.append(...gutters, cell);
+}
+
+function selectedViewerLines() {
+  const { viewerLines, gutterSelection } = state;
+  const selection = document.getSelection();
+  const content = $("viewer-content");
+  if (viewerLines.length && selection?.rangeCount && !selection.isCollapsed
+      && content.contains(selection.anchorNode) && content.contains(selection.focusNode)) {
+    const range = selection.getRangeAt(0);
+    // The cells follow DOM order in both diff layouts. Find just the intersecting slice.
+    function boundary(precedesBoundary) {
+      let low = 0;
+      let high = viewerLines.length;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (precedesBoundary(viewerLines[middle].cell)) low = middle + 1;
+        else high = middle;
+      }
+      return low;
+    }
+    const first = boundary(cell => range.comparePoint(cell, cell.childNodes.length) < 0);
+    const limit = boundary(cell => range.comparePoint(cell, 0) <= 0);
+    const selected = viewerLines.slice(first, limit);
+    // A boundary in a nested syntax span may touch a cell without selecting its text.
+    function touchesText({ cell }) {
+      if (!cell.textContent) return true;
+      const overlap = range.cloneRange();
+      if (range.comparePoint(cell, 0) === 0) overlap.setStart(cell, 0);
+      const end = cell.childNodes.length;
+      if (range.comparePoint(cell, end) === 0) overlap.setEnd(cell, end);
+      return overlap.toString().length > 0;
+    }
+    if (selected.length && !touchesText(selected[0])) selected.shift();
+    if (selected.length && !touchesText(selected.at(-1))) selected.pop();
+    // A text range in one Split column also intersects the other column in DOM order.
+    const side = selected[0]?.side;
+    return side && side === selected.at(-1).side ? selected.filter(line => line.side === side) : selected;
+  }
+  if (!gutterSelection) return [];
+  const { anchor, end } = gutterSelection;
+  const selected = viewerLines.slice(Math.min(anchor, end), Math.max(anchor, end) + 1);
+  const side = viewerLines[anchor].side;
+  return side && side === viewerLines[end].side ? selected.filter(line => line.side === side) : selected;
+}
+
+function lineLocation(path, diff, selected) {
+  let beforeStart = Infinity;
+  let beforeEnd = 0;
+  let afterStart = Infinity;
+  let afterEnd = 0;
+  for (const { before, after } of selected) {
+    if (before !== null) {
+      beforeStart = Math.min(beforeStart, before);
+      beforeEnd = Math.max(beforeEnd, before);
+    }
+    if (after !== null) {
+      afterStart = Math.min(afterStart, after);
+      afterEnd = Math.max(afterEnd, after);
+    }
+  }
+  if (afterEnd) return { path, start: afterStart, end: afterEnd, sha: diff?.target_commit_sha };
+  if (beforeEnd && diff?.base_commit_sha) {
+    return { path: diff.summary.old_path ?? path, start: beforeStart, end: beforeEnd, sha: diff.base_commit_sha };
+  }
+  return null;
+}
+
+function formatTerminalLocation({ path, start, end, sha }, worktreePath, tabPath, template) {
+  const absolute = worktreePath !== tabPath;
+  const fields = {
+    path: absolute ? worktreePath.replace(/\/$/, "") + "/" + path : path,
+    start,
+    end,
+    lines: start === end ? start : `${start}-${end}`,
+    at: sha ? ` (at ${sha.slice(0, 7)})` : "",
+  };
+  const text = template.replace(/\{(path|start|end|lines|at)\}/g, (_, field) => fields[field]);
+  return { absolute, text: /[\u0000-\u001f\u007f-\u009f]/.test(text) ? null : text };
+}
+
+function currentLineLocation(selected = selectedViewerLines()) {
+  const { selection, document: result } = state;
+  if (!selection?.worktreePath || !result) return null;
+  return lineLocation(selection.path, selection.kind === "diff" ? result : null, selected);
+}
+
+function updateLineSelection() {
+  const selected = selectedViewerLines();
+  const next = new Set(selected);
+  function highlight(line, on) {
+    line.cell.classList.toggle("selected-line", on);
+    for (const gutter of line.gutters) gutter.classList.toggle("selected-line", on);
+  }
+  for (const line of state.highlightedLines) {
+    if (!next.has(line)) highlight(line, false);
+  }
+  for (const line of selected) highlight(line, true);
+  state.highlightedLines = selected;
+  $("send-to-terminal").disabled = !currentLineLocation(selected);
+}
+
+function setupViewerSelection(sendLocation) {
+  const content = $("viewer-content");
+  const send = $("send-to-terminal");
+  document.addEventListener("selectionchange", updateLineSelection);
+  content.addEventListener("mousedown", event => {
+    if (event.button !== 0) return;
+    if (event.target.closest("[data-line-index]")) {
+      event.preventDefault();
+    } else if (state.gutterSelection) {
+      state.gutterSelection = null;
+      updateLineSelection();
+    }
+  });
+  content.addEventListener("click", event => {
+    const gutter = event.target.closest("[data-line-index]");
+    if (!gutter) return;
+    document.getSelection()?.removeAllRanges();
+    content.focus({ preventScroll: true });
+    const end = Number(gutter.dataset.lineIndex);
+    const anchor = event.shiftKey ? state.gutterSelection?.anchor ?? end : end;
+    state.gutterSelection = { anchor, end };
+    updateLineSelection();
+  });
+  // Preserve the viewer's native text selection while clicking the toolbar.
+  send.addEventListener("mousedown", event => event.preventDefault());
+  send.addEventListener("click", () => {
+    const location = currentLineLocation();
+    if (location) sendLocation(location, state.selection.worktreePath);
+  });
 }
 
 function renderPatch(grid, patch, split, blame) {
@@ -693,8 +1290,10 @@ function renderPatch(grid, patch, split, blame) {
     grid.append(element("span", "Before", "split-heading"), element("span", "After", "split-heading split-after"));
   }
   function splitCell(entry, style, after = false) {
-    if (after && blame) grid.append(blameGutter(blame.get(entry?.number)));
-    grid.append(gutter(entry?.number), code(entry?.text ?? "", entry ? style : ""));
+    if (after && blame) grid.append(blameGutter(blame.get(entry?.after)));
+    appendViewerLine(grid, code(entry?.text ?? "", entry ? style : ""), {
+      ...entry, side: after ? "after" : "before",
+    });
   }
   function flushSplit() {
     for (let index = 0; index < Math.max(deletions.length, additions.length); index++) {
@@ -721,15 +1320,15 @@ function renderPatch(grid, patch, split, blame) {
       const text = line.slice(1);
       if (!split) {
         if (blame) grid.append(blameGutter(blame.get(after)));
-        grid.append(gutter(before), gutter(after), code(line, prefix === "+" ? "add" : prefix === "-" ? "remove" : ""));
+        appendViewerLine(grid, code(line, prefix === "+" ? "add" : prefix === "-" ? "remove" : ""), { before, after });
       } else if (prefix === "-") {
-        deletions.push({ number: before, text });
+        deletions.push({ before, text });
       } else if (prefix === "+") {
-        additions.push({ number: after, text });
+        additions.push({ after, text });
       } else {
         flushSplit();
-        splitCell({ number: before, text }, "");
-        splitCell({ number: after, text }, "", true);
+        splitCell({ before, after, text }, "");
+        splitCell({ before, after, text }, "", true);
       }
       continue;
     }
@@ -977,6 +1576,11 @@ function renderViewer(keepScroll = false) {
   const selection = state.selection;
   const result = state.document;
   const content = $("viewer-content");
+  const gutterSelection = keepScroll ? state.gutterSelection : null;
+  state.viewerLines = [];
+  state.gutterSelection = null;
+  state.highlightedLines = [];
+  $("send-to-terminal").disabled = true;
   const isDiff = selection?.kind === "diff";
   const split = isDiff && state.diffMode === "split";
   const markdown = !isDiff && result?.language === "markdown" && !result.is_binary;
@@ -987,9 +1591,10 @@ function renderViewer(keepScroll = false) {
   $("md-modes").hidden = !markdown;
   $("md-source").setAttribute("aria-pressed", String(!preview));
   $("md-preview").setAttribute("aria-pressed", String(preview));
-  $("viewer-path").textContent = selection?.path ?? "Review";
+  const readOnly = selection?.kind === "project-file";
+  $("viewer-path").textContent = readOnly ? "Project file (read-only) · " + selection.path : selection?.path ?? "Review";
   $("viewer-path").title = selection?.path ?? "";
-  $("open-editor").disabled = !selection || !result;
+  $("open-editor").disabled = !selection?.args.worktreeId || !result;
   $("diff-modes").hidden = !isDiff;
   $("split").setAttribute("aria-pressed", String(split));
   $("unified").setAttribute("aria-pressed", String(!split));
@@ -1040,7 +1645,7 @@ function renderViewer(keepScroll = false) {
     warning.hidden = false;
   }
 
-  const blame = state.annotate ? selection.blame ?? new Map() : null;
+  const blame = state.annotate && !readOnly ? selection.blame ?? new Map() : null;
   const scroll = keepScroll ? [content.scrollLeft, content.scrollTop] : [0, 0];
   if (preview) {
     content.replaceChildren(renderMarkdown(lines(result.content.replace(/\r\n/g, "\n")), blame));
@@ -1065,21 +1670,26 @@ function renderViewer(keepScroll = false) {
       if (syntax) appendMarkdownSource(cell, syntax, ranges);
       else if (ranges.length) appendSearchHighlights(cell, text, ranges);
       if (blame) grid.append(blameGutter(blame.get(number)));
-      grid.append(gutter(number), cell);
+      appendViewerLine(grid, cell, { after: number });
       if (matched) matchLine = cell;
     });
   }
   content.replaceChildren(grid);
+  if (gutterSelection && Math.max(gutterSelection.anchor, gutterSelection.end) < state.viewerLines.length) {
+    state.gutterSelection = gutterSelection;
+    updateLineSelection();
+  }
   content.scrollTo(...scroll);
   if (!keepScroll) matchLine?.scrollIntoView({ block: "center", inline: "nearest" });
 }
 
 async function openEditor() {
-  const { worktree, selection } = state;
-  if (!worktree || !selection) return;
+  const { selection } = state;
+  const worktreeId = selection?.args.worktreeId;
+  if (!worktreeId || !state.document) return;
   try {
     await invoke("open_in_external_editor", {
-      worktreeId: worktree.id,
+      worktreeId,
       path: selection.path,
       editor: $("editor").value,
     });
@@ -1187,6 +1797,7 @@ function setupTerminalPane() {
   let active = null;
   let renaming = null;
   let nextTab = 0;
+  let sentMessageTimer;
 
   function updateControls(focus = false) {
     newTab.disabled = !invoke || !state.worktree;
@@ -1309,7 +1920,8 @@ function setupTerminalPane() {
     const [accent, background] = palette[nextTab % palette.length];
     // Same "project: branch" naming as the Worktrees list.
     const project = projectForWorktree(worktree.id)?.name;
-    const label = (project ? project + ": " : "") + worktree.branch + " · " + ++nextTab;
+    const worktreeLabel = (project ? project + ": " : "") + worktree.branch;
+    const label = worktreeLabel + " · " + ++nextTab;
     const output = element("div", null, "terminal-output");
     output.setAttribute("role", "region");
     const term = new window.Terminal({
@@ -1322,7 +1934,7 @@ function setupTerminalPane() {
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     const tab = {
-      output, term, fit, background, worktreePath: worktree.path,
+      output, term, fit, background, worktreePath: worktree.path, worktreeLabel,
       phase: "starting",
       message: "Starting shell…",
       writes: Promise.resolve(),
@@ -1470,49 +2082,132 @@ function setupTerminalPane() {
       }
     }, { capture: true });
   }
+
+  return (location, worktreePath, showTerminal) => {
+    const tab = active;
+    clearTimeout(sentMessageTimer);
+    if (tab?.phase !== "running") {
+      status("Open a terminal tab first", true);
+      return;
+    }
+    const { absolute, text } = formatTerminalLocation(location, worktreePath, tab.worktreePath, state.sendTemplate);
+    if (text === null) {
+      status("This path contains control characters and cannot be sent", true);
+      return;
+    }
+    if (pane.hidden) showTerminal();
+    else tab.term.focus();
+    tab.term.paste(text);
+    const message = absolute ? `Sent as an absolute path to a tab in ${tab.worktreeLabel}` : "";
+    status(message);
+    if (message) {
+      sentMessageTimer = setTimeout(() => {
+        if ($("status").textContent === message) status("");
+      }, 4000);
+    }
+  };
 }
 
-function setupHistoryShortcuts() {
-  const defaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
-  const storageKey = "nod.historyShortcuts";
+const historyShortcutDefaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
+const shortcutDefaults = { ...historyShortcutDefaults, send_to_terminal: "Mod+Shift+KeyL" };
+const shortcutModifiers = ["Ctrl", "Alt", "Shift", "Meta", "Mod"];
+
+function validShortcut(binding) {
+  if (typeof binding !== "string" || binding.length > 64) return false;
+  const parts = binding.split("+");
+  const code = parts.pop();
+  return /^[A-Za-z0-9]{1,32}$/.test(code) && !shortcutModifiers.includes(code)
+    && parts.every(part => shortcutModifiers.includes(part))
+    && new Set(parts).size === parts.length;
+}
+
+async function migrateHistoryShortcuts(save) {
+  const key = "nod.historyShortcuts";
+  let stored;
+  try {
+    stored = localStorage.getItem(key);
+  } catch {
+    return;
+  }
+  if (stored === null) return;
+
+  let previous;
+  try {
+    previous = JSON.parse(stored);
+  } catch {
+    return;
+  }
+  const changes = {};
+  for (const action of Object.keys(historyShortcutDefaults)) {
+    const value = previous?.[action];
+    // Older releases recorded Ctrl as "Control".
+    const binding = typeof value === "string" ? value.replace(/(^|\+)Control\+/g, "$1Ctrl+") : value;
+    if (validShortcut(binding)) changes[action] = binding;
+  }
+  if (Object.keys(changes).length) {
+    await save(changes);
+    localStorage.removeItem(key);
+  }
+}
+
+function setupShortcuts(loadShortcuts, saveShortcuts) {
   const dialog = $("shortcuts");
   const feedback = $("shortcut-status");
   const instructions = "Select a shortcut, then press a new key combination.";
-  let shortcuts = { ...defaults };
+  const actionLabels = { back: "Back", forward: "Forward", send_to_terminal: "Send to terminal" };
+  const actions = Object.keys(actionLabels);
+  const mod = /Mac/.test(navigator.platform) ? "Meta" : "Ctrl";
+  let shortcuts = shortcutDefaults;
   let recording = null;
+  let busy = false;
 
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
-    if (typeof saved?.back === "string" && typeof saved?.forward === "string") shortcuts = saved;
-  } catch {
-    // Storage may be unavailable. Keep the defaults for this window.
+  function canonicalBinding(binding) {
+    const parts = binding.split("+");
+    const code = parts.pop();
+    const modifiers = new Set(parts.map(part => part === "Mod" ? mod : part));
+    return [...shortcutModifiers.filter(part => modifiers.has(part)), code].join("+");
   }
 
   function render() {
-    for (const direction of ["back", "forward"]) {
-      const label = shortcuts[direction].replace(/Arrow(Left|Right)/, (_, key) => key === "Left" ? "←" : "→")
+    for (const action of actions) {
+      const binding = canonicalBinding(shortcuts[action]);
+      const aria = binding.replace(/(^|\+)Ctrl\+/, "$1Control+").replace(/(Key|Digit)([A-Z0-9])$/, "$2");
+      const label = binding.replace(/Arrow(Left|Right)$/, (_, key) => key === "Left" ? "←" : "→")
         .replace(/(Key|Digit)([A-Z0-9])$/, "$2");
-      const action = direction === "back" ? "Back" : "Forward";
-      const control = $(`history-${direction}`);
-      control.title = `${action} (${label})`;
-      control.setAttribute("aria-keyshortcuts", shortcuts[direction].replace(/(Key|Digit)([A-Z0-9])$/, "$2"));
-      $(`bind-${direction}`).textContent = recording === direction ? "Press keys…" : label;
+      const control = $(action === "send_to_terminal" ? "send-to-terminal" : `history-${action}`);
+      control.title = `${actionLabels[action]} (${label})`;
+      control.setAttribute("aria-keyshortcuts", aria);
+      $(`bind-${action}`).textContent = recording === action ? "Press keys…" : label;
     }
   }
 
-  function save() {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(shortcuts));
-      status(instructions, false, feedback);
-    } catch {
-      status("Shortcut updated for this window. Settings could not be saved.", true, feedback);
-    }
+  function update(value) {
+    shortcuts = value;
     render();
   }
 
+  async function run(action) {
+    if (busy) return;
+    busy = true;
+    const controls = [...dialog.querySelectorAll("button")];
+    for (const control of controls) control.disabled = true;
+    try {
+      await action();
+      status(instructions, false, feedback);
+    } catch (error) {
+      status(errorMessage(error), true, feedback);
+    } finally {
+      for (const control of controls) control.disabled = false;
+      busy = false;
+      render();
+    }
+  }
+
+  $("open-shortcuts").disabled = true;
   $("open-shortcuts").addEventListener("click", () => {
     dialog.showModal();
     $("open-shortcuts").setAttribute("aria-expanded", "true");
+    void run(loadShortcuts);
   });
   $("close-shortcuts").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
@@ -1521,78 +2216,98 @@ function setupHistoryShortcuts() {
     status(instructions, false, feedback);
     render();
   });
+  dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
   $("reset-shortcuts").addEventListener("click", () => {
-    shortcuts = { ...defaults };
     recording = null;
-    save();
+    void run(() => saveShortcuts(shortcutDefaults));
   });
-  for (const [direction, step] of [["back", -1], ["forward", 1]]) {
-    $(`history-${direction}`).addEventListener("click", () => navigateHistory(step));
-    $(`bind-${direction}`).addEventListener("click", () => {
-      recording = direction;
+  for (const [action, step] of [["back", -1], ["forward", 1]]) {
+    $(`history-${action}`).addEventListener("click", () => navigateHistory(step));
+  }
+  for (const action of actions) {
+    $(`bind-${action}`).addEventListener("click", () => {
+      recording = action;
       status("Press a key with Ctrl, Alt or Meta. Esc cancels.", false, feedback);
       render();
     });
   }
 
-  render();
-  return event => {
+  function handle(event) {
     if (event.isComposing || event.repeat) return false;
     const { ctrlKey, altKey, metaKey, shiftKey, code } = event;
     const combo = [
-      ctrlKey && "Control", altKey && "Alt", shiftKey && "Shift", metaKey && "Meta", code,
+      ctrlKey && "Ctrl", altKey && "Alt", shiftKey && "Shift", metaKey && "Meta", code,
     ].filter(Boolean).join("+");
     if (dialog.open) {
-      if (!recording || code === "Tab") return true;
+      if (!recording || busy || code === "Tab") return true;
       event.preventDefault();
       if (code === "Escape") {
         recording = null;
         status(instructions, false, feedback);
         render();
-      } else if (/^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|F([1-9]|1[0-2]))$/.test(code)
-        && (ctrlKey || altKey || metaKey)) {
+      } else if ((ctrlKey || altKey || metaKey)
+        && /^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|F([1-9]|1[0-2]))$/.test(code)
+        && validShortcut(combo)) {
         const searchConflict = (ctrlKey || metaKey) && !altKey
           && ((!shiftKey && code === "KeyP") || (shiftKey && code === "KeyF"));
         const worktreeConflict = altKey && !ctrlKey && !metaKey && !shiftKey && /^Digit[1-9]$/.test(code);
-        const other = recording === "back" ? "forward" : "back";
-        if (searchConflict || worktreeConflict || shortcuts[other] === combo) {
+        const shortcutConflict = actions.some(action => action !== recording
+          && canonicalBinding(shortcuts[action]) === combo);
+        if (searchConflict || worktreeConflict || shortcutConflict) {
           status("That shortcut is already in use. Press a different combination.", true, feedback);
         } else {
-          shortcuts[recording] = combo;
+          const action = recording;
           recording = null;
-          save();
+          void run(() => saveShortcuts({ [action]: combo }));
         }
       }
       return true;
     }
 
     if ($("search").open || event.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
-    const step = combo === shortcuts.back ? -1 : combo === shortcuts.forward ? 1 : 0;
+    const send = $("send-to-terminal");
+    if (!send.disabled && combo === canonicalBinding(shortcuts.send_to_terminal)) {
+      event.preventDefault();
+      send.click();
+      return true;
+    }
+    const step = combo === canonicalBinding(shortcuts.back) ? -1
+      : combo === canonicalBinding(shortcuts.forward) ? 1 : 0;
     if (!step) return false;
     event.preventDefault();
     navigateHistory(step);
     return true;
-  };
+  }
+
+  render();
+  return { update, handle };
 }
 
-function setupLayout() {
+function setupLayout(updateShortcuts) {
   const sides = ["left", "right", "top", "bottom"];
   const names = {
     projects: "Projects",
     diff_files: "Changed Files",
-    project_files: "All Files",
+    worktree_files: "Worktree Files",
     terminal: "Terminal",
+    pull_requests: "Pull Requests",
+    project_tree: "Project Files",
   };
   const defaults = {
     version: 1,
+    github: { enabled: true },
+    shortcuts: shortcutDefaults,
+    terminal: { send_template: defaultSendTemplate },
     layout: {
       project_bar: { position: "top", size: 44 },
       docks: { left: { size: 300 }, right: { size: 300 }, top: { size: 240 }, bottom: { size: 260 } },
       panels: {
         projects: { position: "left", slot: 1, visible: true },
         diff_files: { position: "left", slot: 2, visible: true },
-        project_files: { position: "left", slot: 2, visible: false },
+        worktree_files: { position: "left", slot: 2, visible: false },
         terminal: { position: "bottom", slot: 1, visible: false },
+        pull_requests: { position: "left", slot: 1, visible: false },
+        project_tree: { position: "left", slot: 2, visible: false },
       },
     },
   };
@@ -1604,6 +2319,7 @@ function setupLayout() {
   const icons = $("panel-icons").content;
   const dockSizes = {};
   let settings;
+  let recoveryBackup;
   let busy = false;
   let activeSlots;
   const panels = Object.entries(names).map(([name, label]) => {
@@ -1614,17 +2330,24 @@ function setupLayout() {
     control.title = label;
     control.setAttribute("aria-label", label);
     control.setAttribute("aria-controls", node.id);
-    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees") };
+    if (name === "pull_requests") control.id = "activity-pull-requests";
+    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees, #pull-requests-list") };
   });
 
   function slotKey(position, slot) {
     return position + "-" + slot;
   }
 
-  function applySettings(value) {
+  function applySettings(value, githubEnabled = value.github.enabled) {
+    const wasEnabled = state.githubEnabled;
+    const wasOpen = !$("panel-pull-requests").hidden;
     settings = value;
+    syncShortcuts(value);
+    state.githubEnabled = githubEnabled;
     activeSlots = new Map();
-    for (const [name, { position, slot, visible }] of Object.entries(settings.layout.panels)) {
+    for (const { name } of panels) {
+      if (name === "pull_requests" && !state.githubEnabled) continue;
+      const { position, slot, visible } = settings.layout.panels[name];
       const key = slotKey(position, slot);
       if (visible && !activeSlots.has(key)) activeSlots.set(key, name);
     }
@@ -1634,6 +2357,14 @@ function setupLayout() {
     $("project-bar").hidden = bar.position === "hidden";
     for (const side of sides) setDockSize(side, settings.layout.docks[side].size);
     renderLayout();
+    renderPullRequests();
+    if (wasEnabled !== state.githubEnabled) {
+      renderWorktrees();
+      if (state.githubEnabled) refreshAllPullRequests();
+      else ++state.worktreeNavigation;
+    } else if (!wasOpen && !$("panel-pull-requests").hidden) {
+      void refreshPullRequests();
+    }
   }
 
   function renderLayout() {
@@ -1642,29 +2373,34 @@ function setupLayout() {
       const { position, slot } = settings.layout.panels[name];
       const key = slotKey(position, slot);
       const host = $("slot-" + key);
-      const visible = activeSlots.get(key) === name;
+      control.hidden = name === "pull_requests" && !state.githubEnabled;
+      const visible = !control.hidden && activeSlots.get(key) === name;
       const activity = $("activity-" + position);
-      if (!node.hidden && scroll) panel.scrollTop = scroll.scrollTop;
+      if (name === "project_tree") saveProjectTreeScroll();
+      else if (!node.hidden && scroll) panel.scrollTop = scroll.scrollTop;
       if (control.parentElement !== activity) activity.append(control);
       if (node.parentElement !== host) host.append(node);
       node.hidden = !visible;
       control.setAttribute("aria-pressed", String(visible));
     }
     for (const side of sides) {
-      $("activity-" + side).hidden = !Object.values(settings.layout.panels).some(panel => panel.position === side);
+      $("activity-" + side).hidden = !panels.some(({ name, control }) =>
+        !control.hidden && settings.layout.panels[name].position === side);
       const first = $("slot-" + slotKey(side, 1));
       const second = $("slot-" + slotKey(side, 2));
       first.hidden = !activeSlots.has(slotKey(side, 1));
       second.hidden = !activeSlots.has(slotKey(side, 2));
       $("dock-" + side).hidden = first.hidden && second.hidden;
     }
-    for (const { node, scroll, scrollTop } of panels) {
-      if (!node.hidden && scroll && scrollTop !== undefined) scroll.scrollTop = scrollTop;
+    for (const { name, node, scroll, scrollTop } of panels) {
+      const top = name === "project_tree" ? state.displayedProjectTree?.view.scrollTop : scrollTop;
+      if (!node.hidden && scroll && top !== undefined) scroll.scrollTop = top;
     }
     terminalToggle.setAttribute("aria-expanded", String(!$("panel-terminal").hidden));
   }
 
   function togglePanel(name) {
+    if (name === "pull_requests" && !state.githubEnabled) return;
     const { position, slot } = settings.layout.panels[name];
     const key = slotKey(position, slot);
     if (activeSlots.get(key) === name) activeSlots.delete(key);
@@ -1672,6 +2408,7 @@ function setupLayout() {
     renderLayout();
     const terminal = $("panel-terminal");
     if (name === "terminal" && !terminal.hidden) terminal.dispatchEvent(new Event("nod:terminal-shown"));
+    if (name === "pull_requests" && !$("panel-pull-requests").hidden) void refreshPullRequests();
   }
 
   function sizeRange(side) {
@@ -1764,6 +2501,29 @@ function setupLayout() {
     for (const side of sides) field(side).value = docks[side].size;
     field("bar-position").value = project_bar.position;
     field("bar-size").value = project_bar.size;
+    $("github-enabled").checked = settings.github.enabled;
+  }
+
+  function syncShortcuts(value) {
+    recoveryBackup = value.recovery_backup;
+    state.sendTemplate = value.terminal.send_template;
+    updateShortcuts(value.shortcuts);
+  }
+
+  function settingsStatus(message = "") {
+    status(recoveryBackup
+      ? `settings.jsonc could not be read and was reset. The previous file was saved as ${recoveryBackup}.`
+      : message, Boolean(recoveryBackup), feedback);
+  }
+
+  async function loadShortcuts() {
+    syncShortcuts(await invoke("get_app_settings"));
+  }
+
+  async function saveShortcuts(changes) {
+    syncShortcuts(await invoke("save_app_settings", {
+      changes: { shortcuts: changes },
+    }));
   }
 
   async function runSettings(action) {
@@ -1781,12 +2541,12 @@ function setupLayout() {
   }
 
   terminalToggle.addEventListener("click", () => togglePanel("terminal"));
-  applySettings(defaults);
+  applySettings(defaults, false);
   if (!invoke) return;
   const open = $("open-settings");
   open.addEventListener("click", () => {
     populateSettings();
-    status("", false, feedback);
+    settingsStatus();
     dialog.showModal();
     open.setAttribute("aria-expanded", "true");
   });
@@ -1797,11 +2557,11 @@ function setupLayout() {
   $("reload-settings").addEventListener("click", () => runSettings(async () => {
     applySettings(await invoke("get_app_settings"));
     populateSettings();
-    status("Settings reloaded.", false, feedback);
+    settingsStatus("Settings reloaded.");
   }));
   $("open-settings-file").addEventListener("click", () => runSettings(async () => {
-    await invoke("open_settings_in_editor", { editor: $("settings-editor").value });
-    status("Opened settings.json.", false, feedback);
+    recoveryBackup = await invoke("open_settings_in_editor", { editor: $("settings-editor").value });
+    settingsStatus("Opened settings.jsonc.");
   }));
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -1814,30 +2574,49 @@ function setupLayout() {
         visible: field(name + "-visible").checked,
       }])),
     };
+    const github = { enabled: $("github-enabled").checked };
     void runSettings(async () => {
-      applySettings(await invoke("save_app_settings", { settings: { version: settings.version, layout } }));
-      dialog.close();
+      const previousBackup = recoveryBackup;
+      applySettings(await invoke("save_app_settings", { changes: { github, layout } }));
+      if (recoveryBackup && recoveryBackup !== previousBackup) settingsStatus();
+      else dialog.close();
     });
   });
 
   open.disabled = true;
-  void runSettings(async () => applySettings(await invoke("get_app_settings")))
-    .finally(() => { open.disabled = false; });
+  const ready = runSettings(async () => {
+    applySettings(await invoke("get_app_settings"));
+    await migrateHistoryShortcuts(saveShortcuts);
+  }).finally(() => { open.disabled = false; });
+  return { ready, loadShortcuts, saveShortcuts, showTerminal: () => togglePanel("terminal") };
 }
 
 function setup() {
-  setupTerminalPane();
-  setupLayout();
+  const sendToTerminal = setupTerminalPane();
+  const shortcuts = setupShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
+  const layout = setupLayout(shortcuts.update);
   if (!invoke) {
     status("Tauri runtime not detected.", true);
     return;
   }
+  const settingsReady = layout.ready;
+  setupViewerSelection((location, path) => sendToTerminal(location, path, layout.showTerminal));
+  void settingsReady.then(() => { $("open-shortcuts").disabled = false; });
   $("add-project").addEventListener("click", () =>
     changeProjects(() => invoke("add_project_via_dialog"), { cancelOnNull: true }));
-  $("refresh").addEventListener("click", () => refreshRepository(true));
+  $("refresh").addEventListener("click", () => {
+    refreshAllPullRequests();
+    void refreshRepository(true);
+  });
+  $("refresh-pull-requests").addEventListener("click", () => refreshPullRequests());
   $("refresh-changes").addEventListener("click", refreshChangedFiles);
+  $("refresh-project-tree").addEventListener("click", async () => {
+    const projectId = state.project?.id;
+    if (await refreshRepository() && state.project?.id === projectId) void loadProjectTree();
+  });
   for (const id of ["scope", "base-ref", "target-ref"]) {
     $(id).addEventListener("change", () => {
+      state.pullRequestRange = null;
       updateScopeControls();
       if (state.selection?.kind === "diff") clearViewer();
       void loadFiles();
@@ -1865,7 +2644,8 @@ function setup() {
   }
   $("open-editor").addEventListener("click", openEditor);
   $("file-list").addEventListener("keydown", handleFileListKey);
-  $("project-file-list").addEventListener("keydown", handleFileListKey);
+  $("worktree-file-list").addEventListener("keydown", handleFileListKey);
+  $("project-tree-list").addEventListener("keydown", handleFileListKey);
   $("find-file").addEventListener("click", () => openSearch("file"));
   $("find-text").addEventListener("click", () => openSearch("grep"));
   $("search-form").addEventListener("submit", search);
@@ -1874,10 +2654,9 @@ function setup() {
     if (!$("search").open) ++state.searchRequest;
   });
 
-  const handleHistoryShortcut = setupHistoryShortcuts();
   window.addEventListener("keydown", event => {
     if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open) return;
-    if (handleHistoryShortcut(event)) return;
+    if (shortcuts.handle(event)) return;
     const key = event.key.toLowerCase();
     const command = (event.ctrlKey || event.metaKey) && !event.altKey;
     if (command && ((!event.shiftKey && key === "p") || (event.shiftKey && key === "f"))) {
@@ -1894,7 +2673,12 @@ function setup() {
     }
   });
 
-  void refreshRepository(true);
+  const webview = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
+  const workspaceListener = webview.listen("nod:workspace-changed", ({ payload }) => {
+    void settingsReady.then(() => refreshRepository(true, payload.select_project_id));
+  }).catch(error => status(errorMessage(error), true));
+  void Promise.all([settingsReady, workspaceListener])
+    .then(() => refreshRepository(true, null, { allPullRequests: true }));
 }
 
 setup();

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +16,7 @@ type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 type ExitCallback = Box<dyn FnOnce(&str) + Send>;
 
 struct Session {
+    owner: String,
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     writer: Writer,
@@ -65,6 +66,7 @@ impl Session {
 struct Sessions {
     entries: HashMap<String, Session>,
     shutting_down: bool,
+    closed_windows: HashSet<String>,
 }
 
 pub struct PtyManager {
@@ -107,6 +109,7 @@ impl PtyManager {
     /// The caller supplies a validated worktree directory.
     pub fn spawn(
         &self,
+        owner: &str,
         cwd: &Path,
         cols: u16,
         rows: u16,
@@ -116,6 +119,9 @@ impl PtyManager {
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.shutting_down {
             return Err(pty_error("terminal manager is shutting down"));
+        }
+        if sessions.closed_windows.contains(owner) {
+            return Err(pty_error("terminal window is closed"));
         }
         if sessions.entries.len() >= self.limit {
             return Err(pty_error("terminal session limit reached"));
@@ -144,7 +150,7 @@ impl PtyManager {
                 let Some(registry) = registry.upgrade() else {
                     break;
                 };
-                match reap_session(&registry, &wait_id, false) {
+                match reap_session(&registry, None, &wait_id, false) {
                     Ok(false) => thread::sleep(Duration::from_millis(20)),
                     _ => break,
                 }
@@ -177,6 +183,7 @@ impl PtyManager {
         sessions.entries.insert(
             id.clone(),
             Session {
+                owner: owner.to_owned(),
                 child,
                 master: pair.master,
                 writer: Arc::new(Mutex::new(writer)),
@@ -187,8 +194,8 @@ impl PtyManager {
         Ok(id)
     }
 
-    pub fn write(&self, id: &str, data: &[u8]) -> Result<(), AppError> {
-        reap_session(&self.sessions, id, false)?;
+    pub fn write(&self, owner: &str, id: &str, data: &[u8]) -> Result<(), AppError> {
+        reap_session(&self.sessions, Some(owner), id, false)?;
         let writer = Arc::clone(
             &self
                 .sessions
@@ -196,6 +203,7 @@ impl PtyManager {
                 .unwrap()
                 .entries
                 .get(id)
+                .filter(|session| session.owner == owner)
                 .ok_or_else(missing_session)?
                 .writer,
         );
@@ -207,35 +215,50 @@ impl PtyManager {
         Ok(())
     }
 
-    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), AppError> {
-        reap_session(&self.sessions, id, false)?;
+    pub fn resize(&self, owner: &str, id: &str, cols: u16, rows: u16) -> Result<(), AppError> {
+        reap_session(&self.sessions, Some(owner), id, false)?;
         self.sessions
             .lock()
             .unwrap()
             .entries
             .get(id)
+            .filter(|session| session.owner == owner)
             .ok_or_else(missing_session)?
             .master
             .resize(pty_size(cols, rows))
             .map_err(|_| pty_error("failed to resize terminal"))
     }
 
-    pub fn close(&self, id: &str) -> Result<(), AppError> {
-        reap_session(&self.sessions, id, true).map(|_| ())
+    pub fn close(&self, owner: &str, id: &str) -> Result<(), AppError> {
+        reap_session(&self.sessions, Some(owner), id, true).map(|_| ())
+    }
+
+    pub fn close_window(&self, owner: &str) -> Result<(), AppError> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .closed_windows
+            .insert(owner.to_owned());
+        self.close_matching(Some(owner))
     }
 
     pub fn close_all(&self) -> Result<(), AppError> {
+        self.close_matching(None)
+    }
+
+    fn close_matching(&self, owner: Option<&str>) -> Result<(), AppError> {
         let ids: Vec<_> = self
             .sessions
             .lock()
             .unwrap()
             .entries
-            .keys()
-            .cloned()
+            .iter()
+            .filter(|(_, session)| owner.map_or(true, |label| session.owner == label))
+            .map(|(id, _)| id.clone())
             .collect();
         let mut result = Ok(());
         for id in ids {
-            if let Err(err) = self.close(&id) {
+            if let Err(err) = reap_session(&self.sessions, owner, &id, true) {
                 result = Err(err);
             }
         }
@@ -254,12 +277,20 @@ impl Drop for PtyManager {
     }
 }
 
-fn reap_session(sessions: &Mutex<Sessions>, id: &str, terminate: bool) -> Result<bool, AppError> {
+fn reap_session(
+    sessions: &Mutex<Sessions>,
+    owner: Option<&str>,
+    id: &str,
+    terminate: bool,
+) -> Result<bool, AppError> {
     let ended = {
         let mut sessions = sessions.lock().unwrap();
         let Some(session) = sessions.entries.get_mut(id) else {
             return Ok(true);
         };
+        if owner.is_some_and(|label| session.owner != label) {
+            return Ok(true);
+        }
         if !session.reap(terminate)? {
             return Ok(false);
         }
@@ -314,14 +345,14 @@ mod tests {
     fn assert_closed(manager: &PtyManager, id: &str) {
         assert!(!manager.sessions.lock().unwrap().entries.contains_key(id));
         assert!(matches!(
-            manager.write(id, b"x"),
+            manager.write("main", id, b"x"),
             Err(AppError::NotFound(_))
         ));
         assert!(matches!(
-            manager.resize(id, 80, 24),
+            manager.resize("main", id, 80, 24),
             Err(AppError::NotFound(_))
         ));
-        manager.close(id).unwrap();
+        manager.close("main", id).unwrap();
     }
 
     #[test]
@@ -333,6 +364,7 @@ mod tests {
         let (exit, exited) = mpsc::channel();
         let id = manager
             .spawn(
+                "main",
                 cwd.path(),
                 0,
                 1001,
@@ -349,10 +381,10 @@ mod tests {
                 .unwrap()
         };
         assert_eq!((size().cols, size().rows), (1, 1000));
-        manager.resize(&id, 1001, 0).unwrap();
+        manager.resize("main", &id, 1001, 0).unwrap();
         assert_eq!((size().cols, size().rows), (1000, 1));
 
-        manager.resize(&id, 80, 24).unwrap();
+        manager.resize("main", &id, 80, 24).unwrap();
         // Verify the command's output rather than the PTY's input echo.
         let read_marker = if cfg!(windows) {
             b"Get-Content marker.txt\r".as_slice()
@@ -375,13 +407,13 @@ mod tests {
                     .windows(4)
                     .position(|part| part == b"\x1b[6n")
                 {
-                    manager.write(&id, b"\x1b[1;1R").unwrap();
+                    manager.write("main", &id, b"\x1b[1;1R").unwrap();
                     scanned += offset + 4;
                 }
                 scanned = scanned.max(output.len().saturating_sub(3));
             }
         }
-        manager.write(&id, read_marker).unwrap();
+        manager.write("main", &id, read_marker).unwrap();
         while !output
             .windows(b"nod_pty_ok".len())
             .any(|text| text == b"nod_pty_ok")
@@ -393,7 +425,11 @@ mod tests {
         }
 
         manager
-            .write(&id, if cfg!(windows) { b"exit\r" } else { b"exit\n" })
+            .write(
+                "main",
+                &id,
+                if cfg!(windows) { b"exit\r" } else { b"exit\n" },
+            )
             .unwrap();
         assert_eq!(exited.recv_timeout(TIMEOUT).unwrap(), id);
         assert_closed(&manager, &id);
@@ -406,6 +442,7 @@ mod tests {
         let (exit, exited) = mpsc::channel();
         let id = manager
             .spawn(
+                "main",
                 cwd.path(),
                 80,
                 24,
@@ -416,11 +453,15 @@ mod tests {
             )
             .unwrap();
         manager
-            .write(&id, if cfg!(windows) { b"exit\r" } else { b"exit\n" })
+            .write(
+                "main",
+                &id,
+                if cfg!(windows) { b"exit\r" } else { b"exit\n" },
+            )
             .unwrap();
         thread::scope(|scope| {
-            let other_close = scope.spawn(|| manager.close(&id));
-            manager.close(&id).unwrap();
+            let other_close = scope.spawn(|| manager.close("main", &id));
+            manager.close("main", &id).unwrap();
             other_close.join().unwrap().unwrap();
         });
         assert_eq!(exited.recv_timeout(TIMEOUT).unwrap(), id);
@@ -443,6 +484,54 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_window_reaps_only_its_terminals() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = test_manager();
+        let (exit, exited) = mpsc::channel();
+        let spawn = |label| {
+            let exit = exit.clone();
+            manager.spawn(
+                label,
+                cwd.path(),
+                80,
+                24,
+                |_, _| {},
+                move |id| {
+                    exit.send(id.to_owned()).unwrap();
+                },
+            )
+        };
+        let first = spawn("main").unwrap();
+        let second = spawn("win-1").unwrap();
+        let third = spawn("main").unwrap();
+        #[cfg(unix)]
+        let closed_pids = [&first, &third].map(|id| {
+            manager.sessions.lock().unwrap().entries[id]
+                .child
+                .process_id()
+                .unwrap()
+        });
+        assert!(matches!(
+            manager.resize("main", &second, 80, 24),
+            Err(AppError::NotFound(_))
+        ));
+        manager.close("main", &second).unwrap();
+        manager.close_window("main").unwrap();
+        let closed: HashSet<_> = [exited.try_recv().unwrap(), exited.try_recv().unwrap()].into();
+        assert_eq!(closed, [first.clone(), third.clone()].into());
+        #[cfg(unix)]
+        for pid in closed_pids {
+            assert_reaped(pid);
+        }
+        assert_closed(&manager, &first);
+        assert_closed(&manager, &third);
+        manager.resize("win-1", &second, 80, 24).unwrap();
+        assert!(matches!(spawn("main"), Err(AppError::Pty(_))));
+        manager.shutdown().unwrap();
+        assert_eq!(exited.try_recv().unwrap(), second);
+    }
+
+    #[test]
     fn limits_sessions_and_reaps_every_child_on_close_all() {
         let cwd = tempfile::tempdir().unwrap();
         let mut manager = test_manager();
@@ -452,6 +541,7 @@ mod tests {
         let open = || {
             let exit = exit.clone();
             manager.spawn(
+                "main",
                 cwd.path(),
                 80,
                 24,
@@ -474,7 +564,7 @@ mod tests {
         #[cfg(unix)]
         let (first_pid, second_pid) = (pid(&first), pid(&second));
         assert!(matches!(open(), Err(AppError::Pty(_))));
-        manager.close(&first).unwrap();
+        manager.close("main", &first).unwrap();
         #[cfg(unix)]
         assert_reaped(first_pid);
         assert_eq!(exited.try_recv().unwrap(), first);

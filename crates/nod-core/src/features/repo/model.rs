@@ -1,6 +1,10 @@
 //! Repository domain model.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::features::diff::model::ProjectTreeWorktree;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectContext {
@@ -111,6 +115,31 @@ pub const RECENT_COMMIT_LIMIT: usize = 50;
 
 /// Untracked entries counted / processed per worktree at most (owned by `diff`).
 pub use crate::features::diff::model::MAX_UNTRACKED_FILES;
+
+/// Maps normalized project-relative paths to worktrees. An empty key is the root.
+pub fn project_tree_worktrees(
+    root_dir: &str,
+    worktrees: &[WorktreeInfo],
+) -> HashMap<String, ProjectTreeWorktree> {
+    let prefix = format!("{}/", root_dir.trim_end_matches('/'));
+    worktrees
+        .iter()
+        .filter_map(|worktree| {
+            let relative = if worktree.path == root_dir {
+                ""
+            } else {
+                worktree.path.strip_prefix(&prefix)?
+            };
+            Some((
+                relative.to_string(),
+                ProjectTreeWorktree {
+                    worktree_id: worktree.id.clone(),
+                    branch: worktree.branch.clone(),
+                },
+            ))
+        })
+        .collect()
+}
 
 /// Normalises an absolute path string without I/O: strips the Windows
 /// verbatim prefix (`\\?\`), converts `\` to `/`, upper-cases the drive letter

@@ -14,15 +14,15 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use nod_core::features::diff::model::{DiffEntryContent, FileRead, TreeEntry};
-use nod_core::features::diff::port::WorktreeFsPort;
+use nod_core::features::diff::port::{FileTreeRoot, WorktreeFsPort};
 use nod_core::shared::rel_path::validate_rel_path;
 use nod_core::AppError;
 
-use super::path_guard::{resolve_diff_entry, resolve_in_worktree};
+use super::path_guard::{is_link, resolve_diff_entry, resolve_in_project, resolve_in_worktree};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorktreeFs;
@@ -54,11 +54,11 @@ impl WorktreeFsPort for WorktreeFs {
 
     fn read_file(
         &self,
-        worktree_path: &str,
+        root: FileTreeRoot<'_>,
         rel_path: &str,
         max_bytes: usize,
     ) -> Result<FileRead, AppError> {
-        let resolved = resolve_in_worktree(worktree_path, rel_path)?;
+        let resolved = resolve_tree_path(root, rel_path)?;
         let meta = fs::metadata(&resolved).map_err(|e| not_found_or_io(rel_path, &e))?;
         if !meta.is_file() {
             return Err(AppError::InvalidInput(
@@ -76,8 +76,8 @@ impl WorktreeFsPort for WorktreeFs {
         })
     }
 
-    fn list_dir(&self, worktree_path: &str, rel_dir: &str) -> Result<Vec<TreeEntry>, AppError> {
-        let dir = resolve_in_worktree(worktree_path, rel_dir)?;
+    fn list_dir(&self, root: FileTreeRoot<'_>, rel_dir: &str) -> Result<Vec<TreeEntry>, AppError> {
+        let dir = resolve_tree_path(root, rel_dir)?;
         let meta = fs::metadata(&dir).map_err(|e| not_found_or_io(rel_dir, &e))?;
         if !meta.is_dir() {
             return Err(AppError::InvalidInput(
@@ -99,7 +99,10 @@ impl WorktreeFsPort for WorktreeFs {
             let Some(file_type) = entry.file_type() else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if file_type.is_symlink()
+                || (matches!(root, FileTreeRoot::Project(_))
+                    && fs::symlink_metadata(entry.path()).is_ok_and(|meta| is_link(&meta)))
+            {
                 continue;
             }
             let Some(name) = entry.file_name().to_str() else {
@@ -128,6 +131,13 @@ impl WorktreeFsPort for WorktreeFs {
             });
         }
         Ok(out)
+    }
+}
+
+fn resolve_tree_path(root: FileTreeRoot<'_>, rel_path: &str) -> Result<PathBuf, AppError> {
+    match root {
+        FileTreeRoot::Worktree(root) => resolve_in_worktree(root, rel_path),
+        FileTreeRoot::Project(root) => resolve_in_project(root, rel_path),
     }
 }
 
@@ -200,15 +210,17 @@ mod tests {
     #[test]
     fn reads_bounded_prefix_and_reports_full_size() {
         let (_dir, wt) = setup();
-        let read = WorktreeFs::new().read_file(&wt, "README.md", 3).unwrap();
+        let read = WorktreeFs::new()
+            .read_file(FileTreeRoot::Worktree(&wt), "README.md", 3)
+            .unwrap();
         assert_eq!(read.size_bytes, 6);
         assert_eq!(read.bytes, b"hel");
         assert!(matches!(
-            WorktreeFs::new().read_file(&wt, "src", 10),
+            WorktreeFs::new().read_file(FileTreeRoot::Worktree(&wt), "src", 10),
             Err(AppError::InvalidInput(_))
         ));
         assert!(matches!(
-            WorktreeFs::new().read_file(&wt, "nope.txt", 10),
+            WorktreeFs::new().read_file(FileTreeRoot::Worktree(&wt), "nope.txt", 10),
             Err(AppError::NotFound(_))
         ));
     }
@@ -217,7 +229,7 @@ mod tests {
     fn lists_direct_children_including_hidden_but_not_git() {
         let (_dir, wt) = setup();
         let mut names: Vec<(String, String, bool)> = WorktreeFs::new()
-            .list_dir(&wt, "")
+            .list_dir(FileTreeRoot::Worktree(&wt), "")
             .unwrap()
             .into_iter()
             .map(|e| (e.name, e.path, e.is_dir))
@@ -232,17 +244,17 @@ mod tests {
             ]
         );
         let nested = WorktreeFs::new()
-            .list_dir(&wt, ".github/workflows")
+            .list_dir(FileTreeRoot::Worktree(&wt), ".github/workflows")
             .unwrap();
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0].path, ".github/workflows/ci.yml");
         assert_eq!(nested[0].size_bytes, Some(9));
         assert!(matches!(
-            WorktreeFs::new().list_dir(&wt, ".git"),
+            WorktreeFs::new().list_dir(FileTreeRoot::Worktree(&wt), ".git"),
             Err(AppError::PathOutOfBounds(_))
         ));
         assert!(matches!(
-            WorktreeFs::new().list_dir(&wt, "README.md"),
+            WorktreeFs::new().list_dir(FileTreeRoot::Worktree(&wt), "README.md"),
             Err(AppError::InvalidInput(_))
         ));
     }

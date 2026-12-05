@@ -5,4 +5,5 @@
 //! process spawning are forbidden here (checked by `tests/architecture.rs`).
 
 pub(crate) mod git_cmds;
+pub(crate) mod github_cmds;
 pub(crate) mod pty_cmds;

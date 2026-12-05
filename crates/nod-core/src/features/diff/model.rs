@@ -84,6 +84,10 @@ pub struct DiffDetail {
     pub scope: DiffScopeType,
     /// `WORKTREE`, a 40 hex commit, or `<from_sha>..<to_sha>`.
     pub target_ref: String,
+    /// Commit underlying the before side, absent when diffing against an empty tree.
+    pub base_commit_sha: Option<String>,
+    /// Commit underlying the after side, absent when showing the working tree.
+    pub target_commit_sha: Option<String>,
     pub summary: DiffFileSummary,
     pub unified_diff: String,
     /// Split view / highlighting source (at most [`MAX_SPLIT_CONTENT_BYTES`]).
@@ -140,6 +144,21 @@ impl DiffEntryContent {
     pub fn is_symlink(&self) -> bool {
         matches!(self, DiffEntryContent::Symlink(_))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectTreeEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+    pub worktree: Option<ProjectTreeWorktree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectTreeWorktree {
+    pub worktree_id: String,
+    pub branch: String,
 }
 
 /// Result of a bounded regular file read (`read_worktree_file`).

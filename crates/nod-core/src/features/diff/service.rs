@@ -12,11 +12,11 @@ use super::model::{
     detect_language, is_binary, parse_blame_porcelain, parse_name_status_z, parse_numstat_z,
     parse_status_z, truncate_utf8, untracked_pseudo_diff, validate_single_ref, BlameLine,
     ChangeEntry, DiffDetail, DiffEntryContent, DiffFileSummary, DiffOutput, DiffScopeType,
-    DiffSpec, FileContentResponse, FileStatus, ImageFormat, NumstatEntry, TreeEntry,
-    EMPTY_TREE_SHA, MAX_FILE_TEXT_BYTES, MAX_IMAGE_BYTES, MAX_SPLIT_CONTENT_BYTES,
-    WORKTREE_TARGET_REF,
+    DiffSpec, FileContentResponse, FileStatus, ImageFormat, NumstatEntry, ProjectTreeEntry,
+    ProjectTreeWorktree, TreeEntry, EMPTY_TREE_SHA, MAX_FILE_TEXT_BYTES, MAX_IMAGE_BYTES,
+    MAX_SPLIT_CONTENT_BYTES, WORKTREE_TARGET_REF,
 };
-use super::port::{DiffGitPort, WorktreeFsPort};
+use super::port::{DiffGitPort, FileTreeRoot, WorktreeFsPort};
 use crate::features::viewed::ViewedService;
 use crate::shared::error::AppError;
 use crate::shared::hash::{is_lower_hex, sha256_hex};
@@ -47,6 +47,23 @@ struct Assembled {
     summary: DiffFileSummary,
     new_content: Option<DiffEntryContent>,
     patch: Option<Vec<u8>>,
+}
+
+fn reject_worktree_ancestors(
+    worktrees: &HashMap<String, ProjectTreeWorktree>,
+    path: &str,
+) -> Result<(), AppError> {
+    if !path.is_empty()
+        && (worktrees.contains_key("")
+            || path
+                .match_indices('/')
+                .any(|(index, _)| worktrees.contains_key(&path[..index])))
+    {
+        return Err(AppError::InvalidInput(
+            "path is inside a worktree".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl DiffService {
@@ -150,6 +167,8 @@ impl DiffService {
             worktree_id: worktree_id.to_string(),
             scope: rs.scope,
             target_ref: rs.target_ref,
+            base_commit_sha: (rs.from != EMPTY_TREE_SHA).then_some(rs.from),
+            target_commit_sha: rs.to,
             summary,
             unified_diff,
             old_content,
@@ -214,10 +233,11 @@ impl DiffService {
                     .is_some()
         };
         let rev = if scope == DiffScopeType::Uncommitted {
-            match self
-                .fs
-                .read_file(worktree_path, path, super::model::BINARY_SNIFF_BYTES)
-            {
+            match self.fs.read_file(
+                FileTreeRoot::Worktree(worktree_path),
+                path,
+                super::model::BINARY_SNIFF_BYTES,
+            ) {
                 Ok(read)
                     if read.size_bytes <= MAX_FILE_TEXT_BYTES as u64 && !binary(&read.bytes) => {}
                 Ok(_) | Err(AppError::NotFound(_)) => return Ok(Vec::new()),
@@ -257,12 +277,7 @@ impl DiffService {
     ) -> Result<Vec<TreeEntry>, AppError> {
         let dir = dir.unwrap_or("");
         validate_rel_path(dir)?;
-        let mut entries: Vec<TreeEntry> = self
-            .fs
-            .list_dir(worktree_path, dir)?
-            .into_iter()
-            .filter(|e| !is_reserved_component(&e.name))
-            .collect();
+        let mut entries = self.list_tree(FileTreeRoot::Worktree(worktree_path), dir)?;
         let paths: Vec<_> = entries
             .iter()
             .map(|entry| {
@@ -282,6 +297,62 @@ impl DiffService {
         for (entry, path) in entries.iter_mut().zip(paths) {
             entry.is_ignored = ignored.contains(&path) || ignored.contains(&entry.path);
         }
+        Ok(entries)
+    }
+
+    pub fn list_project_tree(
+        &self,
+        root_dir: &str,
+        worktrees: &HashMap<String, ProjectTreeWorktree>,
+        dir: Option<&str>,
+    ) -> Result<Vec<ProjectTreeEntry>, AppError> {
+        let dir = dir.unwrap_or("");
+        validate_rel_path(dir)?;
+        if let Some(worktree) = worktrees.get("").filter(|_| dir.is_empty()) {
+            let name = root_dir
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or(root_dir);
+            return Ok(vec![ProjectTreeEntry {
+                name: name.to_string(),
+                path: String::new(),
+                is_dir: true,
+                size_bytes: None,
+                worktree: Some(worktree.clone()),
+            }]);
+        }
+        reject_worktree_ancestors(worktrees, dir)?;
+        let entries = self.list_tree(FileTreeRoot::Project(root_dir), dir)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| ProjectTreeEntry {
+                worktree: if entry.is_dir {
+                    worktrees.get(&entry.path).cloned()
+                } else {
+                    None
+                },
+                name: entry.name,
+                path: entry.path,
+                is_dir: entry.is_dir,
+                size_bytes: entry.size_bytes,
+            })
+            .collect())
+    }
+
+    pub fn read_project_file(
+        &self,
+        root_dir: &str,
+        worktrees: &HashMap<String, ProjectTreeWorktree>,
+        path: &str,
+    ) -> Result<FileContentResponse, AppError> {
+        validate_rel_path(path)?;
+        reject_worktree_ancestors(worktrees, path)?;
+        self.read_tree_file("", FileTreeRoot::Project(root_dir), path)
+    }
+
+    fn list_tree(&self, root: FileTreeRoot<'_>, dir: &str) -> Result<Vec<TreeEntry>, AppError> {
+        let mut entries = self.fs.list_dir(root, dir)?;
+        entries.retain(|entry| !is_reserved_component(&entry.name));
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         Ok(entries)
     }
@@ -294,13 +365,22 @@ impl DiffService {
         path: &str,
     ) -> Result<FileContentResponse, AppError> {
         validate_rel_path(path)?;
+        self.read_tree_file(worktree_id, FileTreeRoot::Worktree(worktree_path), path)
+    }
+
+    fn read_tree_file(
+        &self,
+        worktree_id: &str,
+        root: FileTreeRoot<'_>,
+        path: &str,
+    ) -> Result<FileContentResponse, AppError> {
         if path.is_empty() {
             return Err(AppError::InvalidInput("path must not be empty".to_string()));
         }
         let image_format = ImageFormat::from_path(path);
         // The extra text byte lets truncation preserve a UTF-8 boundary.
         let limit = image_format.map_or(MAX_FILE_TEXT_BYTES + 1, |_| MAX_IMAGE_BYTES);
-        let read = self.fs.read_file(worktree_path, path, limit)?;
+        let read = self.fs.read_file(root, path, limit)?;
         if let Some(format) = image_format {
             let truncated = read.size_bytes > MAX_IMAGE_BYTES as u64;
             let url = if truncated {
@@ -617,6 +697,7 @@ fn count_lines(bytes: &[u8]) -> usize {
 /// tests (which exercise `viewed_count`).
 #[cfg(test)]
 pub(crate) mod fakes {
+    use super::FileTreeRoot;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -753,10 +834,12 @@ pub(crate) mod fakes {
         }
         fn read_file(
             &self,
-            worktree_path: &str,
+            root: FileTreeRoot<'_>,
             rel_path: &str,
             max_bytes: usize,
         ) -> Result<FileRead, AppError> {
+            let (FileTreeRoot::Worktree(worktree_path) | FileTreeRoot::Project(worktree_path)) =
+                root;
             match self.read_entry_for_diff(worktree_path, rel_path)? {
                 DiffEntryContent::File(bytes) => Ok(FileRead {
                     size_bytes: bytes.len() as u64,
@@ -768,7 +851,13 @@ pub(crate) mod fakes {
                 }
             }
         }
-        fn list_dir(&self, worktree_path: &str, rel_dir: &str) -> Result<Vec<TreeEntry>, AppError> {
+        fn list_dir(
+            &self,
+            root: FileTreeRoot<'_>,
+            rel_dir: &str,
+        ) -> Result<Vec<TreeEntry>, AppError> {
+            let (FileTreeRoot::Worktree(worktree_path) | FileTreeRoot::Project(worktree_path)) =
+                root;
             self.dirs
                 .get(&(worktree_path.to_string(), rel_dir.to_string()))
                 .cloned()
@@ -1420,6 +1509,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(detail.target_ref, HEAD);
+        assert_eq!(detail.base_commit_sha.as_deref(), Some(PARENT));
+        assert_eq!(detail.target_commit_sha.as_deref(), Some(HEAD));
         assert_eq!(detail.scope, DiffScopeType::Commit);
         assert_eq!(detail.old_content.as_deref(), Some("in parent\n"));
         assert_eq!(detail.new_content.as_deref(), Some("in commit\n"));

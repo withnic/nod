@@ -41,6 +41,13 @@ pub trait DiffGitPort: Send + Sync {
         -> Result<Option<Vec<u8>>, AppError>;
 }
 
+/// The registered root used for listings and previews.
+#[derive(Debug, Clone, Copy)]
+pub enum FileTreeRoot<'a> {
+    Worktree(&'a str),
+    Project(&'a str),
+}
+
 pub trait WorktreeFsPort: Send + Sync {
     /// Reads `rel_path` for diffing / hashing **without following symlinks**
     /// (`symlink_metadata` + `read_link`): a regular file yields its bytes, a
@@ -53,17 +60,17 @@ pub trait WorktreeFsPort: Send + Sync {
         rel_path: &str,
     ) -> Result<DiffEntryContent, AppError>;
 
-    /// Reads up to `max_bytes` leading bytes of a regular file for
-    /// `read_worktree_file`. The path must pass `path_guard` (symlink escape
-    /// -> [`AppError::PathOutOfBounds`]).
+    /// Reads up to `max_bytes` leading bytes of a regular file. Project
+    /// paths reject links and alternate spellings, while worktree paths
+    /// may resolve links within that worktree.
     fn read_file(
         &self,
-        worktree_path: &str,
+        root: FileTreeRoot<'_>,
         rel_path: &str,
         max_bytes: usize,
     ) -> Result<FileRead, AppError>;
 
-    /// Direct children of `rel_dir` (`""` = worktree root), not following
-    /// symlinks and excluding `.git` / `.bare` and symlinks.
-    fn list_dir(&self, worktree_path: &str, rel_dir: &str) -> Result<Vec<TreeEntry>, AppError>;
+    /// Direct children of `rel_dir` (`""` = root), excluding links and
+    /// `.git` / `.bare`.
+    fn list_dir(&self, root: FileTreeRoot<'_>, rel_dir: &str) -> Result<Vec<TreeEntry>, AppError>;
 }

@@ -12,6 +12,7 @@
 | **content_hash** | 差分対象ファイルの状態を一意に識別する SHA-256 hex 文字列（64 桁小文字）。変更後ファイルが存在する場合はその内容バイト列、削除ファイルの場合は unified diff テキストから算出する。変更後内容の取得元はスコープで固定する：`uncommitted` は作業ツリー上のバイト列（シンボリックリンクはリンク先をたどらず `read_link` のリンク先パス文字列バイト列）、`commit` / `range` は `git show <to_sha>:<path>` の blob 生バイト列（Git の symlink blob はリンク先パス文字列なので同一仕様になる）。 |
 | **viewed / Stale Reset** | ファイル単位のレビュー確認済みフラグ。永続化レコードの `content_hash` が現在の `content_hash` と完全一致する場合のみ `viewed = true` とみなす。再編集によりハッシュが変化した場合は自動的に `false` へ戻る（Stale Reset）。 |
 | **Viewed GC** | 最終更新（`updated_at_unix`、ユーザーが `set_file_viewed(..., true)` でマークした時刻のみ更新し、参照時のハッシュ一致では延長しない）から 7 日（604,800 秒）以上経過（`now_unix - updated_at_unix >= 604_800`）した `viewed` エントリは、次回保存時に自動削除する。現在時刻の取得は `Clock` トレイト経由とし、テストでは偽時計で決定論的に検証する。 |
+| **Pull Request（PR）連携** | ログイン済みの `gh` CLI で取得した、プロジェクトの開いている PR（最大 100 件）。PR と手元の worktree は、ブランチ名 `pr/<番号>`（nod が取り込んだもの、`is_imported = true`）を優先し、なければフォークでない PR に限り `headRefName` とブランチ名の一致で対応させる。取り込み先は `.bare` 構成で `<root_dir>/pr-<番号>`、通常のリポジトリで `<root_dir の親>/<root_dir の末尾名>.pr-<番号>`。 |
 | **ExternalEditor** | 外部エディタ起動で許可する識別子（`code`, `cursor`, `zed` の 3 種のみの明示的許可リスト）。任意パス・任意シェル文字列は拒否する。起動対象には `path_guard` で検証済みの絶対パスのみを渡す。 |
 
 ## 2. エンティティ・永続化設計
@@ -110,6 +111,8 @@ pub struct DiffDetail {
     pub worktree_id: String,
     pub scope: DiffScopeType,
     pub target_ref: String,      // uncommitted 時は "WORKTREE"、commit 時は解決済み 40 桁 SHA、range 時は "<from_sha>..<to_sha>"
+    pub base_commit_sha: Option<String>,   // 変更前のコミット。空ツリーとの比較では None
+    pub target_commit_sha: Option<String>, // 変更後のコミット。作業ツリーとの比較では None
     pub summary: DiffFileSummary,
     pub unified_diff: String,
     pub old_content: Option<String>, // Split ビュー・ハイライト用（上限 1MB）
@@ -189,7 +192,10 @@ pub struct SearchMatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub version: u32,            // 1
-    pub layout: LayoutSettings,  // project_bar(top/bottom/left/right/hidden, 28..=320), docks(left/right 180..=600, top/bottom 120..=700), panels(projects/diff_files/project_files/terminal 各々の position/slot 1..=2/visible)
+    pub github: GithubSettings,  // { enabled: bool }。既定 true、欠損時は既定値。UI の表示と gh を呼ぶかだけを決める
+    pub shortcuts: ShortcutSettings, // { back, forward, send_to_terminal }。既定 Alt+ArrowLeft / Alt+ArrowRight / Mod+Shift+KeyL。修飾キー(Ctrl/Alt/Shift/Meta/Mod)+KeyboardEvent.code、64 文字以下。違反は既定値
+    pub terminal: TerminalSettings, // { send_template: String }。既定 "{path}:{lines}{at} "。{path} なし・200 文字超・制御文字を含むときは既定値に戻す
+    pub layout: LayoutSettings,  // project_bar(top/bottom/left/right/hidden, 28..=320), docks(left/right 180..=600, top/bottom 120..=700), panels(projects/diff_files/worktree_files/terminal/pull_requests/project_tree 各々の position/slot 1..=2/visible。worktree_files は旧名 project_files を読み替える。pull_requests の既定は (left, 1, false)、project_tree の既定は (left, 2, false)、同じ場所で複数が visible のときはこの順で先のものを残す)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,7 +265,7 @@ pub struct LspServerConfig {
 
 * **保存先パス**（`dirs` クレート相当で解決）:
   * macOS: `~/Library/Application Support/nod/state/<repo_root_sha256_16>.json`
-  * Windows: `%LOCALAPPDATA%\nod\state\<repo_root_sha256_16>.json`
+  * Windows: `%APPDATA%\nod\state\<repo_root_sha256_16>.json`（仕様 008 以前は `%LOCALAPPDATA%\nod\state\`。起動時に移す）
   * Linux: `$XDG_DATA_HOME/nod/state/<repo_root_sha256_16>.json`（未設定時は `~/.local/share/nod/state/<repo_root_sha256_16>.json`）
 * **書き込み方式**: 同一ディレクトリ内に一時ファイルを作成 → `sync_all()` → `rename()` によるアトミック書き込み（Windows の共有違反エラー時は短時間リトライ）。
 * **破損・競合・削除ポリシー**:
@@ -289,14 +295,17 @@ pub struct LspServerConfig {
 
 ### 2.4 追加のローカル設定・プロジェクト永続化ファイル
 
-* **登録済みプロジェクト一覧**: `<app_data>/nod/projects.json`（`version: 1`, `projects: [{ "root_dir": "<正規化パス>" }]`。アトミック書き込み・破損時 `.bak` 退避復旧）。
-  * 新規登録は入力順を保って先頭に追加する。アクティブ ID は起動時に選び、セッション内で保持する。
+* **登録済みプロジェクト一覧とウィンドウ**: `<data_dir>/nod/projects.json`（`version: 2`, `projects: [{ "root_dir": "<正規化パス>" }]`, `windows: [{ "projects": ["<root_dir>", ...], "active": "<root_dir>" }]`。アトミック書き込み・破損時 `.bak` 退避復旧）。`version: 1` は `projects` 全体を 1 つのウィンドウとして読む。`windows` は終了時に開いていたウィンドウで、最後以外のウィンドウを閉じたときはそのウィンドウを外す。詳細は `docs/specs/006_cli_windows_and_version.md` §3.6。
+  * 新規登録は入力順を保って先頭に追加する。起動時は保存した `active` を選び、利用できない場合は開けた先頭のプロジェクトを選ぶ。終了時はその時点の選択を `active` に保存する。
   * 起動時に利用できない登録先は保存一覧に保持して、そのセッションのワークスペースから除外する。
-* **本体レイアウト設定**: `<app_data>/nod/settings.json`（`AppSettings` JSON。未存在時はデフォルト設定で自動生成、欠損フィールドはデフォルト補完、数値は許可範囲へクランプ、破損時は `.bak` 退避復旧）。
+* **本体設定**: `<config_dir>/nod/settings.jsonc`（`AppSettings`。コメントと末尾のカンマを書ける JSONC。未存在時は説明コメント付きのひな形で生成、欠損フィールドはデフォルト補完、数値は許可範囲へクランプ、構文エラー時は `settings.jsonc.bak-<時刻>` に退避して作り直す。Settings / Shortcuts 画面の保存は変わった値だけを書き換え、コメント・並び・未知の項目を残す）。
+* **ショートカット**: `shortcuts.back`・`shortcuts.forward`・`shortcuts.send_to_terminal` の既定値は `Alt+ArrowLeft`・`Alt+ArrowRight`・`Mod+Shift+KeyL`。不正な値は項目単位で既定値に戻す。旧 WebView の履歴ショートカットでは、`Control` を `Ctrl` に変換してから移行する。
+* **設定ファイルの互換性と復旧通知**: `settings.jsonc` の読み込み・編集と旧 `settings.json` の移行では UTF-8 の先頭 BOM を読み飛ばし、保存時は BOM なしで書く。構文エラーから復旧したときの通知は nod の読み書きを挟んでも維持し、ユーザーが編集した正常な設定ファイルを読み込んだときに消す。
+* **置き場所**: `<config_dir>` は `dirs::config_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_CONFIG_HOME` または `~/.config`）、`<data_dir>` は `dirs::data_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_DATA_HOME` または `~/.local/share`）。Windows のインストーラーが本体を入れる `%LOCALAPPDATA%\nod` とは分ける。古い場所（`dirs::data_local_dir()/nod`）からの移行は `docs/specs/008_settings_jsonc_and_data_location.md` §3.5。
 
 ### 2.5 Tauri IPC コマンド & イベント仕様
 
-* `get_repo_context() -> Result<RepoContext, AppError>`（互換維持：アクティブプロジェクトの `RepoContext` を返す）
+* `get_repo_context(project_id?: String) -> Result<RepoContext, AppError>`（既定はアクティブプロジェクトの `RepoContext` を返す。画面でプロジェクトを切り替えたときは、現在のウィンドウで開いている ID を指定して選択を更新する）
 * `get_workspace_context() -> Result<WorkspaceContext, AppError>`（登録済み全プロジェクトと各 worktree の `dirty_count`・`viewed_count` を返す。WebView から任意パス文字列は受け取らない）
 * `add_project_via_dialog() -> Result<Option<ProjectContext>, AppError>`（OS ネイティブフォルダ選択ダイアログ経由でプロジェクトを追加・永続化。キャンセル時は `None`）
 * `remove_project(project_id: String) -> Result<(), AppError>`（登録済みプロジェクトを取り外して永続化）
@@ -309,9 +318,17 @@ pub struct LspServerConfig {
 * `read_worktree_file(worktree_id: String, path: String) -> Result<FileContentResponse, AppError>`
 * `search_worktrees(query: SearchQuery) -> Result<Vec<SearchMatch>, AppError>`
 * `open_in_external_editor(worktree_id: String, path: Option<String>, editor: ExternalEditor) -> Result<(), AppError>`
-* `get_app_settings() -> Result<AppSettings, AppError>`
-* `save_app_settings(settings: AppSettings) -> Result<AppSettings, AppError>`
-* `open_settings_in_editor(editor: ExternalEditor) -> Result<(), AppError>`
+* `get_app_settings() -> Result<SettingsResponse, AppError>`
+* `save_app_settings(settings: Option<AppSettings>, changes: Option<SettingsChanges>) -> Result<SettingsResponse, AppError>`。`settings` または `changes` のどちらかを指定する。ダイアログは変更対象の `layout`・`github`・`shortcuts` を `changes` で渡し、Core が読み込みから保存までを直列化する。`SettingsResponse` は `AppSettings` の各フィールドと復旧時の `recovery_backup`（退避ファイル名）を持つ。
+* `open_settings_in_editor(editor: ExternalEditor) -> Result<Option<String>, AppError>`（復旧時は退避ファイル名を返す）
+* **GitHub PR IPC**（すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
+  * `list_pull_requests(project_id: String) -> Result<PullRequestListResponse, AppError>`（`gh` がない・未ログイン・GitHub のリポジトリでない・worktree がない場合はエラーにせず `status` で返す）
+  * `checkout_pull_request(project_id: String, number: u64) -> Result<PullRequestCheckoutResult, AppError>`（対応する worktree があればそれを返し、なければ取り込む）
+  * `update_pull_request_worktree(worktree_id: String) -> Result<(), AppError>`（`pr/<番号>` の worktree のみ。未コミットの変更があれば `InvalidInput`、fast-forward できなければ `GitCommandFailed`）
+* **Project Files IPC**（仕様 009）:
+  * `list_project_tree(project_id: String, dir: Option<String>) -> Result<Vec<ProjectTreeEntry>, AppError>`（`root_dir` からの相対パス。worktree のフォルダには `worktree: { worktree_id, branch }` を付ける。worktree の中のパスは `InvalidInput`、`.git` / `.bare` は出さない）
+  * `read_project_file(project_id: String, path: String) -> Result<FileContentResponse, AppError>`（worktree の外のファイルを読み取り専用で読む。worktree の中のパスは `InvalidInput`。上限は `read_worktree_file` と同じ）
+  * `open_github_url(url: String) -> Result<(), AppError>`（`https://github.com/` で始まり、2048 文字以下、ASCII の英数字と `-._~/?#&=%:+@!$,;` のみの URL だけを既定のブラウザで開く。それ以外は `InvalidInput`）
 * **PTY ターミナル IPC**:
   * `pty_spawn(worktree_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`session_id` 返却。同時セッション数上限 `MAX_PTY_SESSIONS = 16`）
   * `pty_write(session_id: String, data: Vec<u8>) -> Result<(), AppError>`
@@ -321,7 +338,7 @@ pub struct LspServerConfig {
 
 * **PTY イベントの購読**: イベントはメイン WebView へ直接配信し、再送は行わない。購読前にシェルが出力したプロンプトなどは受信できない場合がある。
 
-* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`projectId`, `worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results`, `include_tests` や `AppSettings` の `project_bar`, `diff_files`, `project_files` 等）および戻り値は serde 定義どおり snake_case とする。
+* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`projectId`, `worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`, `number`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results`, `include_tests` や `AppSettings` の `project_bar`, `diff_files`, `worktree_files`, `project_tree` 等）および戻り値は serde 定義どおり snake_case とする。
 
 #### スコープ別 `target_ref` / `base_ref` の受け渡しと正規化ルール
 
@@ -330,6 +347,39 @@ pub struct LspServerConfig {
 | `uncommitted` | `target_ref` / `base_ref` 省略可（無視） | `"WORKTREE"` | `"WORKTREE"` 完全一致のみ許可 |
 | `commit` | `target_ref` 必須（単一 ref 検証後 `rev-parse` で 40 桁 SHA に解決） | `"<40桁小文字hex>"` | 40 桁 hex SHA（小文字正規化）のみ許可 |
 | `range` | `base_ref`（`from`）と `target_ref`（`to`）の双方必須（各々を単一 ref 検証後 `rev-parse` で 40 桁 SHA に解決） | `"<from_sha>..<to_sha>"` | `"<40桁hex>..<40桁hex>"`（小文字正規化）のみ許可 |
+
+### 2.6 GitHub PR 連携のモデル（`features/github`）
+
+```rust
+pub enum GithubStatus { Ok, GhNotFound, NotAuthenticated, NotGithubRepo, NoWorktree } // snake_case
+pub enum ReviewDecision { Approved, ChangesRequested, ReviewRequired, None }          // snake_case
+pub enum CiState { Success, Failure, Pending, None }                                   // snake_case
+
+pub struct PullRequestSummary {
+    pub number: u64,
+    pub title: String,
+    pub author: String,                    // login（取得できなければ空文字）
+    pub url: String,
+    pub ci_url: Option<String>,            // 失敗→実行中のチェックの github.com の URL、なければ <url>/checks。ci_state == none なら None
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base_ref: String,
+    pub is_draft: bool,
+    pub is_cross_repository: bool,         // フォークからの PR
+    pub review_decision: ReviewDecision,
+    pub ci_state: CiState,
+    pub updated_at: String,                // RFC3339。一覧はこの新しい順
+    pub local_worktree_id: Option<String>,
+    pub is_imported: bool,                 // 対応する worktree が pr/<番号> か
+}
+
+pub struct PullRequestListResponse { pub project_id: String, pub status: GithubStatus, pub items: Vec<PullRequestSummary> }
+pub struct PullRequestCheckoutResult { pub worktree_id: String, pub created: bool }
+```
+
+* **CI の結果の集約**: `statusCheckRollup` に失敗（`conclusion` が `FAILURE` / `TIMED_OUT` / `CANCELLED` / `ACTION_REQUIRED` / `STARTUP_FAILURE`、`state` が `FAILURE` / `ERROR`）が 1 つでもあれば `failure`、なければ未完了（`status` が `COMPLETED` 以外、`state` が `PENDING` / `EXPECTED`、未知の値）が 1 つでもあれば `pending`、残りがすべて成功・`NEUTRAL`・`SKIPPED` なら `success`、0 件なら `none`。
+* **レビュー状態**: `reviewDecision` の `APPROVED` / `CHANGES_REQUESTED` / `REVIEW_REQUIRED` 以外（空文字・`null`）は `none`。
+* 詳細は `docs/specs/005_github_pull_requests.md` を正とする。
 
 ## 3. バリデーション・セキュリティ制約
 
@@ -380,6 +430,10 @@ pub struct LspServerConfig {
    * `git merge-base <merge_base_ref> HEAD` が解決でき、かつ `merge_base != HEAD` の場合は `git log --reverse <merge_base>..HEAD` で分岐点直後から `HEAD` へ向かう**古い順（昇順）**に返す。
    * `merge-base` が未解決の場合、またはデフォルトブランチ上の worktree 等で `merge_base == HEAD`（`<merge_base>..HEAD` が空）の場合は、直近 50 件フォールバック（`git log -n 50 --reverse HEAD`、同じく**古い順（昇順）**）を返す。
 
+3. **PR 選択時の差分スコープ**:
+   * 選択先の `WorktreeInfo.base_commit_sha` と `WorktreeInfo.head_sha` がそろっていれば、その 2 点で範囲差分を表示する。GitHub 上の PR の head は手元に未取得の場合がある。
+   * どちらかが空ならスコープ種別を維持する。選択済みの worktree を再選択するときだけ現在の ref を保持し、別の worktree に切り替えるときは選択先のコミット一覧から ref を選ぶ。
+
 ### 4.3 PTY セッション状態遷移
 
 | 状態 | 条件 | 期待される挙動 |
@@ -398,7 +452,7 @@ IPC でフロントエンドへシリアライズ可能な構造化エラーと�
 | `InvalidInput(String)` | 不正な引数、`-` 始まり ref、空検索パターン、不正な正規表現 |
 | `PathOutOfBounds(String)` | パストラバーサル、シンボリックリンク脱出 |
 | `NotFound(String)` | リポジトリ未検出、存在しない `worktree_id` / ファイル / PTY セッション |
-| `GitCommandFailed(String)` | Git コマンドの非ゼロ終了・出力パース失敗 |
+| `GitCommandFailed(String)` | Git / `gh` コマンドの非ゼロ終了・出力パース失敗（`gh` の stderr は載せず、サブコマンド名・終了コードと、取り込み・更新では `not_fast_forward` / `branch_exists` / `unknown_flag` / `other` の分類だけを載せる） |
 | `Timeout(String)` | Git サブプロセス等のタイムアウト超過 |
 | `Io(String)` | ファイル読み書き・権限エラー |
 | `Pty(String)` | PTY 起動・書き込み・リサイズ失敗 |
@@ -408,6 +462,6 @@ IPC でフロントエンドへシリアライズ可能な構造化エラーと�
 
 | コード | 種別 | 発生条件 |
 | :---- | :---- | :---- |
-| `0` | 正常終了 | ウィンドウを閉じて正常に終了、または `--help` / `--version` 表示 |
-| `1` | 引数・対象エラー | 指定パスが存在しない（`NotFound`）、指定パスがディレクトリではない（`InvalidInput`）、Git リポジトリではない、不正な CLI 引数 |
-| `2` | 起動・環境エラー | Tauri ランタイム初期化失敗などの致命的エラー |
+| `0` | 正常終了 | ウィンドウを閉じて正常に終了、`--help` / `--version` 表示、または nod がすでに動いていて引数を渡せた（渡した側の nod はウィンドウを作らずに終わる） |
+| `1` | 引数・対象エラー | 指定パスが存在しない（`NotFound`）、指定パスがディレクトリではない（`InvalidInput`）、Git リポジトリではない、不正な CLI 引数（未知のオプション・ウィンドウを選ぶオプションの重複・連結した短いオプション）。動いている nod に渡す前に、渡す側の nod が判定する |
+| `2` | 起動・環境エラー | Tauri ランタイム初期化失敗などの致命的エラー（動いている nod に渡せなかった場合は、シングルインスタンスのプラグインが自分を 1 つ目として起動させるため、専用のコードはない） |
