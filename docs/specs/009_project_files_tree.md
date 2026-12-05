@@ -25,6 +25,7 @@
 
 ### Out-of-Scope
 * `root_dir` の外にある worktree（仕様 005 の通常のリポジトリでの取り込み先 `<親>/<名前>.pr-<番号>` など）をツリーに出すこと（Worktrees の一覧には出る）。
+* worktree の中に置いた別の worktree（通常のリポジトリの中の `.worktrees/<名前>` など）に印を付けること。外側の worktree の中は `list_worktree_tree` で見るので、普通のフォルダとして出る。
 * worktree の外のファイルの Annotate・`.gitignore` の判定・外部エディタで開く・Send to terminal（仕様 007）。
 * Project Files からのファイル検索（今の検索の範囲「現在の worktree / プロジェクト / 全プロジェクト」はそのまま）。
 * ファイルの作成・名前の変更・削除。
@@ -35,12 +36,13 @@
 
 ### 3.1 Core（`features/repo` と `features/diff`）
 
-* **ツリーの項目**: `ProjectTreeEntry { name, path, is_dir, size_bytes, worktree: Option<ProjectTreeWorktree> }`。`path` は `root_dir` からの相対パス（`/` 区切り）。`ProjectTreeWorktree { worktree_id, branch, is_selected_hint: bool }` は、その項目が worktree のフォルダのときだけ付ける（`is_selected_hint` は UI が強調に使う。Core は常に `false` を返し、UI が選択中の ID と比べて決めてもよい）。
+* **ツリーの項目**: `ProjectTreeEntry { name, path, is_dir, size_bytes, worktree: Option<ProjectTreeWorktree> }`。`path` は `root_dir` からの相対パス（`/` 区切り）。`ProjectTreeWorktree { worktree_id, branch }` は、その項目が worktree のフォルダのときだけ付ける。選択中の worktree の強調は、UI が選択中の `worktree_id` と比べて決める（Core は選択状態を知らないので、応答に選択の情報は入れない）。
 * **worktree の判定（純粋関数）**: `root_dir` と、そのプロジェクトの `WorktreeInfo.path` の一覧（どちらも正規化済み、`/` 区切り）から、各 worktree の `root_dir` からの相対パスを求める。`root_dir` の外の worktree は除く。通常のリポジトリでは `root_dir` そのものが worktree なので、相対パスは空（＝根そのもの）になる。
-* **`RepoService` / `DiffService` の関数**（呼び出し元は `NodService`。依存の向きは今と同じ `repo` → `diff`）:
+* **置き場所**: worktree の判定の純粋関数は `features/repo` に置く。`list_project_tree` / `read_project_file` は、`WorktreeFsPort` と読み取りの上限・マジックバイトの検証を持つ `DiffService` に置き、`NodService` がプロジェクトの `root_dir` と `RepoService` で取った `WorktreeInfo` の一覧を渡して呼ぶ（`list_worktree_tree` / `read_worktree_file` と同じ形。依存の向きは今と同じ `repo` → `diff`）。
+* **`DiffService` の関数**:
   * `list_project_tree(project, dir: Option<&str>) -> Result<Vec<ProjectTreeEntry>, AppError>`
     * `dir` は `root_dir` からの相対パス。`shared/rel_path.rs` の検証にかける（`.git` / `.bare` を含むパスは `PathOutOfBounds`）。
-    * `dir`（省略時は根）が worktree の中（worktree のフォルダそのものを除く）なら `InvalidInput`（worktree の中は `list_worktree_tree` で見る）。根が worktree そのもの（通常のリポジトリ）の場合、根を開いた一覧は、その worktree を 1 つの項目として返す（名前は `root_dir` の末尾名、`worktree` 付き）。
+    * `dir`（省略時は根）が worktree の中（worktree のフォルダそのものを除く）なら `InvalidInput`（worktree の中は `list_worktree_tree` で見る）。根が worktree そのもの（通常のリポジトリ）の場合、根を開いた一覧は、その worktree を 1 つの項目として返す（名前は `root_dir` の末尾名、`path` は空文字、`is_dir = true`、`worktree` 付き）。
     * それ以外は、そのフォルダ直下の項目を返し、worktree のフォルダには `worktree` を付ける。`.bare` と、`.git`（ファイル・フォルダとも）は常に除く。並びは Worktree Files と同じ（フォルダが先、名前順）。
   * `read_project_file(project, path: &str) -> Result<FileContentResponse, AppError>`
     * `path` を同じく検証し、worktree の中のパスなら `InvalidInput`（`read_worktree_file` を使う）。それ以外は `read_worktree_file` と同じ上限（テキスト 2 MiB・画像 5 MiB・マジックバイトの検証）で読む。`FileContentResponse.worktree_id` は空文字。

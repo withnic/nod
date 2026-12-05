@@ -32,7 +32,8 @@
    * 環境変数の組み立てを純粋関数にする（プロンプト無効・更新通知無効・色なし・`GIT_TERMINAL_PROMPT=0`・`GIT_DIR` 等の除去・`GIT_CONFIG_COUNT` によるフック/fsmonitor 無効。フック用の空ディレクトリは呼び出しごとの一時ディレクトリ）。
    * 結果の分類（`GhNotFound` / 終了コード 4 の `NotAuthenticated` / `NotGithubRepo` / stderr を載せない `GitCommandFailed` と分類 `not_fast_forward` / `branch_exists` / `unknown_flag` / `other`）。
    * タイムアウト（`pr list` / `pr view` 20 秒、`pr checkout` 120 秒。値は注入可能にし、超過時は `kill` + `wait` して `Timeout`）。既存の `git_runner.rs` の待機スレッドの仕組みを流用してよい。
-   * 取り込み失敗時、その呼び出しで新しく作られたパスだけを `git worktree remove --force` で片付ける。
+   * 取り込み失敗時、その呼び出しで新しく作られたパスだけを `git worktree remove --force` で、新しく作られた `pr/<番号>` ブランチだけを `git branch -D` で片付ける（実行前に有無を記録する。仕様 §3.2）。フック用の一時ディレクトリは呼び出しの後に消す。
+   * `browser_opener.rs` の子プロセスは待たずに返し、別スレッドで `wait` して回収する。
 3. **Infra（`src-tauri/src/infra/browser_opener.rs`）**: `BrowserPort` 実装。起動するプログラムを注入でき、既定は Windows `rundll32.exe url.dll,FileProtocolHandler <url>`・macOS `/usr/bin/open <url>`・Linux `xdg-open <url>`（シェルを通さず、待たない）。`https://github.com/` で始まらない URL は Infra でも拒否する。
 4. **Composition Root・IPC**:
    * `src-tauri/src/app.rs` で `GithubService` に `GhRunner`・`BrowserOpener`・`RepoService` を注入する（配線のみ）。
@@ -49,7 +50,7 @@
 * **Infra テスト**:
   * 環境変数の組み立て。
   * 注入したプログラムでの分類とタイムアウト。偽の `gh` は OS ごとに用意しやすいものを使う（例: テスト内で作る小さなスクリプト、またはテスト用のバイナリ。Windows では `.cmd` を使わない方針なので、`cargo` のテスト用バイナリや既存のコマンドに引数を渡して特定の終了コードを返させる等で代替してよい）。存在しないプログラム名で `GhNotFound` を確かめる。
-  * 取り込み失敗時の片付け（作られたパスは消える、前から存在したパスは残る）。
+  * 取り込み失敗時の片付け（作られたパスと `pr/<番号>` ブランチは消える、前から存在したパス・ブランチは残る）。一時リポジトリは既存のテスト用 Git 環境の隔離（`GIT_CONFIG_GLOBAL`・`GIT_CONFIG_NOSYSTEM=1` 等）を使う。
   * ブラウザの起動引数（注入したプログラムに URL が 1 つの引数で渡ること）と、`https://github.com/` 以外の拒否。本物のブラウザは起動しない。
 * **設定**: `pull_requests` の既定値・欠損補完・優先順の正規化、`github.enabled` の既定値・欠損補完（古い `settings.json` がそのまま読めること）。
 

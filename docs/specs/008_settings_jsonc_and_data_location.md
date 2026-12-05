@@ -55,7 +55,7 @@
 ### 3.3 ショートカット（Core `features/settings`）
 
 * `AppSettings` に `shortcuts: ShortcutSettings { back, forward, send_to_terminal }` を足す。既定値は `Alt+ArrowLeft`・`Alt+ArrowRight`・`Mod+Shift+KeyL`。
-* 書式は今の Shortcuts 画面と同じ「修飾キー + `KeyboardEvent.code`」（例: `Alt+ArrowLeft`、`Ctrl+Shift+KeyL`）。修飾キーは `Ctrl`・`Alt`・`Shift`・`Meta`・`Mod`（Windows・Linux は `Ctrl`、macOS は `Cmd`(`Meta`) として UI が解釈する）。それぞれ 1 回まで、キーは英数字のみ、全体で 64 文字以下。違反は既定値に戻す（`sanitized`）。
+* 書式は今の Shortcuts 画面と同じ「修飾キー + `KeyboardEvent.code`」（例: `Alt+ArrowLeft`、`Ctrl+Shift+KeyL`）。修飾キーは `Ctrl`・`Alt`・`Shift`・`Meta`・`Mod`（Windows・Linux は `Ctrl`、macOS は `Cmd`(`Meta`) として UI が解釈する）。それぞれ 1 回まで、最後の要素がキーで 1 つだけ必須（修飾キーだけは不可）、キーは `KeyboardEvent.code` の形の ASCII 英数字だけ（`^[A-Za-z0-9]{1,32}$`。`KeyL`・`ArrowLeft`・`Digit1`・`Minus` は可、`/`・`;`・空白などの記号そのものは不可）、全体で 64 文字以下。違反は項目ごとに既定値に戻す（`sanitized`）。今の Shortcuts 画面で記録した値（`KeyboardEvent.code` をそのまま使う）はこの規則に収まる。
 * UI は起動時に `localStorage` の `nod.historyShortcuts` を読み、有効な値があれば `save_app_settings` で `settings.jsonc` に移してから `localStorage` のキーを消す。以降は `settings.jsonc` だけを使う。
 * Shortcuts 画面の変更・Reset は `save_app_settings` で保存する（§3.2 によりコメントは残る）。
 
@@ -82,8 +82,8 @@
 
 * 置き場所を決める関数を 1 つにまとめ（`infra/app_dirs.rs`）、`settings_repo`・`projects_repo`・`viewed_repo` はそこから受け取る。テストでは今と同じく一時ディレクトリを注入する。
 * 起動時の移行（`app_dirs::migrate_legacy`）。古い場所は `dirs::data_local_dir()/nod`、新しい場所は §2 の表。
-  1. `projects.json`・`state/`: 古い場所と新しい場所が違い、新しい場所にまだなく、古い場所にあるとき、新しい場所へコピーしてから、古い場所のそのファイル・フォルダだけを消す。コピーに失敗したら古い方を残して、古い場所を使わずに既定値で起動する（ログに理由を残す）。
-  2. `settings.json` → `settings.jsonc`: 新しい場所に `settings.jsonc` がなく、古い場所（または新しい場所）に `settings.json` があるとき、その値を読んで §3.4 のひな形に入れた `settings.jsonc` を作り、元の `settings.json` を `settings.json.bak` に名前を変える。
+  1. `projects.json`・`state/`: 古い場所と新しい場所が違い、新しい場所にまだなく、古い場所にあるとき、新しい場所の一時的な名前（`projects.json.migrating`・`state.migrating/`）へコピーし、すべて書き終えてから本来の名前に `rename` し、その後で古い場所のそのファイル・フォルダだけを消す。コピーや `rename` に失敗したら、一時的な名前のものを消し、古い方を残して、古い場所を使わずに既定値で起動する（ログに理由を残す）。途中で止まった（電源断など）ときも本来の名前のものは作られないので、次の起動でやり直せる（起動時に残っている `*.migrating` は消してからやり直す）。
+  2. `settings.json` → `settings.jsonc`: 新しい場所に `settings.jsonc` がなく、古い場所（または新しい場所）に `settings.json` があるとき、その値を読んで §3.4 のひな形に入れた `settings.jsonc` を作り、元の `settings.json` を `settings.json.bak` に名前を変える（古い場所の `settings.json` は、新しい場所の `settings.jsonc` を書き終えてから古い場所で名前を変える）。`settings.json` が JSON として読めないときは、既定値のひな形で `settings.jsonc` を作り、元のファイルは同じく `settings.json.bak` に残す。
   3. 新しい場所にすでにファイルがある場合は何もしない（古い方は残す）。
   4. 古い場所の `nod.exe`・`uninstall.exe` など、上に挙げた以外のファイルには触れない。古い場所のフォルダそのものも消さない。
 * macOS・Linux では `projects.json`・`state/` の古い場所と新しい場所が同じなので、`settings.json` の変換（Linux は `~/.config/nod/` への移動を含む）だけが起きる。
@@ -101,7 +101,7 @@
 ## 5. 受け入れ基準チェックリスト
 
 ### 設定（Core）
-- [ ] `[自動テスト]` `shortcuts` の既定値・欠損補完・不正な書式（未知の修飾キー・重複・記号のキー・長すぎる）の既定値への戻しが単体テストで検証されている。
+- [ ] `[自動テスト]` `shortcuts` の既定値・欠損補完・不正な書式（未知の修飾キー・修飾キーの重複・修飾キーだけ・`Ctrl+/` のような記号のキー・長すぎる）の項目ごとの既定値への戻しが単体テストで検証されている。
 
 ### 設定ファイル（Infra）
 - [ ] `[自動テスト]` コメント・末尾のカンマ付きの `settings.jsonc` を読める。構文エラーで `.bak-<時刻>` に退避して既定値で作り直し、前の `.bak` を上書きしない。
@@ -110,7 +110,8 @@
 
 ### 置き場所・移行（Infra）
 - [ ] `[自動テスト]` 一時ディレクトリで古い場所と新しい場所を作り、`projects.json`・`state/` が移り、古い方が消え、古い場所の他のファイル（`nod.exe` の代わりのダミー）が残る。新しい場所にすでにあるときは何もしない。
-- [ ] `[自動テスト]` `settings.json` が `settings.jsonc` に変換され（値が同じ）、`settings.json.bak` が残る。
+- [ ] `[自動テスト]` コピーの途中で失敗した場合（例: `state.migrating` の場所に同名のファイルを置いてフォルダを作れなくする。権限に頼らず全 OS で再現できる方法で）に、新しい場所に本来の名前のファイル・フォルダが作られず、古い方が残り、次の起動で移行し直せる（残った `*.migrating` は消される）。
+- [ ] `[自動テスト]` `settings.json` が `settings.jsonc` に変換され（値が同じ）、`settings.json.bak` が残る。壊れた `settings.json` は既定値の `settings.jsonc` になり、元のファイルが `settings.json.bak` に残る。
 - [ ] `[自動テスト]` `architecture.rs` と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 
 ### 手動確認

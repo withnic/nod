@@ -19,9 +19,9 @@
 
 ## 今回の実装タスク
 
-1. **Core**: `ProjectTreeEntry` / `ProjectTreeWorktree`、worktree の判定の純粋関数（`root_dir` からの相対パス、`root_dir` の外は除く、根そのものが worktree の場合）、`list_project_tree` / `read_project_file` のユースケース（仕様 §3.1）。依存の向きは `repo` → `diff` のまま。
+1. **Core**: `ProjectTreeEntry` / `ProjectTreeWorktree { worktree_id, branch }`、worktree の判定の純粋関数（`features/repo`。`root_dir` からの相対パス、`root_dir` の外は除く、根そのものが worktree の場合）、`DiffService` の `list_project_tree` / `read_project_file`（仕様 §3.1）。依存の向きは `repo` → `diff` のまま。
 2. **Infra**: 既存の `worktree_fs.rs` と `path_guard` を `root_dir` 基点で使えるようにする（`.git` ファイル・`.bare` を除く、シンボリックリンクを追わない、正規化後に配下か確かめる）。新しいポートは足さない。
-3. **IPC**: `list_project_tree` / `read_project_file` を足し、`lib.rs` と `architecture.rs` の期待値を更新する。
+3. **IPC**: `list_project_tree` / `read_project_file` を足し（`spawn_blocking`、未登録の `project_id` は `NotFound`）、`lib.rs` と `architecture.rs` の期待値を更新する（仕様 005 の実装後なら計 26 個）。
 4. **設定**: `project_files` → `worktree_files`（古い名前の読み替えと、保存時の削除）、`project_tree` の追加（既定 `(Left, 2, false)`）、優先順（仕様 §3.4）。
 5. **UI**:
    * 「All Files」を「Worktree Files」に改める（見出し・アイコン・Settings 画面）。

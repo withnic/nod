@@ -75,20 +75,22 @@
   * プラグインが渡すのは引数の文字列の一覧と作業ディレクトリだけで、受け取った nod は §3.1 の解析と、今の CLI と同じリポジトリの検出・検証を行う。相対パスは渡された作業ディレクトリから解決する。
   * 受け取れるのは「パスを開く」要求だけ。解析に失敗した要求・リポジトリでないパスは開かずに捨てる（2 つ目の nod は自分でも先に解析・検証して、エラーなら終了コード 1 で終わる。§3.5）。
   * `--help` / `--version` は、2 つ目の nod が自分で表示して終わる（1 つ目に渡さない）。
-* プラグインの導入で Capabilities に権限を足す必要がある場合は、必要な最小の権限だけを足す（`architecture.rs` の期待値も合わせる）。
+* プラグインの導入で Capabilities に権限を足す必要がある場合は、必要な最小の権限だけを足す（`architecture.rs` の期待値も合わせる）。`tauri-plugin-single-instance` は Rust 側だけで動き、WebView 向けの権限は要らないので、通常は足さない。
 
 ### 3.4 複数ウィンドウとウィンドウごとの状態
 
 * ウィンドウのラベルは `main`（最初のウィンドウ）と `win-<連番>`。`capabilities/default.json` の `windows` は `["main", "win-*"]` にする。CSP は変えない。
 * ウィンドウごとの状態（プロジェクトの一覧・選択中のプロジェクト）は、`NodService` の中でラベルをキーにして持つ。IPC コマンドは `tauri::WebviewWindow` を受け取り、そのラベルの状態を使う（JS から渡す引数は変えない）。`get_workspace_context` / `get_repo_context` / `add_project_via_dialog` / `remove_project` と、`project_id` で探す処理（検索の `project:<id>` / `all`、仕様 005 の `list_pull_requests` 等）は、呼んだウィンドウのプロジェクトだけを対象にする。`worktree_id` で探す処理は、呼んだウィンドウのプロジェクトから探す。
 * ターミナルのセッションは作ったウィンドウに結び付け、そのウィンドウが閉じたら全部終了・回収する（`RunEvent::Exit` で全部を回収するのは今と同じ）。
-* 開く要求で中身が変わったウィンドウには、WebView にイベント `nod:workspace-changed`（`{ select_project_id }`）を送り、UI がワークスペースを取り直して選択する。これは nod から WebView への通知で、WebView から呼べる IPC は増やさない。
+* 開く要求で中身が変わったウィンドウには、WebView にイベント `nod:workspace-changed`（`{ select_project_id }`）を `emit_to(<そのウィンドウのラベル>, ...)` で送り（他のウィンドウには届けない）、UI がワークスペースを取り直して選択する。これは nod から WebView への通知で、WebView から呼べる IPC は増やさない。
+  * 今の Capabilities は `core:window:default` だけで、JS の `listen` に要る権限がない（ターミナルは Tauri Channel を使うためイベントを使っていない）。このイベントを受けるため、`capabilities/default.json` に `core:event:allow-listen` と `core:event:allow-unlisten` の 2 つだけを足す。WebView から emit する権限（`core:event:default`・`allow-emit`・`allow-emit-to`）は足さない。
 * 最後にフォーカスしたウィンドウは、`WindowEvent::Focused(true)` で更新する。
 
 ### 3.5 終了コード
 
 * 1 つ目の nod（ウィンドウを作るもの）は今と同じ（`0` / `1` / `2`）。
-* 2 つ目の nod: 引数エラー・パスがない・リポジトリでない → 表示して `1`。1 つ目に渡せた → `0`。渡せなかった → `2`。
+* 2 つ目の nod: 引数エラー・パスがない・リポジトリでない → 表示して `1`。1 つ目に渡せた → `0`（プラグインがその場で終了させる）。
+* 1 つ目が見つからない・応答しない場合、プラグインは 2 つ目をそのまま 1 つ目として起動させる（渡せなかったことを 2 つ目は知れない）。このため「渡せなかった」専用の終了コードは作らず、`2` は今と同じく Tauri の初期化失敗などの致命的エラーにだけ使う。
 
 ### 3.6 ウィンドウの保存（`projects.json`）
 
@@ -136,7 +138,7 @@
 - [ ] `[自動テスト]` `projects.json` の `version: 2` の読み書き、`version: 1` からの読み替え、破損時の `.bak`、使えないプロジェクトを含むウィンドウ・すべて使えないウィンドウの扱いが検証されている。
 - [ ] `[自動テスト]` 2 つのウィンドウの状態で、`get_workspace_context`・`remove_project`・`project:<id>` の検索・`worktree_id` の解決が、呼んだウィンドウのプロジェクトだけを対象にすることが検証されている。
 - [ ] `[自動テスト]` ウィンドウを閉じたとき、そのウィンドウのターミナルのセッションだけが終了・回収されることが検証されている。
-- [ ] `[自動テスト]` `architecture.rs`（Capabilities の `windows` が `["main", "win-*"]`・CSP が変わっていない・IPC の登録）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
+- [ ] `[自動テスト]` `architecture.rs`（Capabilities の `windows` が `["main", "win-*"]`・権限が `core:window:default`・`core:event:allow-listen`・`core:event:allow-unlisten` の 3 つだけで emit 系や `core:event:default` がないこと・CSP が変わっていない・IPC の登録）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 
 ### 手動確認
 - [ ] `[手動確認]` nod を開いた状態で、`nod .`（同じリポジトリ）でそのウィンドウが前に出る。別のリポジトリでは新しいウィンドウが開く。`nod -a <別のリポジトリ>` で最後にフォーカスしたウィンドウに足されて選ばれる。`nod -r <path>` で中身が入れ替わる。`nod -n .` で新しいウィンドウが開く。2 つ目の nod はウィンドウを作らずにすぐ終わる。

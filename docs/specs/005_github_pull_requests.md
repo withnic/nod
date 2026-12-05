@@ -124,12 +124,13 @@ pub struct PullRequestCheckoutResult {
 
 * `GhRunner` が `GhPort` を実装する。実行するプログラムは `GhRunner::new(program)` で注入できるようにする（既定は `PATH` 上の `gh`。Windows は `gh.exe` のみを探し、`.cmd` / `.bat` は使わない）。シェルを通さず `std::process::Command` に引数を配列で渡す。
 * **環境変数**: `GH_PROMPT_DISABLED=1`・`GH_NO_UPDATE_NOTIFIER=1`・`GH_SPINNER_DISABLED=1`・`NO_COLOR=1`・`GIT_TERMINAL_PROMPT=0` を付ける。継承した `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_PREFIX` は外す。トークン類（`GH_TOKEN` / `GITHUB_TOKEN`）は nod が足しも消しもしない（ユーザーの環境のまま）。
-* **フックの無効化**: `gh pr checkout` は内部で `git` を実行し、PR の中身を作業ツリーへ書き出す。PR 側が `core.hooksPath` で追跡対象のフォルダ（例: `.husky`）を指していると、checkout でその PR のスクリプトが動きうる。これを防ぐため、`gh` の子の `git` にも効く `GIT_CONFIG_COUNT=2`・`GIT_CONFIG_KEY_0=core.hooksPath`・`GIT_CONFIG_VALUE_0=<空の一時ディレクトリ>`・`GIT_CONFIG_KEY_1=core.fsmonitor`・`GIT_CONFIG_VALUE_1=false` を付ける。この環境変数の組み立ては純粋関数にして単体テストする。
+* **フックの無効化**: `gh pr checkout` は内部で `git` を実行し、PR の中身を作業ツリーへ書き出す。PR 側が `core.hooksPath` で追跡対象のフォルダ（例: `.husky`）を指していると、checkout でその PR のスクリプトが動きうる。これを防ぐため、`gh` の子の `git` にも効く `GIT_CONFIG_COUNT=2`・`GIT_CONFIG_KEY_0=core.hooksPath`・`GIT_CONFIG_VALUE_0=<空の一時ディレクトリ>`・`GIT_CONFIG_KEY_1=core.fsmonitor`・`GIT_CONFIG_VALUE_1=false` を付ける。この環境変数の組み立ては純粋関数にして単体テストする。空の一時ディレクトリは `gh` の呼び出しごとに作り、子プロセスの終了（タイムアウトで `kill` + `wait` した場合を含む）の後に消す。
 * **結果の分類**: 起動できない（`NotFound`）→ `GhNotFound`。終了コード 4（`gh` の認証エラー）→ `NotAuthenticated`。`gh` がリポジトリを決められない・GitHub のリモートがない → `NotGithubRepo`（`gh` の英語のエラー文 `none of the git remotes configured for this repository point to a known GitHub host` 等で判定する。`gh` のメッセージは翻訳されない）。それ以外の非ゼロ終了は `GitCommandFailed`。エラーメッセージには `gh` のサブコマンド名と終了コードだけを載せ、stderr（内部パスやトークンを含みうる）は載せない。ただし `checkout` / `update` の失敗では、fast-forward できない・ブランチの衝突など対処に必要な理由を、パスを含まない短い分類（`not_fast_forward` / `branch_exists` / `unknown_flag` / `other`）として載せる。`unknown_flag` は `gh` が古く `--worktree` を知らない場合で、UI は「gh を更新してください」と表示する。
-* **取り込み**: `cwd` で `gh pr checkout <番号> --branch pr/<番号> --worktree <パス>` を実行する。失敗したときに `<パス>` がこの呼び出しで新しく作られていたら、`git worktree remove --force <パス>` で片付けてからエラーを返す（作ったばかりでユーザーの変更はない）。前から存在したパスは消さない。
+* **取り込み**: `cwd` で `gh pr checkout <番号> --branch pr/<番号> --worktree <パス>` を実行する。実行の前に、`<パス>` の有無と `refs/heads/pr/<番号>` の有無（`git rev-parse --verify --quiet refs/heads/pr/<番号>`）を記録する。失敗したときは、`<パス>` がこの呼び出しで新しく作られていたら `git worktree remove --force <パス>` で片付け、`pr/<番号>` ブランチがこの呼び出しで新しく作られていたら `git branch -D pr/<番号>` で消してからエラーを返す（作ったばかりでユーザーの変更はない。残すと次の取り込みが `branch_exists` で失敗し続ける）。前から存在したパス・ブランチは消さない。片付けの `git` にも下のフックの無効化の環境変数を付ける。
+* **前から残っている `pr/<番号>` ブランチ**: ユーザーが worktree だけを消して（`git worktree remove`）ブランチを残した場合は、worktree との突き合わせに当たらないので取り込みに進む。このとき `gh` が失敗したら分類 `branch_exists` とし、UI は「Branch pr/<番号> already exists. Delete it with `git branch -D pr/<番号>` and try again.」と表示する（nod は前から存在したブランチを消さない）。
 * **更新**: `worktree_path` で `gh pr checkout <番号> --branch pr/<番号>` を `--force` なしで実行する（既存ブランチは fast-forward のみ）。
 * **タイムアウト**: `pr list` / `pr view` は 20 秒、`pr checkout` は 120 秒。超えたら子プロセスを `kill` + `wait` して `AppError::Timeout`。テストでは注入したプログラムと短い値で確かめる。
-* **ブラウザの起動（`src-tauri/src/infra/browser_opener.rs`）**: `BrowserPort` を実装する。新しいクレートは足さず、Windows は `rundll32.exe url.dll,FileProtocolHandler <url>`、macOS は `/usr/bin/open <url>`、Linux は `xdg-open <url>` を、シェルを通さず引数の配列で起動して待たない（起動に失敗したら `ExternalEditorFailed` ではなく `Io`）。URL は Core で検証済みのものだけを受け取るが、Infra でも `https://github.com/` で始まることを確かめる（多重防御）。テストでは起動するプログラムを注入して、渡した引数を確かめる。
+* **ブラウザの起動（`src-tauri/src/infra/browser_opener.rs`）**: `BrowserPort` を実装する。新しいクレートは足さず、Windows は `rundll32.exe url.dll,FileProtocolHandler <url>`、macOS は `/usr/bin/open <url>`、Linux は `xdg-open <url>` を、シェルを通さず引数の配列で起動して待たない（起動に失敗したら `ExternalEditorFailed` ではなく `Io`）。IPC の呼び出しは待たずに返すが、子プロセスは別スレッドで `wait` して回収する（macOS・Linux でゾンビを残さないため）。URL は Core で検証済みのものだけを受け取るが、Infra でも `https://github.com/` で始まることを確かめる（多重防御）。テストでは起動するプログラムを注入して、渡した引数を確かめる。
 
 ### 3.3 Presentation（IPC）
 
@@ -144,7 +145,7 @@ pub struct PullRequestCheckoutResult {
 * **取得のタイミング**: `github.enabled == true` のときだけ、起動時（各プロジェクト 1 回）・パネルを開いたとき・パネルの Refresh・Worktrees 一覧の Refresh・プロジェクト切替時・取り込み/更新の後・連携をオンにしたときに `list_pull_requests` を呼ぶ。同じプロジェクトの取得が実行中なら重ねて呼ばない。
 * **外枠のアイコン**: `github.enabled == true` の間は常に出す。選択中のプロジェクトの最後の `status` が `ok` 以外ならアイコンを薄くし、ツールチップに状態ごとの理由を出す（押せばパネルが開き、案内が読める）。`false` のときはアイコン・パネル・バッジ・Update アイコンを出さない。
 * **Pull Requests パネル**（`pull_requests`）: 上部にプロジェクト名と Refresh アイコン。各行は `#番号 タイトル`、2 行目に作成者・`Draft`・レビュー状態アイコン（Approved / Changes requested / Review required）・CI アイコン（成功 / 失敗 / 実行中）・手元に worktree があれば「Local」。`status != ok` のときは一覧の代わりに状態ごとの案内（`GhNotFound`: GitHub CLI をインストールする、`NotAuthenticated`: `gh auth login` を実行する、`NotGithubRepo`: GitHub のリモートがない、`NoWorktree`: worktree がない）を出す。
-* **行の選択**: `local_worktree_id` があればその worktree を選ぶ。なければ確認なしで `checkout_pull_request` を呼び、実行中は行に進行表示を出して二重実行を防ぎ、終わったら Worktrees 一覧を取り直してその worktree を選ぶ。どちらの場合も、`base_commit_sha` があればスコープを範囲（`base_commit_sha..head_sha`）にして PR 全体の差分を出す。失敗はパネル内にメッセージで出す。
+* **行の選択**: `local_worktree_id` があればその worktree を選ぶ。なければ確認なしで `checkout_pull_request` を呼び、実行中は行に進行表示を出して二重実行を防ぎ、終わったら Worktrees 一覧を取り直してその worktree を選ぶ。どちらの場合も、`base_commit_sha` があればスコープを範囲（`base_commit_sha..head_sha`）にして PR 全体の差分を出す。`base_commit_sha` は既存の `WorktreeInfo` のもの（手元の `origin/<既定のブランチ>` との merge-base）をそのまま使い、PR の `base_ref` での計算や `fetch` はしない（PR の向き先が既定のブランチでない・手元のリモート追跡ブランチが古い場合は、GitHub の差分と一致しないことがある。README に書く）。`base_commit_sha` が空なら今のスコープのままにする。失敗はパネル内にメッセージで出す（`branch_exists` は §3.2 の案内、`unknown_flag` は「gh を更新してください」）。
 * **リンク**: PR の行と Worktrees のバッジの `#番号` を押すと `open_github_url(url)`、CI のアイコンを押すと `open_github_url(ci_url)` を呼ぶ（`ci_url` がなければ押せない）。行の選択（worktree の選択・取り込み）とはクリック範囲を分け、ツールチップに「Open on GitHub」「Open CI」を出す。
 * **Update**: `is_imported` の行と、Worktrees 一覧の `pr/<番号>` の worktree の行に Update アイコンを出す。押すと `update_pull_request_worktree` を呼び、成功したら差分と一覧を取り直す。
 * **Worktrees 一覧のバッジ**: 最後に取得した PR 一覧から `local_worktree_id` で引いて、`#番号`・レビュー状態・CI のアイコンを出す。ツールチップに PR のタイトルと状態の文言。プロジェクトごとに最後の一覧を保持し、Worktrees 一覧の表示のたびに `gh` は呼ばない（上記の取得のタイミングでだけ新しくなる）。
@@ -184,8 +185,8 @@ pub struct PullRequestCheckoutResult {
 ### Infra
 - [ ] `[自動テスト]` `gh` の環境変数（プロンプト無効・フック無効の `GIT_CONFIG_*`・継承した `GIT_DIR` 等の除去）の組み立てが単体テストで検証されている。
 - [ ] `[自動テスト]` 注入したプログラムで、起動できない場合の `GhNotFound`、終了コード 4 の `NotAuthenticated`、GitHub のリモートがない場合の `NotGithubRepo`、その他の失敗の `GitCommandFailed`（stderr を含まない）、タイムアウト時の `Timeout` と子プロセスの回収が検証されている。
-- [ ] `[自動テスト]` 注入したプログラムでブラウザの起動引数（OS ごとのコマンドと URL が 1 つの引数で渡ること）と、`https://github.com/` 以外を Infra でも拒否することが検証されている。
-- [ ] `[自動テスト]` 取り込みに失敗したとき、この呼び出しで作られたパスだけが片付けられ、前から存在したパスは残ることが検証されている。
+- [ ] `[自動テスト]` 注入したプログラムでブラウザの起動引数（OS ごとのコマンドと URL が 1 つの引数で渡ること。`&` などを含む URL も 1 つの引数のまま）と、`https://github.com/` 以外を Infra でも拒否することが検証されている。
+- [ ] `[自動テスト]` 取り込みに失敗したとき、この呼び出しで作られたパスと `pr/<番号>` ブランチだけが片付けられ、前から存在したパス・ブランチは残ることが検証されている（注入した偽の `gh` と、テスト用に隔離した Git 環境の一時リポジトリで確かめる）。
 
 ### Presentation・設定
 - [ ] `[自動テスト]` `settings.json` の `pull_requests` の既定値・欠損補完・優先順の正規化と、`github.enabled` の既定値（`true`）・欠損補完が単体テストで検証されている。

@@ -83,7 +83,7 @@
 3. **`src-tauri/tests/architecture.rs`**: 以下を機械検証するテスト。
    * Presentation 層（`src-tauri/src/commands/` 配下および `src-tauri/src/main.rs`）のソースコードに `std::fs`、`std::process::Command`、`tokio::process::Command` が直接書かれていないこと（CLI のパス存在確認・リポジトリ検出も Infra 経由で行う）。
    * ルート `Cargo.toml` の `rust-version`（`1.77.2` 以上）、`src-tauri/Cargo.toml` のバイナリ名 `nod`（`[[bin]] name = "nod"` または `package.name = "nod"`）、および `crates/nod-core/clippy.toml` の必須禁止ルール（`std::fs`, `std::process::Command`, `std::net`, `println!`, `std::time::SystemTime::now` 等）が存在すること。
-   * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（`core:window:default` のみであること）を JSON パースで検証すること。
+   * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（仕様 006 までは `windows: ["main"]` で `core:window:default` のみ。仕様 006 以降は `windows: ["main", "win-*"]` で `core:window:default`・`core:event:allow-listen`・`core:event:allow-unlisten` の 3 つのみ。`core:event:default`・emit 系は含まない）を JSON パースで検証すること。
    * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個、仕様 005 で計 24 個、仕様 009 で計 26 個）がすべて登録されていること。
    * `ui/app.js` の `invoke("<name>"` / `invoke('<name>'` で呼ぶコマンド名がすべて登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が使われていないこと（Node.js なしで IPC 名ずれと XSS 経路を機械検出するため）。
 
@@ -165,7 +165,7 @@ nod/
     ├── tauri.conf.json               # identifier・withGlobalTauri: true・CSP・frontendDist: "../ui"
     ├── icons/                        # Tauri ビルド必須アイコン（32x32.png, 128x128.png, icon.png, icon.ico）
     ├── capabilities/
-    │   └── default.json              # Tauri v2 最小権限 Capabilities（windows: ["main", "win-*"]、core:window:default のみ。シングルインスタンスのプラグインが要る場合はその最小権限）
+    │   └── default.json              # Tauri v2 最小権限 Capabilities（windows: ["main", "win-*"]、core:window:default と nod:workspace-changed を受けるための core:event:allow-listen / allow-unlisten のみ。シングルインスタンスのプラグインが要る場合はその最小権限）
     ├── build.rs
     ├── src/
     │   ├── main.rs                   # CLI 引数解析・終了コード制御・Tauri 起動
@@ -202,7 +202,7 @@ nod/
 
 * **Tauri v2 Capabilities & CSP**:
   * `tauri.conf.json` に `identifier`（例: `"dev.nod.app"`）と `app.withGlobalTauri: true` を設定し、CSP で外部ドメインへのネットワーク通信（`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:`）を制限する。`connect-src` の `ipc:`（macOS / Linux）と `http://ipc.localhost`（Windows）は Tauri v2 の IPC カスタムプロトコル用で、欠けると IPC が CSP で拒否され `postMessage` 方式へ劣化フォールバックするため必須とする。
-  * ウィンドウはラベル `main` を 1 つだけ定義し、`src-tauri/capabilities/default.json` は `"windows": ["main"]` を対象に、ウィンドウ基本操作に必要な `core:window:default` のみを明示する（`core:event:default` 等の emit 権限を含む包括権限や、外部ネットワーク・FS・Shell プラグイン権限は一切付与しない）。アプリ独自の `#[tauri::command]` は Tauri v2 の既定で許可されるため、`tauri_build::Attributes::app_manifest` によるコマンド権限定義は行わない（行うと全コマンドに個別許可が必要になる）。
+  * 最初のウィンドウのラベルは `main`、仕様 006 で足すウィンドウは `win-<連番>` とし、`src-tauri/capabilities/default.json` は `"windows": ["main", "win-*"]` を対象に、ウィンドウ基本操作に必要な `core:window:default` と、Rust から `emit_to` で送る `nod:workspace-changed` を JS で受けるための `core:event:allow-listen` / `core:event:allow-unlisten` のみを明示する（`core:event:default`・`allow-emit` / `allow-emit-to` 等の WebView からの emit 権限や、外部ネットワーク・FS・Shell・opener プラグイン権限は一切付与しない。ターミナルの出力は今までどおり Tauri Channel で受け、イベントは使わない）。アプリ独自の `#[tauri::command]` は Tauri v2 の既定で許可されるため、`tauri_build::Attributes::app_manifest` によるコマンド権限定義は行わない（行うと全コマンドに個別許可が必要になる）。
   * `src-tauri/icons/` の PNG は **8bit RGBA**（カラータイプ 6）で作成する（RGB・グレースケール・パレット PNG は `tauri::generate_context!` がコンパイルエラーにする）。`icon.ico` も有効な ICO 形式とする。
 * **リポジトリ境界**:
   * 対象リポジトリは CLI 起動時（`nod [path...]`）および OS ネイティブのフォルダ選択ダイアログ（`add_project_via_dialog`）でユーザーが明示的に選択・登録したプロジェクトに限定する。WebView から任意ディスクパス文字列を受け取って開く IPC は設けない。

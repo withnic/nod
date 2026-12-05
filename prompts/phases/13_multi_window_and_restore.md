@@ -1,6 +1,6 @@
 # Phase 13: シングルインスタンス・複数ウィンドウ・ウィンドウの復元（Infra・IPC・UI・README）
 
-* **想定所要時間**: 約 20 分
+* **想定所要時間**: 約 20〜25 分（新しいプラグインのクレートを初めてビルドするため、`clippy` と `test` のコンパイルが他のフェーズより長い。IPC のウィンドウ対応は、各コマンドで `WebviewWindow` のラベルを `NodService` に渡す機械的な変更に留め、それ以外の作り直しはしない）
 
 ## 実行前提・行動規範（厳守）
 
@@ -23,11 +23,11 @@
 
 ## 今回の実装タスク
 
-1. **シングルインスタンス**（仕様 §3.3）: `tauri-plugin-single-instance`（Tauri v2 用）を足し、2 つ目の nod は自分で解析・リポジトリの検証をしてから（エラーなら表示して `1`）、引数と作業ディレクトリを渡して終わる。受け取った nod は同じ解析・検証をして `plan_open` で開く。プラグインが Windows・macOS・Linux のどれかに対応していないことが分かった場合は、その OS では今と同じく別の nod を起動する動きにして、`docs/design/03_architecture.md` の ADR に書く。
+1. **シングルインスタンス**（仕様 §3.3・§3.5）: `tauri-plugin-single-instance`（Tauri v2 用）を足し、2 つ目の nod は自分で解析・リポジトリの検証をしてから（エラーなら表示して `1`）、引数と作業ディレクトリを渡して終わる（`0`。渡せなかったときはプラグインが自分を 1 つ目として起動させるので、専用の終了コードは作らない）。受け取った nod は同じ解析・検証をして `plan_open` で開く。プラグインが Windows・macOS・Linux のどれかに対応していないことが分かった場合は、その OS では今と同じく別の nod を起動する動きにして、`docs/design/03_architecture.md` の ADR に書く。
 2. **複数ウィンドウ**（仕様 §3.4）: ウィンドウのラベル `main` / `win-<連番>`、`capabilities/default.json` の `windows: ["main", "win-*"]`、`NodService` のウィンドウごとの状態（ラベルをキー）、IPC コマンドで `tauri::WebviewWindow` からラベルを得る、`nod:workspace-changed` の通知、`WindowEvent::Focused(true)` での最後にフォーカスしたウィンドウの更新、ウィンドウを閉じたときのそのウィンドウのターミナルの終了・回収。
 3. **ウィンドウの保存と復元**（仕様 §3.6）: 起動時に保存したウィンドウを開き直し、`path` 付きの起動では復元してから `plan_open` で開く。最後以外のウィンドウを閉じたら保存から外し、終了時は開いているウィンドウを保存する。
 4. **UI**: `nod:workspace-changed` を受けてワークスペースを取り直し、指定のプロジェクトを選ぶ。それ以外の UI の動きは変えない。
-5. **`architecture.rs`**: Capabilities の期待値（`windows`、プラグインに必要な最小権限があればそれ）を更新する。CSP と IPC 登録の検査は維持する。
+5. **Capabilities と `architecture.rs`**: `capabilities/default.json` に `core:event:allow-listen` / `core:event:allow-unlisten` の 2 つだけを足す（`nod:workspace-changed` を JS で受けるため。`core:event:default`・emit 系は足さない。仕様 §3.4）。`architecture.rs` の期待値（`windows: ["main", "win-*"]`、権限は `core:window:default` と上の 2 つだけ、プラグインに必要な最小権限があればそれ）を更新する。CSP と IPC 登録の検査は維持する。
 6. **ドキュメント**:
    * `README.md` の Run の節に、`-e`（既定）/ `-a` / `-r` / `-n` の説明と例、複数ウィンドウと復元、Windows で `--version` を確実に読む方法（仕様 §3.7）を書き、仕様 §5 の手動確認の手順を足す。
    * `docs/specs/006_cli_windows_and_version.md` の `[自動テスト]` で検証できた項目を `- [x]` にする（`[手動確認]` は `- [ ]` のまま）。
