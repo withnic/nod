@@ -43,7 +43,7 @@ const COMMON_ARGS: [&str; 6] = [
 ];
 const DIFF_SAFETY_ARGS: [&str; 4] = ["--no-ext-diff", "--no-textconv", "--no-color", "-M"];
 /// Environment that would redirect Git away from the directory we run it in.
-const INHERITED_ENV_TO_CLEAR: [&str; 4] =
+pub(super) const INHERITED_ENV_TO_CLEAR: [&str; 4] =
     ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"];
 
 /// Location of a repository found by [`GitRunner::detect_repo`].
@@ -55,10 +55,10 @@ pub struct RepoLocation {
     pub git_dir: String,
 }
 
-struct RawOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(super) struct RawOutput {
+    pub(super) status: ExitStatus,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,7 +201,7 @@ impl GitRunner {
         let writer = input
             .zip(child.stdin.take())
             .map(|(bytes, mut stdin)| std::thread::spawn(move || stdin.write_all(&bytes)));
-        let out = wait_with_timeout(&mut child, timeout, &subcommand(&args))?;
+        let out = wait_with_timeout(&mut child, timeout, &format!("git {}", subcommand(&args)))?;
         if matches!(out.status.code(), Some(0 | 1)) {
             if let Some(writer) = writer {
                 writer.join().ok().and_then(Result::ok).ok_or_else(|| {
@@ -504,7 +504,7 @@ impl DiffGitPort for GitRunner {
 /// Waits for `child` (stdout / stderr piped) at most `timeout`. Output is
 /// drained by reader threads that report through a channel; on expiry the
 /// child is killed **and reaped** before [`AppError::Timeout`] is returned.
-fn wait_with_timeout(
+pub(super) fn wait_with_timeout(
     child: &mut Child,
     timeout: Duration,
     what: &str,
@@ -535,7 +535,7 @@ fn wait_with_timeout(
         Ok(Err(e)) => {
             kill_and_reap(child);
             return Err(AppError::GitCommandFailed(format!(
-                "failed to read git {what} output: {}",
+                "failed to read {what} output: {}",
                 e.kind()
             )));
         }
@@ -564,7 +564,7 @@ fn wait_with_timeout(
             Err(e) => {
                 kill_and_reap(child);
                 return Err(AppError::GitCommandFailed(format!(
-                    "failed to wait for git {what}: {}",
+                    "failed to wait for {what}: {}",
                     e.kind()
                 )));
             }
@@ -578,7 +578,7 @@ fn kill_and_reap(child: &mut Child) {
 }
 
 fn timeout_error(what: &str, timeout: Duration) -> AppError {
-    AppError::Timeout(format!("git {what} exceeded {} ms", timeout.as_millis()))
+    AppError::Timeout(format!("{what} exceeded {} ms", timeout.as_millis()))
 }
 
 fn exit_error(what: &str, status: ExitStatus) -> AppError {
@@ -615,4 +615,4 @@ fn metadata_text(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

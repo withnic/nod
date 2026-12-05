@@ -3,11 +3,15 @@
 //! decisions belong here.
 
 pub mod atomic_fs;
+pub mod browser_opener;
 pub mod clock;
 pub mod editor_launcher;
 pub mod folder_picker;
+pub mod gh_runner;
 pub mod git_runner;
 pub mod path_guard;
+#[cfg(test)]
+mod process_test;
 pub mod projects_repo;
 pub mod pty_manager;
 pub mod searcher;

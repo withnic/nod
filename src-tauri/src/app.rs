@@ -8,6 +8,8 @@ use nod_core::features::diff::model::{
 };
 use nod_core::features::diff::service::DiffService;
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort, service::EditorService};
+use nod_core::features::github::model::{PullRequestCheckoutResult, PullRequestListResponse};
+use nod_core::features::github::service::GithubService;
 use nod_core::features::repo::model::{
     CommitInfo, ProjectContext, RepoContext, WorkspaceContext, WorktreeInfo,
 };
@@ -23,9 +25,11 @@ use nod_core::features::viewed::service::ViewedService;
 use nod_core::shared::clock::Clock;
 use nod_core::AppError;
 
+use crate::infra::browser_opener::BrowserOpener;
 use crate::infra::clock::SystemClock;
 use crate::infra::editor_launcher::EditorLauncher;
 use crate::infra::folder_picker::{FolderPicker, NativeFolderPicker};
+use crate::infra::gh_runner::GhRunner;
 use crate::infra::git_runner::{GitRunner, RepoLocation};
 use crate::infra::path_guard::resolve_in_worktree;
 use crate::infra::projects_repo::ProjectsRepo;
@@ -102,6 +106,7 @@ pub struct NodService {
     search: SearchService,
     editor: EditorService,
     settings: SettingsService,
+    github: GithubService,
 }
 
 fn detect_repo(path: &Path) -> Result<RepoLocation, AppError> {
@@ -214,6 +219,10 @@ impl NodService {
             clock,
             search: SearchService::new(Arc::new(Searcher)),
             editor: EditorService::new(editor),
+            github: GithubService::new(
+                Arc::new(GhRunner::default()),
+                Arc::new(BrowserOpener::default()),
+            ),
             settings: SettingsService::new(Arc::new(SettingsRepo::with_base_dir(state_dir))),
         })
     }
@@ -357,6 +366,44 @@ impl NodService {
             }
         }
         Err(error)
+    }
+
+    fn resolve_project(&self, project_id: &str) -> Result<Arc<Project>, AppError> {
+        self.workspace
+            .read()
+            .map_err(workspace_lock_error)?
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("project {project_id}")))
+    }
+
+    pub fn list_pull_requests(
+        &self,
+        project_id: &str,
+    ) -> Result<PullRequestListResponse, AppError> {
+        let project = self.resolve_project(project_id)?;
+        self.github.list_pull_requests(project_id, &project.repo)
+    }
+
+    pub fn checkout_pull_request(
+        &self,
+        project_id: &str,
+        number: u64,
+    ) -> Result<PullRequestCheckoutResult, AppError> {
+        let project = self.resolve_project(project_id)?;
+        self.github
+            .checkout_pull_request(project_id, &project.repo, number)
+    }
+
+    pub fn update_pull_request_worktree(&self, worktree_id: &str) -> Result<(), AppError> {
+        let (_, worktree) = self.resolve_worktree(worktree_id)?;
+        self.github.update_pull_request_worktree(&worktree)
+    }
+
+    pub fn open_github_url(&self, url: &str) -> Result<(), AppError> {
+        self.github.open_github_url(url)
     }
 
     pub fn terminal_cwd(&self, worktree_id: &str) -> Result<PathBuf, AppError> {

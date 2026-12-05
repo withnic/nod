@@ -25,25 +25,25 @@ use super::*;
 const COMMITTED: &[u8] = b"line1\r\nline2\r\n";
 const MODIFIED: &[u8] = b"line1\r\nchanged\r\n";
 
-struct Fixture {
+pub(in crate::infra) struct Fixture {
     tmp: TempDir,
-    global_config: PathBuf,
+    pub(in crate::infra) global_config: PathBuf,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(in crate::infra) fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let global_config = tmp.path().join("empty-gitconfig");
         std::fs::write(&global_config, b"").unwrap();
         Self { tmp, global_config }
     }
 
-    fn path(&self, rel: &str) -> PathBuf {
+    pub(in crate::infra) fn path(&self, rel: &str) -> PathBuf {
         self.tmp.path().join(rel)
     }
 
     /// Runs a fixture Git command and returns trimmed stdout.
-    fn git(&self, cwd: &Path, args: &[&str]) -> String {
+    pub(in crate::infra) fn git(&self, cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .current_dir(cwd)
             .args(args)
@@ -73,7 +73,7 @@ impl Fixture {
     }
 
     /// Normal repository at `repo` with two commits of `a.txt` (CRLF body).
-    fn normal_repo(&self) -> (PathBuf, String, String) {
+    pub(in crate::infra) fn normal_repo(&self) -> (PathBuf, String, String) {
         let repo = self.path("repo");
         std::fs::create_dir_all(&repo).unwrap();
         self.git(&repo, &["init", "-q", "-b", "main"]);

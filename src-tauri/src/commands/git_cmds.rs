@@ -12,7 +12,7 @@ use tauri::State;
 
 use crate::{app::NodService, AppState};
 
-async fn call_service<T: Send + 'static>(
+pub(super) async fn call_service<T: Send + 'static>(
     service: State<'_, Arc<AppState>>,
     operation: impl FnOnce(&NodService) -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError> {

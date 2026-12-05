@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use app::NodService;
-use commands::{git_cmds, pty_cmds};
+use commands::{git_cmds, github_cmds, pty_cmds};
 use infra::pty_manager::PtyManager;
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -74,6 +74,10 @@ pub fn run(service: NodService) -> Result<(), tauri::Error> {
                 git_cmds::get_app_settings,
                 git_cmds::save_app_settings,
                 git_cmds::open_settings_in_editor,
+                github_cmds::list_pull_requests,
+                github_cmds::checkout_pull_request,
+                github_cmds::update_pull_request_worktree,
+                github_cmds::open_github_url,
                 pty_cmds::pty_spawn,
                 pty_cmds::pty_write,
                 pty_cmds::pty_resize,

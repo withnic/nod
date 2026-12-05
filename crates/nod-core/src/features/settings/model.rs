@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 pub struct AppSettings {
     pub version: u32,
     pub layout: LayoutSettings,
+    pub github: GithubSettings,
 }
 
 impl Default for AppSettings {
@@ -12,6 +13,7 @@ impl Default for AppSettings {
         Self {
             version: 1,
             layout: LayoutSettings::default(),
+            github: GithubSettings::default(),
         }
     }
 }
@@ -22,6 +24,7 @@ impl<'de> Deserialize<'de> for AppSettings {
         struct Document {
             version: u32,
             layout: LayoutSettings,
+            github: GithubSettings,
         }
 
         // Fill missing nested fields with the defaults for their specific dock or panel.
@@ -52,7 +55,19 @@ impl<'de> Deserialize<'de> for AppSettings {
         Ok(Self {
             version: doc.version,
             layout: doc.layout,
+            github: doc.github,
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubSettings {
+    pub enabled: bool,
+}
+
+impl Default for GithubSettings {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -93,6 +108,7 @@ pub struct PanelsSettings {
     pub diff_files: PanelLayout,
     pub project_files: PanelLayout,
     pub terminal: PanelLayout,
+    pub pull_requests: PanelLayout,
 }
 
 impl Default for PanelsSettings {
@@ -116,6 +132,11 @@ impl Default for PanelsSettings {
             },
             terminal: PanelLayout {
                 position: Bottom,
+                slot: 1,
+                visible: false,
+            },
+            pull_requests: PanelLayout {
+                position: Left,
                 slot: 1,
                 visible: false,
             },
@@ -187,6 +208,7 @@ impl AppSettings {
             &mut panels.diff_files,
             &mut panels.project_files,
             &mut panels.terminal,
+            &mut panels.pull_requests,
         ] {
             panel.slot = panel.slot.clamp(1, 2);
             panel.visible = panel.visible && occupied.insert((panel.position, panel.slot));
@@ -226,6 +248,40 @@ mod tests {
             DockPosition::Bottom
         );
         assert_eq!(partial.layout.panels.diff_files.slot, 2);
+    }
+
+    #[test]
+    fn github_defaults_are_filled_for_old_and_partial_settings() {
+        let old: AppSettings = serde_json::from_str(
+            r#"{"version":1,"layout":{"panels":{"projects":{"visible":false}}}}"#,
+        )
+        .unwrap();
+        assert!(old.github.enabled);
+        assert_eq!(
+            old.layout.panels.pull_requests,
+            PanelLayout {
+                position: DockPosition::Left,
+                slot: 1,
+                visible: false,
+            }
+        );
+        let partial: AppSettings = serde_json::from_str(
+            r#"{"github":{},"layout":{"panels":{"pull_requests":{"visible":true}}}}"#,
+        )
+        .unwrap();
+        assert!(partial.github.enabled);
+        assert!(partial.layout.panels.pull_requests.visible);
+        assert!(!partial.sanitized().layout.panels.pull_requests.visible);
+        let terminal_wins: AppSettings = serde_json::from_str(r#"{"github":{"enabled":false},"layout":{"panels":{"terminal":{"visible":true},"pull_requests":{"position":"bottom","visible":true}}}}"#).unwrap();
+        let normalized = terminal_wins.sanitized();
+        assert!(!normalized.github.enabled);
+        assert!(normalized.layout.panels.terminal.visible);
+        assert!(!normalized.layout.panels.pull_requests.visible);
+        let round_trip = serde_json::to_string(&normalized).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AppSettings>(&round_trip).unwrap(),
+            normalized
+        );
     }
 
     #[test]
