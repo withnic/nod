@@ -95,14 +95,15 @@ function renderWorktrees() {
 
 let changingProjects = false;
 
-async function changeProjects(change) {
+async function changeProjects(change, { cancelOnNull = false } = {}) {
   if (changingProjects) return;
   changingProjects = true;
   $("add-project").disabled = true;
   $("refresh").disabled = true;
   try {
-    const added = await change();
-    if (added !== null) await refreshRepository(true, added?.id);
+    const result = await change();
+    if (cancelOnNull && result === null) return;
+    await refreshRepository(true, result?.id);
   } catch (error) {
     status(errorMessage(error), true);
   } finally {
@@ -422,7 +423,7 @@ async function persistViewed(args, changes, viewed, direction) {
     status(`Could not save Viewed: ${errorMessage(error)}`, true);
   } finally {
     state.savingViewed = false;
-    if (state.tab === "changed" && state.changes.length) updateViewedControls();
+    if (state.changes.length) updateViewedControls();
   }
 }
 
@@ -570,7 +571,7 @@ async function openFile(kind, path, search = null, record = true) {
     if (request !== state.viewRequest) return;
     state.document = result;
     if (search && result.language === "markdown") state.markdownMode = "source";
-    if (kind === "diff" && listRequest === state.listRequest && state.tab === "changed") {
+    if (kind === "diff" && listRequest === state.listRequest) {
       const index = state.changes.findIndex(file => file.path === path);
       if (index >= 0) {
         const previous = state.changes[index];
@@ -1808,7 +1809,8 @@ function setup() {
     status("Tauri runtime not detected.", true);
     return;
   }
-  $("add-project").addEventListener("click", () => changeProjects(() => invoke("add_project_via_dialog")));
+  $("add-project").addEventListener("click", () =>
+    changeProjects(() => invoke("add_project_via_dialog"), { cancelOnNull: true }));
   $("refresh").addEventListener("click", () => refreshRepository(true));
   for (const id of ["scope", "base-ref", "target-ref"]) {
     $(id).addEventListener("change", () => {
