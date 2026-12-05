@@ -41,7 +41,9 @@
 ### 3.1 読み込み（Infra `settings_repo.rs`）
 
 * `jsonc-parser` クレート（コメント・末尾のカンマに対応し、コメントを残して値を書き換える CST の機能を持つもの）を足す。読み込みは JSONC を値に変換し、Core の `AppSettings` の既存のデシリアライズ（欠損の補完・範囲のクランプ）に渡す。
+* UTF-8 の先頭 BOM は読み込みと編集時に読み飛ばす。保存時は BOM なしで書く。
 * 構文エラーのときは、今の `settings.json` の破損時と同じく `.bak` に退避して既定値で作り直す。ただし手で書いたコメントが失われないよう、`.bak` は上書きせず `settings.jsonc.bak-<UTC の YYYYMMDDTHHMMSSZ>` に残し、Settings 画面に「settings.jsonc could not be read and was reset. The previous file was saved as …」と表示する。
+* 復旧通知は nod の読み書きを挟んでも維持し、ユーザーが編集した正常な設定ファイルを読み込んだときに消す。外部編集は nod が最後に書いたバイト列との差で検出する。
 
 ### 3.2 保存（コメントを残す）
 
@@ -58,6 +60,7 @@
 * 書式は今の Shortcuts 画面と同じ「修飾キー + `KeyboardEvent.code`」（例: `Alt+ArrowLeft`、`Ctrl+Shift+KeyL`）。修飾キーは `Ctrl`・`Alt`・`Shift`・`Meta`・`Mod`（Windows・Linux は `Ctrl`、macOS は `Cmd`(`Meta`) として UI が解釈する）。それぞれ 1 回まで、最後の要素がキーで 1 つだけ必須（修飾キーだけは不可）、キーは `KeyboardEvent.code` の形の ASCII 英数字だけ（`^[A-Za-z0-9]{1,32}$`。`KeyL`・`ArrowLeft`・`Digit1`・`Minus` は可、`/`・`;`・空白などの記号そのものは不可）、全体で 64 文字以下。違反は項目ごとに既定値に戻す（`sanitized`）。今の Shortcuts 画面で記録した値（`KeyboardEvent.code` をそのまま使う）はこの規則に収まる。
 * UI は起動時に `localStorage` の `nod.historyShortcuts` を読み、有効な値があれば `save_app_settings` で `settings.jsonc` に移してから `localStorage` のキーを消す。以降は `settings.jsonc` だけを使う。
 * Shortcuts 画面の変更・Reset は `save_app_settings` で保存する（§3.2 によりコメントは残る）。
+* Shortcuts 画面で記録できるのは、英字・数字・矢印・F1〜F12 のいずれかと Ctrl・Alt・Meta の少なくとも一つを組み合わせたキー。Shift も併用できる。
 
 ### 3.4 ひな形
 
@@ -104,18 +107,18 @@
 - [x] `[自動テスト]` `shortcuts` の既定値・欠損補完・不正な書式（未知の修飾キー・修飾キーの重複・修飾キーだけ・`Ctrl+/` のような記号のキー・長すぎる）の項目ごとの既定値への戻しが単体テストで検証されている。
 
 ### 設定ファイル（Infra）
-- [x] `[自動テスト]` コメント・末尾のカンマ付きの `settings.jsonc` を読める。構文エラーで `.bak-<時刻>` に退避して既定値で作り直し、前の `.bak` を上書きしない。
+- [x] `[自動テスト]` コメント・末尾のカンマ付きの `settings.jsonc` を読める。UTF-8 BOM 付きのファイルも退避せずに読み書きできる。構文エラーで `.bak-<時刻>` に退避して既定値で作り直し、前の `.bak` を上書きしない。再読込・設定の更新・設定パスの取得でも復旧通知は残り、外部で編集された正常な設定ファイルを読み込むと消える。
 - [x] `[自動テスト]` 値を 1 つ変えて保存すると、その値だけが変わり、コメント・並び・未知の項目が残る。ファイルにない項目は親の末尾に足される。
 - [x] `[自動テスト]` ファイルがないときに §3.4 のひな形（コメント付き）で作られ、それを読むと既定値の `AppSettings` になる。
 
 ### 置き場所・移行（Infra）
 - [x] `[自動テスト]` 一時ディレクトリで古い場所と新しい場所を作り、`projects.json`・`state/` が移り、古い方が消え、古い場所の他のファイル（`nod.exe` の代わりのダミー）が残る。新しい場所にすでにあるときは何もしない。
 - [x] `[自動テスト]` コピーの途中で失敗した場合（例: `state.migrating` の場所に同名のファイルを置いてフォルダを作れなくする。権限に頼らず全 OS で再現できる方法で）に、新しい場所に本来の名前のファイル・フォルダが作られず、古い方が残り、次の起動で移行し直せる（残った `*.migrating` は消される）。
-- [x] `[自動テスト]` `settings.json` が `settings.jsonc` に変換され（値が同じ）、`settings.json.bak` が残る。壊れた `settings.json` は既定値の `settings.jsonc` になり、元のファイルが `settings.json.bak` に残る。
+- [x] `[自動テスト]` UTF-8 BOM の有無にかかわらず、正常な `settings.json` が同じ値の `settings.jsonc` に変換され、元のバイト列が `settings.json.bak` に残る。壊れた `settings.json` は既定値の `settings.jsonc` になり、元のファイルが `settings.json.bak` に残る。
 - [x] `[自動テスト]` `architecture.rs` と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 
 ### 手動確認
-- [ ] `[手動確認]` Windows のインストーラー版で、更新後の初回起動で `%APPDATA%\nod\` に `settings.jsonc`・`projects.json`・`state\` ができ、パネルの配置・プロジェクトの一覧・viewed の記録が引き継がれる。`%LOCALAPPDATA%\nod\` には本体だけが残る。
+- [ ] `[手動確認]` Windows のインストーラー版で、更新後の初回起動で `%APPDATA%\nod\` に `settings.jsonc`・`projects.json`・`state\` ができ、パネルの配置・プロジェクトの一覧・viewed の記録が引き継がれる。`%LOCALAPPDATA%\nod\` には本体と `settings.json.bak` が残る。
 - [ ] `[手動確認]` `settings.jsonc` にコメントを書いてから、Settings 画面と Shortcuts 画面で変更して保存しても、コメントが残る。
 - [ ] `[手動確認]` 以前 Shortcuts で変えたショートカットが、更新後も同じで、`settings.jsonc` の `shortcuts` に入っている。
 - [ ] `[手動確認]` nod をアンインストールしても `%APPDATA%\nod\` が残り、入れ直すと設定が引き継がれる。

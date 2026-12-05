@@ -298,6 +298,7 @@ pub struct LspServerConfig {
   * 起動時に利用できない登録先は保存一覧に保持して、そのセッションのワークスペースから除外する。
 * **本体設定**: `<config_dir>/nod/settings.jsonc`（`AppSettings`。コメントと末尾のカンマを書ける JSONC。未存在時は説明コメント付きのひな形で生成、欠損フィールドはデフォルト補完、数値は許可範囲へクランプ、構文エラー時は `settings.jsonc.bak-<時刻>` に退避して作り直す。Settings / Shortcuts 画面の保存は変わった値だけを書き換え、コメント・並び・未知の項目を残す）。
 * **ショートカット**: `shortcuts.back`・`shortcuts.forward`・`shortcuts.send_to_terminal` の既定値は `Alt+ArrowLeft`・`Alt+ArrowRight`・`Mod+Shift+KeyL`。不正な値は項目単位で既定値に戻す。旧 WebView の履歴ショートカットでは、`Control` を `Ctrl` に変換してから移行する。
+* **設定ファイルの互換性と復旧通知**: `settings.jsonc` の読み込み・編集と旧 `settings.json` の移行では UTF-8 の先頭 BOM を読み飛ばし、保存時は BOM なしで書く。構文エラーから復旧したときの通知は nod の読み書きを挟んでも維持し、ユーザーが編集した正常な設定ファイルを読み込んだときに消す。
 * **置き場所**: `<config_dir>` は `dirs::config_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_CONFIG_HOME` または `~/.config`）、`<data_dir>` は `dirs::data_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_DATA_HOME` または `~/.local/share`）。Windows のインストーラーが本体を入れる `%LOCALAPPDATA%\nod` とは分ける。古い場所（`dirs::data_local_dir()/nod`）からの移行は `docs/specs/008_settings_jsonc_and_data_location.md` §3.5。
 
 ### 2.5 Tauri IPC コマンド & イベント仕様

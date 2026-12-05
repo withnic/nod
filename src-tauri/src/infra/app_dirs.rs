@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use nod_core::features::settings::model::AppSettings;
 use nod_core::AppError;
 
-use super::settings_repo::{write_template, SETTINGS_FILE};
+use super::settings_repo::{utf8_without_bom, write_template, SETTINGS_FILE};
 
 pub(super) const PROJECTS_FILE: &str = "projects.json";
 pub(crate) const STATE_DIR: &str = "state";
@@ -143,7 +143,8 @@ fn migrate_settings(old_base: &Path, new_config: &Path) -> io::Result<()> {
     }
 
     let bytes = fs::read(&source)?;
-    let settings = serde_json::from_slice::<AppSettings>(&bytes)
+    let settings = utf8_without_bom(&bytes)
+        .and_then(|text| serde_json::from_str::<AppSettings>(text).ok())
         .unwrap_or_default()
         .sanitized();
     write_template(&target, &settings).map_err(io::Error::other)?;
@@ -173,7 +174,7 @@ mod tests {
 
     impl Dirs {
         fn new() -> Self {
-            let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let root = tempfile::tempdir().unwrap();
             let old = root.path().join("old");
             fs::create_dir(&old).unwrap();
             Self {
@@ -283,6 +284,10 @@ mod tests {
             (
                 br#"{"layout":{"docks":{"left":{"size":325}}}}"#.as_slice(),
                 325,
+            ),
+            (
+                "\u{feff}{\"layout\":{\"docks\":{\"left\":{\"size\":350}}}}".as_bytes(),
+                350,
             ),
             (b"{invalid", 300),
         ] {

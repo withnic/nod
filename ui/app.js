@@ -1924,7 +1924,7 @@ function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
     $(`history-${action}`).addEventListener("click", () => navigateHistory(step));
     $(`bind-${action}`).addEventListener("click", () => {
       recording = action;
-      status("Press a key combination. Esc cancels.", false, feedback);
+      status("Press a key with Ctrl, Alt or Meta. Esc cancels.", false, feedback);
       render();
     });
   }
@@ -1942,7 +1942,9 @@ function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
         recording = null;
         status(instructions, false, feedback);
         render();
-      } else if (validShortcut(combo) && !/^(Control|Alt|Shift|Meta)(Left|Right)$/.test(code)) {
+      } else if ((ctrlKey || altKey || metaKey)
+        && /^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|F([1-9]|1[0-2]))$/.test(code)
+        && validShortcut(combo)) {
         const searchConflict = (ctrlKey || metaKey) && !altKey
           && ((!shiftKey && code === "KeyP") || (shiftKey && code === "KeyF"));
         const worktreeConflict = altKey && !ctrlKey && !metaKey && !shiftKey && /^Digit[1-9]$/.test(code);
