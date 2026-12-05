@@ -3,45 +3,38 @@
   "phases": {
     "01a_workspace_and_core_base": {
       "status": "completed",
-      "at": "2026-12-03T07:23:05Z",
-      "source": "run",
-      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+      "at": "2026-12-05T06:46:07Z",
+      "source": "manual"
     },
     "01b_core_diff_search_terminal_editor": {
       "status": "completed",
-      "at": "2026-12-03T08:14:33Z",
-      "source": "run",
-      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+      "at": "2026-12-05T06:46:07Z",
+      "source": "manual"
     },
     "02a_security_git_viewed_infra": {
       "status": "completed",
-      "at": "2026-12-03T08:29:00Z",
-      "source": "run",
-      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+      "at": "2026-12-05T06:46:07Z",
+      "source": "manual"
     },
     "02b_search_editor_service_integration": {
       "status": "completed",
-      "at": "2026-12-03T10:44:29Z",
-      "source": "run",
-      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+      "at": "2026-12-05T06:46:07Z",
+      "source": "manual"
     },
     "03_pty_and_tauri_ipc": {
       "status": "completed",
-      "at": "2026-12-03T10:55:05Z",
-      "source": "run",
-      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+      "at": "2026-12-05T06:46:07Z",
+      "source": "manual"
     },
     "04a_ui_diff_search_and_e2e": {
       "status": "completed",
-      "at": "2026-12-03T11:05:26Z",
-      "source": "run",
-      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+      "at": "2026-12-05T06:46:07Z",
+      "source": "manual"
     },
     "04b_ui_terminal_docs_and_verify": {
       "status": "completed",
-      "at": "2026-12-03T11:18:33Z",
-      "source": "run",
-      "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+      "at": "2026-12-05T06:46:07Z",
+      "source": "manual"
     },
     "05_multi_project_core_and_infra": {
       "status": "completed",
