@@ -1,0 +1,158 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build every platform and attach the files to a
+# draft GitHub Release. Check the draft, then publish it by hand.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.100.1
+  TAURI_CLI_VERSION: 2.11.4
+  TAG: ${{ github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  draft:
+    name: draft release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the tag matches the app version
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match version $version in src-tauri/tauri.conf.json"
+            exit 1
+          fi
+          if ! grep -qx "version = \"$version\"" Cargo.toml; then
+            echo "::error::Cargo.toml workspace version is not $version"
+            exit 1
+          fi
+
+      - name: Create the draft release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; files will be replaced."
+          else
+            gh release create "$TAG" --draft --title "nod $TAG" --generate-notes --verify-tag
+          fi
+
+  windows:
+    name: build (windows x64)
+    needs: draft
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Same script as a local Windows build (downloads and checks the Tauri CLI).
+      - name: Build
+        shell: pwsh
+        run: ./build-windows.ps1
+
+      - name: Upload
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          dir=target/x86_64-pc-windows-msvc/release
+          cp "$dir/nod.exe" "nod_${version}_x64-portable.exe"
+          gh release upload "$TAG" --clobber \
+            "$dir"/bundle/nsis/*-setup.exe \
+            "nod_${version}_x64-portable.exe"
+
+  macos:
+    name: build (macos ${{ matrix.arch }})
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      # macos-latest runs on Apple Silicon, so the arm64 CLI builds both targets.
+      - name: Install the Tauri CLI
+        run: |
+          archive=cargo-tauri-aarch64-apple-darwin.zip
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$TAURI_CLI_VERSION/$archive"
+          echo "82bdcb9ae7f407882321680ae50750f11623fae22445f8b00b096e10f815d604  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          unzip -o -q "$RUNNER_TEMP/$archive" cargo-tauri -d "$RUNNER_TEMP/tauri-cli"
+          echo "$RUNNER_TEMP/tauri-cli" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: cargo-tauri tauri build --ci --target ${{ matrix.target }} --bundles dmg -- --locked
+
+      - name: Upload
+        run: |
+          gh release upload "$TAG" --clobber \
+            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+
+  linux:
+    name: build (linux x64)
+    needs: draft
+    # The oldest supported runner, so the AppImage runs on older glibc too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Tauri system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config build-essential
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install the Tauri CLI
+        run: |
+          archive=cargo-tauri-x86_64-unknown-linux-gnu.tgz
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$TAURI_CLI_VERSION/$archive"
+          echo "6864602a34292aa6f2ad40ae019eebe5c1064d6c623fe20696a8a8974067e60b  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/tauri-cli"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/tauri-cli" cargo-tauri
+          echo "$RUNNER_TEMP/tauri-cli" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: cargo-tauri tauri build --ci --bundles appimage,deb -- --locked
+
+      - name: Upload
+        run: |
+          gh release upload "$TAG" --clobber \
+            target/release/bundle/appimage/*.AppImage \
+            target/release/bundle/deb/*.deb
