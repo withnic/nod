@@ -60,6 +60,12 @@
       "at": "2026-12-05T06:20:09Z",
       "source": "run",
       "run_id": "20261205T054746Z-870eb9d012e47c34"
+    },
+    "08_ui_viewer_markdown_blame_image": {
+      "status": "completed",
+      "at": "2026-12-05T06:29:38Z",
+      "source": "run",
+      "run_id": "20261205T054746Z-870eb9d012e47c34"
     }
   }
 }
