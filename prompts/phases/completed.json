@@ -48,6 +48,12 @@
       "at": "2026-12-05T05:59:53Z",
       "source": "run",
       "run_id": "20261205T054746Z-870eb9d012e47c34"
+    },
+    "06_search_filters_and_cross_project": {
+      "status": "completed",
+      "at": "2026-12-05T06:08:08Z",
+      "source": "run",
+      "run_id": "20261205T054746Z-870eb9d012e47c34"
     }
   }
 }
