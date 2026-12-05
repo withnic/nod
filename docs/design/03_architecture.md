@@ -42,7 +42,7 @@
         ▼
 [2層目: Core — crates/nod-core]  ★ clippy.toml で OS/FS/Process/Stdout を機械禁止
   crates/nod-core/src/features/
-    ├── repo/     (model.rs, port.rs, service.rs)  RepoGitPort・worktree パース・ID算出・resolve_worktree・デフォルトブランチ解決・50件フォールバック・viewed_count集計
+    ├── repo/     (model.rs, port.rs, service.rs)  RepoGitPort・worktree パース・ID算出・resolve_worktree・Project Files の worktree 判定（root_dir からの相対パス）・デフォルトブランチ解決・50件フォールバック・viewed_count集計
     ├── diff/     (model.rs, port.rs, service.rs)  DiffGitPort/WorktreeFsPort・単一ref検証・Uncommitted/Commit/Range diff組立・Untracked疑似diff・git blame パース・画像Data URI生成・バイナリ判定・切り詰め・hash・Stale Reset突合
     ├── viewed/   (model.rs, port.rs, service.rs)  Stale Reset 判定・7日 GC・Mutex による読み込み→変更→GC→保存の直列化
     ├── search/   (model.rs, port.rs, service.rs)  クエリ検証・拡張子フィルタ・言語別テストファイル判定・上限クランプ・結果整形
@@ -84,7 +84,7 @@
    * Presentation 層（`src-tauri/src/commands/` 配下および `src-tauri/src/main.rs`）のソースコードに `std::fs`、`std::process::Command`、`tokio::process::Command` が直接書かれていないこと（CLI のパス存在確認・リポジトリ検出も Infra 経由で行う）。
    * ルート `Cargo.toml` の `rust-version`（`1.77.2` 以上）、`src-tauri/Cargo.toml` のバイナリ名 `nod`（`[[bin]] name = "nod"` または `package.name = "nod"`）、および `crates/nod-core/clippy.toml` の必須禁止ルール（`std::fs`, `std::process::Command`, `std::net`, `println!`, `std::time::SystemTime::now` 等）が存在すること。
    * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（`core:window:default` のみであること）を JSON パースで検証すること。
-   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個、仕様 005 で計 24 個）がすべて登録されていること。
+   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個、仕様 005 で計 24 個、仕様 009 で計 26 個）がすべて登録されていること。
    * `ui/app.js` の `invoke("<name>"` / `invoke('<name>'` で呼ぶコマンド名がすべて登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が使われていないこと（Node.js なしで IPC 名ずれと XSS 経路を機械検出するため）。
 
 ## 3. ディレクトリ構成
@@ -111,9 +111,10 @@ nod/
 │       ├── 005_github_pull_requests.md
 │       ├── 006_cli_windows_and_version.md
 │       ├── 007_send_selection_to_terminal.md
-│       └── 008_settings_jsonc_and_data_location.md
+│       ├── 008_settings_jsonc_and_data_location.md
+│       └── 009_project_files_tree.md
 ├── prompts/
-│   └── phases/                       # 実装フェーズ（01a〜04b, 05〜15）
+│   └── phases/                       # 実装フェーズ（01a〜04b, 05〜16）
 │       ├── 01a_workspace_and_core_base.md
 │       ├── 01b_core_diff_search_terminal_editor.md
 │       ├── 02a_security_git_viewed_infra.md
@@ -131,7 +132,8 @@ nod/
 │       ├── 12_cli_open_modes_and_console.md
 │       ├── 13_multi_window_and_restore.md
 │       ├── 14_settings_jsonc_and_data_location.md
-│       └── 15_send_selection_to_terminal.md
+│       ├── 15_send_selection_to_terminal.md
+│       └── 16_project_files_tree.md
 ├── ui/                               # Tauri frontendDist（ビルド不要）
 │   ├── index.html                    # 3ペイン構成（Worktree/File一覧・Diff/Fileビューア・統合ターミナル）
 │   ├── app.js                        # Tauri IPC 連携・Diff/検索/軽量ターミナルUI
@@ -285,6 +287,7 @@ nod/
 * `2026-12-03`: **フロントエンドは Node.js ビルド不要の Vanilla JS + 軽量ターミナルを採用** — ビルドツールチェーンを Rust のみに限定して環境依存を最小化するため。フル TUI（`xterm.js` セルフホスト同梱等）は MVP 後の拡張余地として残す。
 * `2026-12-05`: **xterm.js と Fit Addon を配布物に同梱** — Windows ConPTY のカーソル位置問い合わせに応答し、対話 CLI の画面制御を処理する。起動前に作成した Tauri Channel で出力を受け取る。実行時の外部通信とフロントエンドのビルドは不要。
 * `2026-12-05`: **CI とリリースを GitHub Actions で回す** — `ci.yml` は PR のときだけ、Ubuntu 22.04 と Windows で `cargo fmt --all --check`（Ubuntu のみ）・clippy・test を回す。`release.yml` は `v*` タグの push で、タグとアプリのバージョンが一致するかを確かめてから GitHub Release を下書きで作り、Windows（`build-windows.ps1` をそのまま使う）・macOS（arm64 / x64 の dmg）・Linux（AppImage / deb）のビルドを添付する。公開は下書きを見てから手で行う。Tauri CLI は Node.js を使わず、バージョンを固定した公式バイナリを SHA-256 で確かめて使う。Rust のツールチェーンはバージョンを固定し、新しい clippy の lint で CI が急に落ちないようにする。main はルールセットで削除・force push を禁止し、PR と CI の成功を必須にする（管理者は飛ばせる）。
+* `2026-12-05`: **Project Files は `root_dir` の外側だけを自前で読み、worktree の中は worktree の IPC に任せる** — `.bare` 構成の一番上（全 worktree と親フォルダの `AGENTS.md` など）を見渡せるようにしつつ、worktree の中のファイルの扱い（`path_guard` の基点・Annotate・`.gitignore` の判定・外部エディタ）を二重にしないため。`list_project_tree` / `read_project_file` は worktree の中のパスを `InvalidInput` で断り、UI は worktree のフォルダを開いたら `list_worktree_tree` / `read_worktree_file` に切り替える。合わせて、選択中の worktree の中身を表示するパネルを「All Files」から「Worktree Files」（設定名 `project_files` → `worktree_files`）に改めた。
 * `2026-12-05`: **設定を `settings.jsonc` にし、データを本体と分ける** — 設定にコメントを書けるようにするため JSONC にし、Settings 画面の保存でコメントが消えないよう `jsonc-parser` の CST で変わった値だけを書き換える。WebView の `localStorage` にあったショートカットも `settings.jsonc` に集める。Windows のインストーラー版（NSIS・ユーザー単位）は本体を `%LOCALAPPDATA%\nod` に入れるため、データを `%APPDATA%\nod` に移し、VS Code・Cursor・Zed と同じく本体とデータを分けてアンインストールでもデータを残す。古い場所からは起動時に移し、本体のファイルには触れない。
 * `2026-12-05`: **選んだ行は「パス:行」だけをターミナルへ貼り付ける** — エージェントはファイルを自分で読めるので場所だけで足り、`パス:行` はどのエージェントにも通じ、xterm.js の `term.paste` がブラケットペーストを扱うので、エージェントごとの対応が要らないため。新しい IPC は足さず、既存のターミナル入力（`pty_write`）を通す。Enter は送らず、制御文字を含むパス（改行入りのファイル名など）は送らない。送り先のタブの worktree が表示中と違えば絶対パスにして知らせるだけで止めない（1 つのセッションで複数のプロジェクトを扱うのは普通の使い方のため）。
 * `2026-12-05`: **1 つの nod に複数のウィンドウを持ち、CLI の起動はシングルインスタンスで集める** — `nod [path...]` のたびに別の nod が増えるのをやめ、開いているウィンドウを前に出す（`-e`、既定）・足す（`-a`）・入れ替える（`-r`）・新しいウィンドウ（`-n`）を選べるようにするため。ウィンドウの選び方は Core の純粋関数 `plan_open` にし、ウィンドウごとのプロジェクトの一覧は `NodService` がラベルをキーに持つ（IPC は `tauri::WebviewWindow` からラベルを得るので JS の引数は変えない）。`settings.json` と `viewed` は全ウィンドウで共有し、`projects.json` は `version: 2` で開いていたウィンドウも保存する。Windows のリリースビルドは GUI サブシステムのまま、`--help` / `--version` とエラーの出力時だけ `AttachConsole(ATTACH_PARENT_PROCESS)` で呼び出し元のコンソールに書く。

@@ -193,7 +193,7 @@ pub struct AppSettings {
     pub github: GithubSettings,  // { enabled: bool }。既定 true、欠損時は既定値。UI の表示と gh を呼ぶかだけを決める
     pub shortcuts: ShortcutSettings, // { back, forward, send_to_terminal }。既定 Alt+ArrowLeft / Alt+ArrowRight / Mod+Shift+KeyL。修飾キー(Ctrl/Alt/Shift/Meta/Mod)+KeyboardEvent.code、64 文字以下。違反は既定値
     pub terminal: TerminalSettings, // { send_template: String }。既定 "{path}:{lines}{at} "。{path} なし・200 文字超・制御文字を含むときは既定値に戻す
-    pub layout: LayoutSettings,  // project_bar(top/bottom/left/right/hidden, 28..=320), docks(left/right 180..=600, top/bottom 120..=700), panels(projects/diff_files/project_files/terminal/pull_requests 各々の position/slot 1..=2/visible。pull_requests の既定は (left, 1, false)、同じ場所で複数が visible のときはこの順で先のものを残す)
+    pub layout: LayoutSettings,  // project_bar(top/bottom/left/right/hidden, 28..=320), docks(left/right 180..=600, top/bottom 120..=700), panels(projects/diff_files/worktree_files/terminal/pull_requests/project_tree 各々の position/slot 1..=2/visible。worktree_files は旧名 project_files を読み替える。pull_requests の既定は (left, 1, false)、project_tree の既定は (left, 2, false)、同じ場所で複数が visible のときはこの順で先のものを残す)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +321,9 @@ pub struct LspServerConfig {
   * `list_pull_requests(project_id: String) -> Result<PullRequestListResponse, AppError>`（`gh` がない・未ログイン・GitHub のリポジトリでない・worktree がない場合はエラーにせず `status` で返す）
   * `checkout_pull_request(project_id: String, number: u64) -> Result<PullRequestCheckoutResult, AppError>`（対応する worktree があればそれを返し、なければ取り込む）
   * `update_pull_request_worktree(worktree_id: String) -> Result<(), AppError>`（`pr/<番号>` の worktree のみ。未コミットの変更があれば `InvalidInput`、fast-forward できなければ `GitCommandFailed`）
+* **Project Files IPC**（仕様 009）:
+  * `list_project_tree(project_id: String, dir: Option<String>) -> Result<Vec<ProjectTreeEntry>, AppError>`（`root_dir` からの相対パス。worktree のフォルダには `worktree: { worktree_id, branch }` を付ける。worktree の中のパスは `InvalidInput`、`.git` / `.bare` は出さない）
+  * `read_project_file(project_id: String, path: String) -> Result<FileContentResponse, AppError>`（worktree の外のファイルを読み取り専用で読む。worktree の中のパスは `InvalidInput`。上限は `read_worktree_file` と同じ）
   * `open_github_url(url: String) -> Result<(), AppError>`（`https://github.com/` で始まり、2048 文字以下、ASCII の英数字と `-._~/?#&=%:+@!$,;` のみの URL だけを既定のブラウザで開く。それ以外は `InvalidInput`）
 * **PTY ターミナル IPC**:
   * `pty_spawn(worktree_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`session_id` 返却。同時セッション数上限 `MAX_PTY_SESSIONS = 16`）
@@ -331,7 +334,7 @@ pub struct LspServerConfig {
 
 * **PTY イベントの購読**: イベントはメイン WebView へ直接配信し、再送は行わない。購読前にシェルが出力したプロンプトなどは受信できない場合がある。
 
-* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`projectId`, `worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`, `number`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results`, `include_tests` や `AppSettings` の `project_bar`, `diff_files`, `project_files` 等）および戻り値は serde 定義どおり snake_case とする。
+* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`projectId`, `worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`, `number`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results`, `include_tests` や `AppSettings` の `project_bar`, `diff_files`, `worktree_files`, `project_tree` 等）および戻り値は serde 定義どおり snake_case とする。
 
 #### スコープ別 `target_ref` / `base_ref` の受け渡しと正規化ルール
 
