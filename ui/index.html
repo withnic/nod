@@ -58,6 +58,11 @@
         </div>
         <div id="viewer-path">Review</div>
         <div class="toolbar">
+          <button id="toggle-blame" type="button" aria-pressed="false" disabled>Annotate</button>
+          <div id="md-modes" class="segments" role="group" aria-label="Markdown view" hidden>
+            <button id="md-source" type="button" aria-pressed="true">Source</button>
+            <button id="md-preview" type="button" aria-pressed="false">Preview</button>
+          </div>
           <div id="diff-modes" class="segments" role="group" aria-label="Diff layout" hidden>
             <button id="unified" type="button" aria-pressed="true">Unified</button>
             <button id="split" type="button" aria-pressed="false">Split</button>

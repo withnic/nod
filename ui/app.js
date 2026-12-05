@@ -10,6 +10,8 @@ const state = {
   commits: null,
   tab: "changed",
   diffMode: "unified",
+  markdownMode: "source",
+  annotate: false,
   changes: [],
   selection: null,
   document: null,
@@ -430,10 +432,13 @@ function renderTree(container, entries, worktreeId, request) {
   const fragment = document.createDocumentFragment();
   for (const entry of entries) {
     if (!entry.is_dir) {
-      fragment.append(fileButton("file", entry.path, entry.name, "tree-file"));
+      const file = fileButton("file", entry.path, entry.name, "tree-file");
+      file.classList.toggle("is-ignored", entry.is_ignored === true);
+      fragment.append(file);
       continue;
     }
     const directory = element("details", null, "directory");
+    directory.classList.toggle("is-ignored", entry.is_ignored === true);
     const children = element("div");
     directory.append(element("summary", entry.name), children);
     let requested = false;
@@ -502,7 +507,8 @@ async function openFile(kind, path, search = null, record = true) {
   if (!args?.worktreeId) return;
   const request = ++state.viewRequest;
   const listRequest = state.listRequest;
-  state.selection = { kind, path, search };
+  const selection = { kind, path, search, args, blame: null, blamePending: false, blameError: null };
+  state.selection = selection;
   if (record) rememberFile({ kind, path, search, args });
   state.document = null;
   renderViewer();
@@ -513,6 +519,7 @@ async function openFile(kind, path, search = null, record = true) {
       : await invoke("read_worktree_file", { ...args, path });
     if (request !== state.viewRequest) return;
     state.document = result;
+    if (search && result.language === "markdown") state.markdownMode = "source";
     if (kind === "diff" && listRequest === state.listRequest && state.tab === "changed") {
       const index = state.changes.findIndex(file => file.path === path);
       if (index >= 0) {
@@ -525,9 +532,45 @@ async function openFile(kind, path, search = null, record = true) {
       }
     }
     renderViewer();
+    void loadBlame();
   } catch (error) {
     if (request === state.viewRequest) note($("viewer-content"), errorMessage(error));
   }
+}
+
+function canAnnotate() {
+  const result = state.document;
+  return result && !(state.selection.kind === "diff" ? result.summary.is_binary : result.is_binary);
+}
+
+async function loadBlame() {
+  const selection = state.selection;
+  if (!state.annotate || !canAnnotate() || selection.blamePending || selection.blame) return;
+  const { worktreeId, scope = "uncommitted", targetRef = null } = selection.args;
+  selection.blamePending = true;
+  selection.blameError = null;
+  try {
+    const entries = await invoke("get_file_blame", { worktreeId, path: selection.path, scope, targetRef });
+    selection.blame = new Map(entries.map(entry => [entry.line, entry]));
+  } catch (error) {
+    selection.blameError = errorMessage(error);
+  } finally {
+    selection.blamePending = false;
+    if (selection === state.selection && state.annotate) renderViewer(true);
+  }
+}
+
+function blameGutter(entry) {
+  const cell = element("span", null, "blame-gutter");
+  if (entry) {
+    cell.title = `${entry.sha}\n${entry.summary}`;
+    cell.append(
+      element("span", entry.short_sha, "blame-sha"),
+      element("span", entry.author, "blame-author"),
+      element("time", entry.authored_at.slice(0, 10)),
+    );
+  }
+  return cell;
 }
 
 const keywords = /\b(?:as|async|await|break|case|class|const|continue|def|else|enum|export|false|fn|for|from|function|if|impl|import|in|interface|let|match|mod|mut|new|null|pub|return|self|struct|switch|throw|trait|true|type|use|var|while)\b/g;
@@ -566,7 +609,7 @@ function gutter(number) {
   return element("span", number, "line-number");
 }
 
-function renderPatch(grid, patch, split) {
+function renderPatch(grid, patch, split, blame) {
   let oldLine = 0;
   let newLine = 0;
   let oldRemaining = 0;
@@ -575,15 +618,16 @@ function renderPatch(grid, patch, split) {
   const additions = [];
   const notes = [];
   if (split) {
-    grid.append(element("span", "Before", "split-heading"), element("span", "After", "split-heading"));
+    grid.append(element("span", "Before", "split-heading"), element("span", "After", "split-heading split-after"));
   }
-  function splitCell(entry, style) {
+  function splitCell(entry, style, after = false) {
+    if (after && blame) grid.append(blameGutter(blame.get(entry?.number)));
     grid.append(gutter(entry?.number), code(entry?.text ?? "", entry ? style : ""));
   }
   function flushSplit() {
     for (let index = 0; index < Math.max(deletions.length, additions.length); index++) {
       splitCell(deletions[index], "remove");
-      splitCell(additions[index], "add");
+      splitCell(additions[index], "add", true);
     }
     for (const note of notes) grid.append(element("span", note, "code-meta"));
     deletions.length = 0;
@@ -604,6 +648,7 @@ function renderPatch(grid, patch, split) {
       if (after !== null) newRemaining--;
       const text = line.slice(1);
       if (!split) {
+        if (blame) grid.append(blameGutter(blame.get(after)));
         grid.append(gutter(before), gutter(after), code(line, prefix === "+" ? "add" : prefix === "-" ? "remove" : ""));
       } else if (prefix === "-") {
         deletions.push({ number: before, text });
@@ -612,7 +657,7 @@ function renderPatch(grid, patch, split) {
       } else {
         flushSplit();
         splitCell({ number: before, text }, "");
-        splitCell({ number: after, text }, "");
+        splitCell({ number: after, text }, "", true);
       }
       continue;
     }
@@ -627,12 +672,249 @@ function renderPatch(grid, patch, split) {
   if (split) flushSplit();
 }
 
-function renderViewer() {
+const mdHeading = /^ {0,3}(#{1,6})[ \t]+(.*)$/;
+const mdQuote = /^ {0,3}>[ \t]?/;
+const mdList = /^ {0,3}([-+*]|\d+[.)])[ \t]+/;
+const mdRule = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const mdFence = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+function closesFence(line, fence) {
+  const marker = mdFence.exec(line);
+  return marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim();
+}
+
+function* markdownInline(text) {
+  const pattern = /\\(?<escaped>[\\`*_[\]~])|(?<!`)(?<ticks>`+)(?!`)(?<literal>.+?)\k<ticks>(?!`)|\[(?<label>[^[\]]+)\]\((?<url>(?:[^()\s]|\([^()\s]*\))+)\)|(?<double>\*\*|__|~~)(?=\S)(?<emphasis>.*?\S)\k<double>|(?<single>\*|_)(?=\S)(?<italic>.*?\S)\k<single>/g;
+  let offset = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (offset < match.index) yield { raw: text.slice(offset, match.index) };
+    const raw = match[0];
+    const { escaped, ticks, literal, label, url, double, emphasis, italic } = match.groups;
+    if (escaped) yield { raw, text: escaped };
+    else if (ticks) yield { kind: "code", raw, text: literal };
+    else if (label) yield { kind: "link", raw, text: label, url };
+    else if (double) yield { kind: double === "~~" ? "strike" : "bold", raw, text: emphasis };
+    else yield { kind: "italic", raw, text: italic };
+    offset = match.index + raw.length;
+  }
+  if (offset < text.length) yield { raw: text.slice(offset) };
+}
+
+function appendMarkdownInline(node, text) {
+  const tags = { bold: "strong", italic: "em", strike: "del" };
+  for (const token of markdownInline(text)) {
+    if (token.kind === "link" && /^https?:\/\//i.test(token.url)) {
+      let url;
+      try {
+        url = new URL(token.url);
+      } catch {
+        // Leave malformed addresses as source text.
+      }
+      if (url && ["http:", "https:"].includes(url.protocol)) {
+        const link = element("a", token.text);
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        node.append(link);
+        continue;
+      }
+    }
+    if (token.kind === "code") node.append(element("code", token.text));
+    else if (tags[token.kind]) {
+      const inline = element(tags[token.kind]);
+      appendMarkdownInline(inline, token.text);
+      node.append(inline);
+    } else node.append(element("span", token.kind === "link" ? token.raw : token.text ?? token.raw));
+  }
+}
+
+function* markdownSource(source) {
+  let fence = null;
+  for (const text of source) {
+    const opening = !fence && mdFence.exec(text);
+    if (opening || (fence && closesFence(text, fence))) {
+      fence = opening ? opening[1] : null;
+      yield [{ raw: text, kind: "fence" }];
+    } else if (fence) {
+      yield [{ raw: text, kind: "block-code" }];
+    } else {
+      const heading = mdHeading.exec(text);
+      const quote = mdQuote.exec(text);
+      const kind = heading ? "heading" : quote ? "quote" : "list";
+      const prefix = heading ? heading[0].slice(0, heading[0].length - heading[2].length)
+        : quote?.[0] ?? mdList.exec(text)?.[0] ?? "";
+      yield [
+        ...(prefix ? [{ raw: prefix, kind }] : []),
+        ...markdownInline(text.slice(prefix.length)),
+      ];
+    }
+  }
+}
+
+function appendMarkdownSource(cell, syntax, ranges) {
+  if (syntax[0]?.kind === "heading") cell.classList.add("md-heading");
+  if (syntax[0]?.kind === "block-code") cell.classList.add("md-block-code");
+  let offset = 0;
+  for (const { raw, kind } of syntax) {
+    const token = element("span", null, kind ? "md-" + kind : "");
+    const end = offset + raw.length;
+    const matches = ranges.filter(([start, stop]) => start < end && stop > offset)
+      .map(([start, stop]) => [Math.max(0, start - offset), Math.min(raw.length, stop - offset)]);
+    if (matches.length) appendSearchHighlights(token, raw, matches);
+    else token.textContent = raw;
+    cell.append(token);
+    offset = end;
+  }
+}
+
+function tableCells(line) {
+  return line.trim().replace(/^\||(?<!\\)\|$/g, "").split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, "|"));
+}
+
+function markdownTableHeader(source, start) {
+  if (!source[start].includes("|")) return null;
+  const header = tableCells(source[start]);
+  const alignments = tableCells(source[start + 1] ?? "");
+  return header.length === alignments.length && alignments.every(cell => /^:?-+:?$/.test(cell))
+    ? { header, alignments } : null;
+}
+
+function markdownTable(source, start, { header, alignments }) {
+  const table = element("table");
+  const head = element("thead");
+  const body = element("tbody");
+  table.append(head, body);
+  function appendRow(parent, cells, tag) {
+    const row = element("tr");
+    alignments.forEach((alignment, index) => {
+      const cell = element(tag);
+      cell.style.textAlign = alignment.endsWith(":")
+        ? (alignment.startsWith(":") ? "center" : "right") : "left";
+      appendMarkdownInline(cell, cells[index] ?? "");
+      row.append(cell);
+    });
+    parent.append(row);
+  }
+  appendRow(head, header, "th");
+  let end = start + 2;
+  while (source[end]?.includes("|")) appendRow(body, tableCells(source[end++]), "td");
+  return { table, end };
+}
+
+function renderMarkdown(source, blame) {
+  const article = element("article", null, "markdown-preview");
+  const startsBlock = text => mdHeading.test(text) || mdQuote.test(text) ||
+    mdList.test(text) || mdRule.test(text) || mdFence.test(text);
+  for (let index = 0; index < source.length;) {
+    const start = index;
+    const text = source[index++];
+    const heading = mdHeading.exec(text);
+    const fence = mdFence.exec(text);
+    const list = mdList.exec(text);
+    let block;
+    if (!text.trim()) {
+      if (!blame) continue;
+      block = element("div");
+    } else if (heading) {
+      block = element("h" + heading[1].length);
+      appendMarkdownInline(block, heading[2].replace(/[ \t]+#+[ \t]*$/, ""));
+    } else if (fence) {
+      const bodyStart = index;
+      while (index < source.length && !closesFence(source[index], fence[1])) index++;
+      block = element("pre");
+      block.append(element("code", source.slice(bodyStart, index).join("\n")));
+      if (index < source.length) index++;
+    } else if (mdRule.test(text)) {
+      block = element("hr");
+    } else if (mdQuote.test(text)) {
+      block = element("blockquote");
+      do {
+        const line = element("p");
+        appendMarkdownInline(line, source[index - 1].replace(mdQuote, ""));
+        block.append(line);
+        if (!mdQuote.test(source[index] ?? "")) break;
+        index++;
+      } while (index <= source.length);
+    } else if (list) {
+      const ordered = /^\d/.test(list[1]);
+      block = element(ordered ? "ol" : "ul");
+      if (ordered) block.start = Number.parseInt(list[1], 10);
+      let marker = list;
+      do {
+        const item = element("li");
+        appendMarkdownInline(item, source[index - 1].slice(marker[0].length));
+        block.append(item);
+        marker = mdList.exec(source[index] ?? "");
+        if (!marker || /^\d/.test(marker[1]) !== ordered || mdRule.test(source[index])) break;
+        index++;
+      } while (marker);
+    } else {
+      const header = markdownTableHeader(source, start);
+      if (header) {
+        const table = markdownTable(source, start, header);
+        block = table.table;
+        index = table.end;
+      } else {
+        while (source[index]?.trim() && !startsBlock(source[index]) && !markdownTableHeader(source, index)) index++;
+        block = element("p");
+        appendMarkdownInline(block, source.slice(start, index).join(" "));
+      }
+    }
+    if (blame) {
+      const row = element("div", null, "markdown-annotated");
+      const gutter = element("div", null, "markdown-blame");
+      for (let line = start + 1; line <= index; line++) gutter.append(blameGutter(blame.get(line)));
+      row.append(gutter, block);
+      article.append(row);
+    } else article.append(block);
+  }
+  return article;
+}
+
+function renderImage(result, path) {
+  const preview = element("figure", null, "image-preview");
+  const image = element("img");
+  image.alt = path.split("/").at(-1);
+  const toggle = button(null, () => {
+    const actual = toggle.classList.toggle("actual-size");
+    toggle.setAttribute("aria-pressed", String(actual));
+  }, "image-zoom");
+  toggle.setAttribute("aria-label", "Show image at actual size");
+  toggle.setAttribute("aria-pressed", "false");
+  toggle.disabled = true;
+  toggle.append(image);
+  const size = result.size_bytes >= 1024
+    ? (result.size_bytes >= 1024 ** 2
+      ? (result.size_bytes / 1024 ** 2).toFixed(1) + " MiB"
+      : (result.size_bytes / 1024).toFixed(1) + " KiB")
+    : result.size_bytes + " B";
+  const caption = element("figcaption", size);
+  image.addEventListener("load", () => {
+    caption.textContent = image.naturalWidth + " × " + image.naturalHeight + " · " + size;
+    toggle.disabled = false;
+  });
+  image.addEventListener("error", () => {
+    caption.textContent = "Image could not be decoded · " + size;
+  });
+  image.src = result.image_data_url;
+  preview.append(toggle, caption);
+  return preview;
+}
+
+function renderViewer(keepScroll = false) {
   const selection = state.selection;
   const result = state.document;
   const content = $("viewer-content");
   const isDiff = selection?.kind === "diff";
   const split = isDiff && state.diffMode === "split";
+  const markdown = !isDiff && result?.language === "markdown" && !result.is_binary;
+  const preview = markdown && state.markdownMode === "preview";
+  const annotate = $("toggle-blame");
+  annotate.disabled = !canAnnotate();
+  annotate.setAttribute("aria-pressed", String(state.annotate));
+  $("md-modes").hidden = !markdown;
+  $("md-source").setAttribute("aria-pressed", String(!preview));
+  $("md-preview").setAttribute("aria-pressed", String(preview));
   $("viewer-path").textContent = selection?.path ?? "Review";
   $("viewer-path").title = selection?.path ?? "";
   $("open-editor").disabled = !selection || !result;
@@ -643,6 +925,17 @@ function renderViewer() {
   warning.hidden = true;
   if (!result) {
     note(content, selection ? "Loading preview…" : "Select a file to review.");
+    return;
+  }
+  if (!isDiff && result.image_data_url) {
+    content.replaceChildren(renderImage(result, selection.path));
+    content.scrollTo(0, 0);
+    return;
+  }
+  if (!isDiff && result.truncated && /\.(?:jpe?g|png|gif|webp)$/i.test(selection.path)) {
+    warning.textContent = "Image preview omitted · file exceeds the 5 MiB limit.";
+    warning.hidden = false;
+    content.replaceChildren();
     return;
   }
   if (isDiff ? result.summary.is_binary : result.is_binary) {
@@ -669,26 +962,44 @@ function renderViewer() {
     warning.hidden = false;
   }
 
+  if (state.annotate && selection.blameError) {
+    const message = "Annotate unavailable · " + selection.blameError;
+    warning.textContent = warning.hidden ? message : warning.textContent + " / " + message;
+    warning.hidden = false;
+  }
+
+  const blame = state.annotate ? selection.blame ?? new Map() : null;
+  const scroll = keepScroll ? [content.scrollLeft, content.scrollTop] : [0, 0];
+  if (preview) {
+    content.replaceChildren(renderMarkdown(lines(result.content.replace(/\r\n/g, "\n")), blame));
+    content.scrollTo(...scroll);
+    return;
+  }
   const grid = element("div", null, `code-grid ${isDiff ? state.diffMode : "file"}`);
+  grid.classList.toggle("annotated", Boolean(blame));
   let matchLine;
   if (isDiff) {
-    renderPatch(grid, patch, split);
+    renderPatch(grid, patch, split, blame);
   } else {
-    lines(result.content).forEach((text, index) => {
+    const source = lines(markdown ? result.content.replace(/\r\n/g, "\n") : result.content);
+    const tokens = markdown ? markdownSource(source) : null;
+    source.forEach((text, index) => {
       const number = index + 1;
       const matched = number === selection.search?.line;
       const ranges = matched && text.startsWith(selection.search.snippet)
         ? selection.search.ranges : [];
-      const cell = code(ranges.length ? "" : text, matched ? "match-line" : "", result.language !== "text");
-      if (ranges.length) appendSearchHighlights(cell, text, ranges);
+      const syntax = tokens?.next().value;
+      const cell = code(ranges.length || syntax ? "" : text, matched ? "match-line" : "", result.language !== "text");
+      if (syntax) appendMarkdownSource(cell, syntax, ranges);
+      else if (ranges.length) appendSearchHighlights(cell, text, ranges);
+      if (blame) grid.append(blameGutter(blame.get(number)));
       grid.append(gutter(number), cell);
       if (matched) matchLine = cell;
     });
   }
   content.replaceChildren(grid);
-  content.scrollTop = 0;
-  content.scrollLeft = 0;
-  matchLine?.scrollIntoView({ block: "center", inline: "nearest" });
+  content.scrollTo(...scroll);
+  if (!keepScroll) matchLine?.scrollIntoView({ block: "center", inline: "nearest" });
 }
 
 async function openEditor() {
@@ -1177,6 +1488,17 @@ function setup() {
     $(mode).addEventListener("click", () => {
       state.diffMode = mode;
       if (state.document) renderViewer();
+    });
+  }
+  $("toggle-blame").addEventListener("click", () => {
+    state.annotate = !state.annotate;
+    renderViewer(true);
+    void loadBlame();
+  });
+  for (const mode of ["source", "preview"]) {
+    $("md-" + mode).addEventListener("click", () => {
+      state.markdownMode = mode;
+      renderViewer();
     });
   }
   $("open-editor").addEventListener("click", openEditor);

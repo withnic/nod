@@ -253,6 +253,8 @@ nod/
 
 ## 6. 設計判断・ハマりどころメモ（ADR）
 
+* **Annotate のキャッシュは開いているファイルとスコープに紐付ける** — Diff レイアウトや Markdown 表示を切り替えても取得中・取得済みの blame を再利用する。ファイルを開き直すと内容と対応する blame を取得し、別の選択に切り替わった後の応答ではビューアを再描画しない。Markdown プレビューでは各ブロックの左に元のソース行の blame を並べる。
+
 * `2026-12-03`: **Cargo workspace（`crates/nod-core` + `src-tauri`）を採用** — `04_architecture_rules.md` §5-B に従い、Core 層への OS / FS / UI 依存混入を `Cargo.toml` と `clippy.toml` でコンパイル・Lint 時に確実に防止するため。
 * `2026-12-03`: **フロントエンドは Node.js ビルド不要の Vanilla JS + 軽量ターミナルを採用** — ビルドツールチェーンを Rust のみに限定して環境依存を最小化するため。フル TUI（`xterm.js` セルフホスト同梱等）は MVP 後の拡張余地として残す。
 * `2026-12-05`: **xterm.js と Fit Addon を配布物に同梱** — Windows ConPTY のカーソル位置問い合わせに応答し、対話 CLI の画面制御を処理する。起動前に作成した Tauri Channel で出力を受け取る。実行時の外部通信とフロントエンドのビルドは不要。
