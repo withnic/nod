@@ -65,6 +65,12 @@
       "at": "2026-12-05T06:42:43Z",
       "source": "run",
       "run_id": "20261205T054746Z-870eb9d012e47c34"
+    },
+    "10_github_pr_core_infra_ipc": {
+      "status": "completed",
+      "at": "2026-12-05T14:55:48Z",
+      "source": "run",
+      "run_id": "20261205T143900Z-5cb594c277a098ae"
     }
   }
 }
