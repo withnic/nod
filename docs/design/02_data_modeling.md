@@ -426,6 +426,10 @@ pub struct PullRequestCheckoutResult { pub worktree_id: String, pub created: boo
    * `git merge-base <merge_base_ref> HEAD` が解決でき、かつ `merge_base != HEAD` の場合は `git log --reverse <merge_base>..HEAD` で分岐点直後から `HEAD` へ向かう**古い順（昇順）**に返す。
    * `merge-base` が未解決の場合、またはデフォルトブランチ上の worktree 等で `merge_base == HEAD`（`<merge_base>..HEAD` が空）の場合は、直近 50 件フォールバック（`git log -n 50 --reverse HEAD`、同じく**古い順（昇順）**）を返す。
 
+3. **PR 選択時の差分スコープ**:
+   * 選択先の `WorktreeInfo.base_commit_sha` と `WorktreeInfo.head_sha` がそろっていれば、その 2 点で範囲差分を表示する。GitHub 上の PR の head は手元に未取得の場合がある。
+   * どちらかが空ならスコープ種別を維持する。選択済みの worktree を再選択するときだけ現在の ref を保持し、別の worktree に切り替えるときは選択先のコミット一覧から ref を選ぶ。
+
 ### 4.3 PTY セッション状態遷移
 
 | 状態 | 条件 | 期待される挙動 |

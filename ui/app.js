@@ -362,20 +362,22 @@ async function refreshAfterPullRequestChange(projectId, updatedWorktreeId = null
 function selectPullRequest(projectId, pr) {
   const cache = pullRequestState(projectId);
   if (!state.githubEnabled || projectId !== state.project?.id || cache.operations.has(String(pr.number))) return;
-  const select = (id, imported = false) => {
+  const select = id => {
     const worktree = state.worktrees.find(tree => tree.id === id);
     if (!worktree) throw new Error("The worktree is unavailable. Refresh pull requests and try again.");
-    const scope = worktree.base_commit_sha ? {
+    const hasRange = Boolean(worktree.base_commit_sha && worktree.head_sha);
+    const sameWorktree = worktree.id === state.worktree?.id;
+    const scope = hasRange ? {
       scope: "range",
       baseRef: worktree.base_commit_sha,
-      targetRef: imported ? worktree.head_sha : pr.head_sha || worktree.head_sha,
+      targetRef: worktree.head_sha,
     } : {
       scope: $("scope").value,
-      baseRef: $("base-ref").value,
-      targetRef: $("target-ref").value,
+      baseRef: sameWorktree ? $("base-ref").value : "",
+      targetRef: sameWorktree ? $("target-ref").value : "",
     };
     cache.actionError = "";
-    selectWorktree(id, scope, projectId, Boolean(worktree.base_commit_sha));
+    selectWorktree(id, scope, projectId, hasRange);
     renderPullRequests();
   };
   if (pr.local_worktree_id) {
@@ -390,7 +392,7 @@ function selectPullRequest(projectId, pr) {
   return runPullRequestOperation(projectId, pr.number, "Importing…", async () => {
     const result = await invoke("checkout_pull_request", { projectId, number: pr.number });
     await refreshAfterPullRequestChange(projectId);
-    if (state.githubEnabled && state.worktreeNavigation === navigation) select(result.worktree_id, result.created);
+    if (state.githubEnabled && state.worktreeNavigation === navigation) select(result.worktree_id);
   });
 }
 

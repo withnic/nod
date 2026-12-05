@@ -253,9 +253,13 @@ filters and an **Include test files** checkbox.
    corresponding Worktrees badges and tooltips. Switch between projects, then
    move Pull Requests to another dock and slot in Settings and reopen it.
 2. Use Tab and Enter or Space on a PR title with a local worktree. Check that
-   nod selects it and shows the PR range. Select a PR without a worktree and
-   check the progress indicator, the `pr/<number>` branch, and the new selection
-   and diff. Check the expected paths in both a `.bare` and a regular repo.
+   nod selects it and shows the range up to the local HEAD, including when the
+   remote PR has commits you have yet to fetch. From Commit or Range, select a
+   PR whose worktree has no merge-base. Check that nod keeps the scope and uses
+   that worktree's commits, and that reselecting it keeps its chosen refs.
+   Select a PR without a worktree and check the progress indicator, the
+   `pr/<number>` branch, and the new selection and diff. Check the expected
+   paths in both a `.bare` and a regular repo.
    Try a fork PR whose head branch name matches an unrelated local branch and
    check that nod imports it into its own worktree.
 3. With a test PR whose remote head has advanced by a fast-forward, use Update
