@@ -663,6 +663,77 @@ fn workspace_restores_saved_order_and_skips_unavailable_repositories() {
 }
 
 #[test]
+fn workspace_restores_and_saves_only_the_first_window() {
+    use nod_core::features::repo::port::ProjectsStore;
+    use nod_core::features::repo::projects::{ProjectEntry, ProjectsState, WindowEntry};
+    use nod_lib::infra::projects_repo::ProjectsRepo;
+
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let third = GitFixture::new();
+    let first_path = first.init(false);
+    let a = normalize_path(&first_path).unwrap();
+    let b = normalize_path(&second.init(false)).unwrap();
+    let other = normalize_path(&third.init(false)).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let missing = format!("{}/missing", normalize_path(state.path()).unwrap());
+    let store = ProjectsRepo::with_base_dir(state.path());
+    let mut saved = ProjectsState::default();
+    saved.prepend([&other, &a, &b, &missing].map(|root| ProjectEntry {
+        root_dir: root.clone(),
+    }));
+    saved.windows = vec![
+        WindowEntry {
+            projects: vec![missing.clone(), a.clone(), b.clone()],
+            active: Some(b.clone()),
+        },
+        WindowEntry {
+            projects: vec![other.clone()],
+            active: Some(other),
+        },
+    ];
+    store.save(&saved).unwrap();
+    let reopened = start_workspace(state.path(), &[], [Some(first_path.clone())]).unwrap();
+    assert_eq!(reopened.repository_root(), Some(b.clone()));
+    let workspace = reopened.get_workspace_context().unwrap();
+    assert_eq!(
+        workspace
+            .projects
+            .iter()
+            .map(|project| &project.repo.root_dir)
+            .collect::<Vec<_>>(),
+        [&a, &b]
+    );
+    reopened.add_project_via_dialog().unwrap().unwrap();
+    reopened.save_window().unwrap();
+    saved.windows[0].active = Some(a.clone());
+    assert_eq!(store.load().unwrap(), saved);
+    assert_eq!(
+        start_workspace(state.path(), &[], [])
+            .unwrap()
+            .repository_root(),
+        Some(a.clone())
+    );
+
+    saved.windows[0].active = Some(missing.clone());
+    store.save(&saved).unwrap();
+    let fallback = start_workspace(state.path(), &[], []).unwrap();
+    assert_eq!(fallback.repository_root(), Some(a.clone()));
+    fallback.save_window().unwrap();
+    assert_eq!(
+        store.load().unwrap().windows[0].projects,
+        saved.windows[0].projects
+    );
+
+    saved.windows[0].projects = vec![missing.clone()];
+    store.save(&saved).unwrap();
+    let fallback = start_workspace(state.path(), &[first_path], []).unwrap();
+    assert_eq!(fallback.repository_root(), Some(a.clone()));
+    assert_eq!(fallback.get_workspace_context().unwrap().projects.len(), 1);
+    assert_eq!(store.load().unwrap().windows[0].projects, [a, missing]);
+}
+
+#[test]
 fn invalid_explicit_path_does_not_touch_the_registry() {
     let fixture = GitFixture::new();
     let valid = fixture.init(false);

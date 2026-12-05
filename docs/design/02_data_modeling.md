@@ -294,14 +294,14 @@ pub struct LspServerConfig {
 ### 2.4 追加のローカル設定・プロジェクト永続化ファイル
 
 * **登録済みプロジェクト一覧とウィンドウ**: `<data_dir>/nod/projects.json`（`version: 2`, `projects: [{ "root_dir": "<正規化パス>" }]`, `windows: [{ "projects": ["<root_dir>", ...], "active": "<root_dir>" }]`。アトミック書き込み・破損時 `.bak` 退避復旧）。`version: 1` は `projects` 全体を 1 つのウィンドウとして読む。`windows` は終了時に開いていたウィンドウで、最後以外のウィンドウを閉じたときはそのウィンドウを外す。詳細は `docs/specs/006_cli_windows_and_version.md` §3.6。
-  * 新規登録は入力順を保って先頭に追加する。アクティブ ID は起動時に選び、セッション内で保持する。
+  * 新規登録は入力順を保って先頭に追加する。起動時は保存した `active` を選び、利用できない場合は開けた先頭のプロジェクトを選ぶ。終了時はその時点の選択を `active` に保存する。
   * 起動時に利用できない登録先は保存一覧に保持して、そのセッションのワークスペースから除外する。
 * **本体設定**: `<config_dir>/nod/settings.jsonc`（`AppSettings`。コメントと末尾のカンマを書ける JSONC。未存在時は説明コメント付きのひな形で生成、欠損フィールドはデフォルト補完、数値は許可範囲へクランプ、構文エラー時は `settings.jsonc.bak-<時刻>` に退避して作り直す。Settings / Shortcuts 画面の保存は変わった値だけを書き換え、コメント・並び・未知の項目を残す）。
 * **置き場所**: `<config_dir>` は `dirs::config_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_CONFIG_HOME` または `~/.config`）、`<data_dir>` は `dirs::data_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_DATA_HOME` または `~/.local/share`）。Windows のインストーラーが本体を入れる `%LOCALAPPDATA%\nod` とは分ける。古い場所（`dirs::data_local_dir()/nod`）からの移行は `docs/specs/008_settings_jsonc_and_data_location.md` §3.5。
 
 ### 2.5 Tauri IPC コマンド & イベント仕様
 
-* `get_repo_context() -> Result<RepoContext, AppError>`（互換維持：アクティブプロジェクトの `RepoContext` を返す）
+* `get_repo_context(project_id?: String) -> Result<RepoContext, AppError>`（既定はアクティブプロジェクトの `RepoContext` を返す。画面でプロジェクトを切り替えたときは、現在のウィンドウで開いている ID を指定して選択を更新する）
 * `get_workspace_context() -> Result<WorkspaceContext, AppError>`（登録済み全プロジェクトと各 worktree の `dirty_count`・`viewed_count` を返す。WebView から任意パス文字列は受け取らない）
 * `add_project_via_dialog() -> Result<Option<ProjectContext>, AppError>`（OS ネイティブフォルダ選択ダイアログ経由でプロジェクトを追加・永続化。キャンセル時は `None`）
 * `remove_project(project_id: String) -> Result<(), AppError>`（登録済みプロジェクトを取り外して永続化）

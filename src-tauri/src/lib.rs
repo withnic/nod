@@ -86,7 +86,13 @@ pub fn run(service: NodService) -> Result<(), tauri::Error> {
             .build(tauri::generate_context!())?
             .run_return(move |app, event| match event {
                 RunEvent::Ready => runtime_ready.set(true),
-                RunEvent::Exit => app.state::<Arc<AppState>>().shutdown(),
+                RunEvent::Exit => {
+                    let state = app.state::<Arc<AppState>>();
+                    if let Err(err) = state.service().save_window() {
+                        eprintln!("nod: could not save window: {err}");
+                    }
+                    state.shutdown();
+                }
                 RunEvent::WindowEvent {
                     label,
                     event: WindowEvent::Destroyed,

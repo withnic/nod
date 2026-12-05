@@ -25,7 +25,11 @@ pub(super) async fn call_service<T: Send + 'static>(
 #[tauri::command]
 pub(crate) async fn get_repo_context(
     service: State<'_, Arc<AppState>>,
+    project_id: Option<String>,
 ) -> Result<RepoContext, AppError> {
+    if let Some(project_id) = project_id {
+        service.service().select_project(project_id)?;
+    }
     call_service(service, NodService::get_repo_context).await
 }
 

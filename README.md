@@ -103,11 +103,20 @@ cargo run -p nod -- /path/to/repository
 ```
 
 On Windows, use `.\target\release\nod.exe C:\path\to\repository`.
-Omit the path to use the current directory. Both a regular Git repository
-and a `.bare` layout with linked worktrees are supported. Use `--help` or
+With no options or paths, nod restores the saved window, then tries the current
+directory if no saved project is available. `-e`, `-a`, `-r`, and `-n` accept the
+current directory when no path is given. In Phase 12, all four options open
+projects in a single window. Both a regular Git repository and a `.bare` layout
+with linked worktrees are supported. Use `--help` or
 `--version` for CLI information. Exit codes are `0` for success, `1` for
 an invalid argument or repository target, and `2` for a startup or environment
 error.
+
+On Windows, the release executable attaches to the calling console for CLI
+output. PowerShell and cmd can return to the prompt before a GUI executable
+finishes. To wait for the output in PowerShell, use `nod --version | Out-String`
+or `Start-Process nod -ArgumentList '--version' -Wait -NoNewWindow`. In cmd,
+use `start "" /wait nod --version`.
 
 ## GitHub Pull Requests
 
@@ -180,15 +189,15 @@ another branch or your local tracking ref is stale.
    the following commands in PowerShell.
 
    ```powershell
-   (Start-Process .\target\release\nod.exe -ArgumentList '--help' -Wait -PassThru).ExitCode
-   (Start-Process .\target\release\nod.exe -ArgumentList '--unknown' -Wait -PassThru).ExitCode
+   (Start-Process .\target\release\nod.exe -ArgumentList '--version' -Wait -NoNewWindow -PassThru).ExitCode
+   (Start-Process .\target\release\nod.exe -ArgumentList '--help' -Wait -NoNewWindow -PassThru).ExitCode
+   (Start-Process .\target\release\nod.exe -ArgumentList '--unknown' -Wait -NoNewWindow -PassThru).ExitCode
    ```
 
-   Verify exit codes `0` and `1`. In the release build, the Windows GUI
-   subsystem does not attach a console, so help on stdout and diagnostics
-   on stderr may be absent in the calling terminal. Compare with
-   `cargo run -p nod -- --help` and `cargo run -p nod -- --unknown` to check
-   stdout and stderr with a debug build.
+   Verify that the calling console displays the version, help, and argument
+   error, and that the exit codes are `0`, `0`, and `1`. Repeat in cmd with
+   `start "" /wait nod ...`, then check that launching from Explorer or the
+   Start menu opens the app without a console window.
 
 ### Phase 09 review features
 

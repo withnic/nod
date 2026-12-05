@@ -159,54 +159,60 @@ impl NodService {
         folder_picker: Arc<dyn FolderPicker>,
     ) -> Result<Self, AppError> {
         // Loading can move a corrupt file aside, so detect explicit paths first.
-        let locations = if paths.is_empty() {
-            match detect_repo(Path::new(".")) {
-                Ok(location) => vec![location],
-                Err(AppError::NotFound(_)) => Vec::new(),
-                Err(err) => return Err(err),
-            }
-        } else {
-            paths
-                .iter()
-                .map(|path| detect_repo(path))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let preferred = locations
-            .first()
-            .map(|location| project_id_for(&location.root_dir));
+        let locations = paths
+            .iter()
+            .map(|path| detect_repo(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let preferred = locations.first().map(|location| location.root_dir.clone());
         let mut saved = projects_store.load()?;
-        let original_len = saved.projects.len();
+        let original = saved.clone();
         saved.deduplicate();
-        let deduplicated = saved.projects.len() != original_len;
-        let added = saved.prepend(locations.iter().map(|location| ProjectEntry {
+        saved.prepend(locations.iter().map(|location| ProjectEntry {
             root_dir: location.root_dir.clone(),
         }));
-        let projects: Vec<_> = saved
+        let window = saved.first_window_mut();
+        window.prepend(locations.iter().map(|location| location.root_dir.clone()));
+        let mut available: Vec<_> = window
             .projects
             .iter()
-            .filter_map(|entry| {
-                let location = locations
+            .filter_map(|root| {
+                locations
                     .iter()
-                    .find(|location| location.root_dir == entry.root_dir)
+                    .find(|location| location.root_dir == *root)
                     .cloned()
-                    .or_else(|| match detect_repo(Path::new(&entry.root_dir)) {
-                        Ok(location) if location.root_dir == entry.root_dir => Some(location),
+                    .or_else(|| match detect_repo(Path::new(root)) {
+                        Ok(location) if location.root_dir == *root => Some(location),
                         _ => {
-                            eprintln!("nod: skipping unavailable project {}", entry.root_dir);
+                            eprintln!("nod: skipping unavailable project {root}");
                             None
                         }
-                    })?;
-                Some(Arc::new(Project::new(location, state_dir, clock.clone())))
+                    })
             })
             .collect();
-        let active_project_id =
-            preferred.or_else(|| projects.first().map(|project| project.id.clone()));
-        if active_project_id.is_none() {
-            return Err(AppError::NotFound("git repository".into()));
+        if available.is_empty() {
+            let location = detect_repo(Path::new("."))?;
+            let root = location.root_dir.clone();
+            window.prepend([root.clone()]);
+            saved.prepend([ProjectEntry { root_dir: root }]);
+            available.push(location);
         }
-        if added || deduplicated {
+        let window = saved.first_window_mut();
+        let active = preferred.or_else(|| {
+            window
+                .active
+                .clone()
+                .filter(|root| available.iter().any(|location| location.root_dir == *root))
+        });
+        let active = active.or_else(|| available.first().map(|location| location.root_dir.clone()));
+        let active_project_id = active.as_deref().map(project_id_for);
+        if saved != original {
+            saved.first_window_mut().active = active;
             projects_store.save(&saved)?;
         }
+        let projects = available
+            .into_iter()
+            .map(|location| Arc::new(Project::new(location, state_dir, clock.clone())))
+            .collect();
         Ok(Self {
             workspace: RwLock::new(Workspace {
                 saved,
@@ -240,6 +246,19 @@ impl NodService {
         self.active_project()
             .ok()?
             .map(|project| project.repo.root_dir().to_owned())
+    }
+
+    pub fn save_window(&self) -> Result<(), AppError> {
+        let workspace = self.workspace.read().map_err(workspace_lock_error)?;
+        let mut saved = self.projects_store.load()?;
+        // An independently launched process may have updated the saved window.
+        if saved.windows.first() != workspace.saved.windows.first() {
+            return Ok(());
+        }
+        saved.first_window_mut().active = workspace
+            .active_project()
+            .map(|project| project.repo.root_dir().to_owned());
+        self.projects_store.save(&saved)
     }
 
     pub fn get_workspace_context(&self) -> Result<WorkspaceContext, AppError> {
@@ -282,6 +301,19 @@ impl NodService {
         project.repo.get_repo_context()
     }
 
+    pub(crate) fn select_project(&self, project_id: String) -> Result<(), AppError> {
+        let mut workspace = self.workspace.write().map_err(workspace_lock_error)?;
+        if !workspace
+            .projects
+            .iter()
+            .any(|project| project.id == project_id)
+        {
+            return Err(AppError::NotFound(format!("project {project_id}")));
+        }
+        workspace.active_project_id = Some(project_id);
+        Ok(())
+    }
+
     pub fn add_project_via_dialog(&self) -> Result<Option<ProjectContext>, AppError> {
         self.pick_project_folder()
             .map(|path| self.register_project(&path))
@@ -303,25 +335,26 @@ impl NodService {
         } else {
             let context = project.context()?;
             let mut saved = workspace.saved.clone();
-            if saved.prepend([ProjectEntry {
+            saved.prepend([ProjectEntry {
                 root_dir: context.repo.root_dir.clone(),
-            }]) {
-                self.projects_store.save(&saved)?;
-                workspace.saved = saved;
-            }
+            }]);
+            let window = saved.first_window_mut();
+            window.prepend([context.repo.root_dir.clone()]);
+            window.active = Some(context.repo.root_dir.clone());
             // A previously unavailable project keeps its position in the saved list.
-            let index = workspace
-                .saved
+            let index = window
                 .projects
                 .iter()
-                .take_while(|entry| entry.root_dir != context.repo.root_dir)
-                .filter(|entry| {
+                .take_while(|root| **root != context.repo.root_dir)
+                .filter(|root| {
                     workspace
                         .projects
                         .iter()
-                        .any(|project| project.repo.root_dir() == entry.root_dir)
+                        .any(|project| project.repo.root_dir() == root.as_str())
                 })
                 .count();
+            self.projects_store.save(&saved)?;
+            workspace.saved = saved;
             workspace.projects.insert(index, project);
             context
         };
@@ -332,18 +365,32 @@ impl NodService {
     pub fn remove_project(&self, project_id: &str) -> Result<(), AppError> {
         let mut workspace = self.workspace.write().map_err(workspace_lock_error)?;
         let mut saved = workspace.saved.clone();
-        if !saved.remove(project_id) {
+        let window = saved.first_window_mut();
+        let before = window.projects.len();
+        window
+            .projects
+            .retain(|root| project_id_for(root) != project_id);
+        if window.projects.len() == before {
             return Err(AppError::NotFound(format!("project {project_id}")));
         }
+        let active = workspace
+            .active_project()
+            .filter(|project| project.id != project_id)
+            .or_else(|| {
+                workspace
+                    .projects
+                    .iter()
+                    .find(|project| project.id != project_id)
+            });
+        window.active = active.map(|project| project.repo.root_dir().to_owned());
+        let active_project_id = active.map(|project| project.id.clone());
+        saved.remove(project_id);
         self.projects_store.save(&saved)?;
         workspace.saved = saved;
         workspace
             .projects
             .retain(|project| project.id != project_id);
-        if workspace.active_project_id.as_deref() == Some(project_id) {
-            workspace.active_project_id =
-                workspace.projects.first().map(|project| project.id.clone());
-        }
+        workspace.active_project_id = active_project_id;
         Ok(())
     }
 

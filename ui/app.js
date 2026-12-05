@@ -519,7 +519,12 @@ function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest 
     : projectForWorktree(id);
   if (id != null && !project?.repo.worktrees.some(tree => tree.id === id)) return false;
   ++state.worktreeNavigation;
-  if (project && project !== state.project) showProject(project);
+  if (project && project !== state.project) {
+    showProject(project);
+    void invoke("get_repo_context", { projectId: project.id }).catch(error => {
+      if (state.project?.id === project.id) status(errorMessage(error), true);
+    });
+  }
   const previousId = state.worktree?.id;
   state.worktree = state.worktrees.find(tree => tree.id === id) ?? null;
   state.commits = null;

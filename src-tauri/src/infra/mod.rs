@@ -5,6 +5,7 @@
 pub mod atomic_fs;
 pub mod browser_opener;
 pub mod clock;
+pub mod console;
 pub mod editor_launcher;
 pub mod folder_picker;
 pub mod gh_runner;
