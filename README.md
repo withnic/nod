@@ -94,29 +94,61 @@ cargo test --workspace
 
 ## Run
 
-Run `nod [path...]` with the binary on `PATH`, or use either command below
-from the workspace.
+Run `nod [options] [path...]` with the binary on `PATH`. From the workspace,
+use `cargo run -p nod -- .` or `./target/release/nod .`. On Windows, use
+`.\target\release\nod.exe .`. Both regular Git repositories and `.bare`
+layouts with linked worktrees are supported.
 
-```sh
-./target/release/nod /path/to/repository
-cargo run -p nod -- /path/to/repository
-```
+| Option | What it opens | Example |
+| --- | --- | --- |
+| `-e`, `--existing` (default) | Focuses a window containing all requested repositories, or opens a new one. | `nod -e .` or `nod .` |
+| `-a`, `--add` | Adds the repositories to the last focused window and selects the first. | `nod -a ../another-repo` |
+| `-r`, `--reuse` | Replaces the last focused window's project list. | `nod -r ../another-repo` |
+| `-n`, `--new` | Opens the repositories in a new window. | `nod -n .` |
 
-On Windows, use `.\target\release\nod.exe C:\path\to\repository`.
-With no options or paths, nod restores the saved window, then tries the current
-directory if no saved project is available. `-e`, `-a`, `-r`, and `-n` accept the
-current directory when no path is given. In Phase 12, all four options open
-projects in a single window. Both a regular Git repository and a `.bare` layout
-with linked worktrees are supported. Use `--help` or
-`--version` for CLI information. Exit codes are `0` for success, `1` for
-an invalid argument or repository target, and `2` for a startup or environment
-error.
+Running `nod` with no arguments focuses the last active window when nod is
+running. On a fresh start, it restores saved windows, then tries the current
+directory if none can be restored. Windows offers a folder picker if the
+current directory is outside Git. An explicit mode without a path uses the
+current directory. A fresh launch with paths restores saved windows before
+applying the requested mode.
 
-On Windows, the release executable attaches to the calling console for CLI
-output. PowerShell and cmd can return to the prompt before a GUI executable
-finishes. To wait for the output in PowerShell, use `nod --version | Out-String`
-or `Start-Process nod -ArgumentList '--version' -Wait -NoNewWindow`. In cmd,
+Each window has its own projects, selection, and terminal tabs. Settings and
+viewed status are shared. On the next launch, nod restores the open windows
+and their selected projects. Closing a window removes it from the session
+when other windows remain. Closing the final window exits nod and preserves
+that window for the next launch.
+
+Use `--help` or `--version` for CLI information. Exit codes are `0` for
+success, `1` for an invalid argument or repository, and `2` for a startup or
+environment error. On Windows, PowerShell and cmd can return to the prompt
+before the release executable finishes writing. In PowerShell, use
+`nod --version | Out-String` or
+`Start-Process nod -ArgumentList '--version' -Wait -NoNewWindow`. In cmd,
 use `start "" /wait nod --version`.
+
+### Manual checks for CLI and windows
+
+1. Start nod in a Git repository. Run `nod .` from a second terminal in the
+   same repository and verify that the original window comes forward. Run
+   `nod ../another-repo` and verify that a new window opens. Focus a window,
+   run `nod -a ../another-repo`, and verify that the project is added and
+   selected there. Run `nod -r .` to replace that window's project list and
+   `nod -n .` to open another window. Check that each secondary nod process
+   exits promptly after forwarding.
+2. Leave two windows open with distinguishable project lists, quit the
+   application, then start `nod` with no arguments. Verify that both windows
+   reopen with their projects and selections. Close one window and then
+   close the last one. Verify that the next start restores only the last one.
+3. Open a terminal in each window and record the shell PIDs with `$PID` in
+   PowerShell or `echo $$` in a POSIX shell. Close one window and check with
+   `Get-Process -Id <PID>` or `ps -p <PID>` that its shell exited and the
+   other shell is still running.
+4. With both the installed and standalone Windows release builds, check
+   `nod --version`, `nod --help`, and `nod --unknown` in PowerShell and cmd
+   using the wait forms above. Verify that launching from Explorer or Start
+   opens the GUI without a console window.
+5. On macOS and Linux, repeat the open-mode checks and run `nod --version`.
 
 ## GitHub Pull Requests
 

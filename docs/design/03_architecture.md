@@ -248,7 +248,7 @@ nod/
     * 絶対パス（`RepoContext.root_dir`, `bare_dir`, `WorktreeInfo.path` 等）は Infra 層で `dunce::canonicalize` により Windows の `\\?\` プレフィックスを外し、区切り文字を `/` に統一し、Windows ドライブ文字（`c:/...` 等）を大文字（`C:/...`）に揃え、ルート以外の末尾 `/` を除去した文字列へ統一する。Core の `worktree_id` 計算は、この正規化済み文字列のみを入力とする。
   * **アトミック書き込み**: Windows の一時ファイルリネーム時の共有違反（`PermissionDenied` 等）に対し、短いバックオフで最大 3 回リトライする。
   * **PTY 終了・上限**: 同時セッション数上限は `MAX_PTY_SESSIONS = 16`。起動時 `cwd` は検証済み `worktree.path` に固定する（起動後の対話シェル内での `cd` はシェル仕様上の範囲として許容）。セッションクローズおよび `RunEvent::Exit` で全子プロセスを `kill` + `wait` してゾンビプロセスを残さず、セッション専用の Tauri Channel はシェル起動前に登録し、出力と終了を配信する。終了通知は 1 セッションにつき最大 1 回とする。
-    * PTY の子プロセスの状態確認と回収をセッション登録簿のロックで直列化する。読み取りは専用スレッド、書き込みはセッションごとのロックで行うため、入出力待ちの間も子プロセスを終了できる。メインウィンドウ破棄およびアプリ終了時は登録簿への新規登録を停止してから全セッションを回収する。
+    * PTY の子プロセスの状態確認と回収をセッション登録簿のロックで直列化する。読み取りは専用スレッド、書き込みはセッションごとのロックで行うため、入出力待ちの間も子プロセスを終了できる。ウィンドウ破棄時はそのラベルの新規登録を停止してから、そのウィンドウのセッションを終了・回収する。アプリ終了時は残った全セッションを回収する。
 
 ### WebView の選択状態とターミナル連携
 
@@ -303,3 +303,4 @@ nod/
 * `2026-12-03`: **`viewed` の GC と読み込み→変更→保存の直列化は Core の `ViewedService`（`std::sync::Mutex`）が担い、`ViewedStore`（Infra）は load/save と破損時 `.bak` 退避のみ** — 並行 `set_file_viewed`（`spawn_blocking` で並列実行される）の更新消失を防ぎ、GC という業務判断を Infra に置かないため。
 * `2026-12-03`: **Infra 前半（Phase 2a）の実装で確定した細部** — `GitRunner::new(git_dir)` はリポジトリ全体のコマンド（`worktree list` / `symbolic-ref` / `show-ref` / `for-each-ref`）を `.bare` / `.git` ディレクトリを cwd にして実行し、worktree 単位のコマンドは各呼び出しの `worktree_path` を cwd にする。`worktree list --porcelain` の `worktree <path>` 行は `path_guard::normalize_path`（消えた worktree は文字列正規化のみ）で書き換えてから Core へ返す。設定・環境による出力破壊を防ぐため、仕様の固定引数に加えて `diff` に `--literal-pathspecs`（`*` 等を含むファイル名を glob 扱いしない）と `--src-prefix=a/ --dst-prefix=b/`（`diff.mnemonicPrefix` 対策）、`log` に `--no-show-signature`（`log.showSignature` 対策）を付け、継承した `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_PREFIX` を外す。ref 引数の `-` 始まりは Core の検証に加えて Infra でも `AppError::InvalidInput` で拒否する（多重防御）。`show` の不在判定は失敗時のみ `cat-file -e <rev>:<path>` で確かめる（ロケール依存の stderr 文言に頼らないため）。Git の stderr は内部パスを含み得るため、エラーメッセージにはサブコマンド名と終了コードだけを載せる。`path_guard::resolve_in_worktree` は、解決後に worktree 内の `.git` / `.bare` を指すシンボリックリンクと、検証できない壊れたリンクも `PathOutOfBounds` にする。
 * `2026-12-03`: **Windows のシンボリックリンクテストはジャンクションで代替する** — 開発者モードでない Windows ではシンボリックリンク作成が `ERROR_PRIVILEGE_NOT_HELD`（1314）で失敗するため、`security_guard.rs` はディレクトリリンクを `mklink /J`（ジャンクション。`dunce::canonicalize` で同様に解決される）で作り直す。ファイルへのリンクはジャンクションで作れないので、その 1 件のみ特権がない環境では検査を省き、ディレクトリ経由の脱出で境界を検証する。
+* **シングルインスタンスの転送失敗** — `tauri-plugin-single-instance` 2.5.5 を `vendor/` に置き、Windows のウィンドウメッセージ、Linux の D-Bus、macOS の Unix ソケットで転送を確認できなかった場合に通常起動を継続できるようにした。転送先が残っていれば次の要求もその転送先に届く。macOS は Unix ソケットで双方のユーザー ID を照合する。WebView 向けのプラグイン権限は不要。

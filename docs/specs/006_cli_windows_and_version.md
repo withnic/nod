@@ -130,15 +130,15 @@
 ## 5. 受け入れ基準チェックリスト
 
 ### CLI・ウィンドウの選び方
-- [ ] `[自動テスト]` CLI の解析（4 つのオプションの長短・既定の `Existing`・オプションの重複・未知のオプション・連結した短いオプション・`--` の後の `-` 始まりのパス・`-h` / `-V` の単独のみ・パスの省略）が単体テストで検証されている。
-- [ ] `[自動テスト]` `plan_open` の各規則（`Existing` で含むウィンドウを前に出す・最後にフォーカスしたウィンドウ優先・なければ新規、`Add` の重複なし、`Reuse`、`New`、ウィンドウが 0 個のとき）が単体テストで検証されている。
-- [ ] `[自動テスト]` 2 つ目の nod の終了コード（引数エラー・リポジトリでない → 1）が単体テストで検証されている。
+- [x] `[自動テスト]` CLI の解析（4 つのオプションの長短・既定の `Existing`・オプションの重複・未知のオプション・連結した短いオプション・`--` の後の `-` 始まりのパス・`-h` / `-V` の単独のみ・パスの省略）が単体テストで検証されている。
+- [x] `[自動テスト]` `plan_open` の各規則（`Existing` で含むウィンドウを前に出す・最後にフォーカスしたウィンドウ優先・なければ新規、`Add` の重複なし、`Reuse`、`New`、ウィンドウが 0 個のとき）が単体テストで検証されている。
+- [x] `[自動テスト]` 2 つ目の nod の終了コード（引数エラー・リポジトリでない → 1）が単体テストで検証されている。
 
 ### 保存・ウィンドウごとの状態
-- [ ] `[自動テスト]` `projects.json` の `version: 2` の読み書き、`version: 1` からの読み替え、破損時の `.bak`、使えないプロジェクトを含むウィンドウ・すべて使えないウィンドウの扱いが検証されている。
-- [ ] `[自動テスト]` 2 つのウィンドウの状態で、`get_workspace_context`・`remove_project`・`project:<id>` の検索・`worktree_id` の解決が、呼んだウィンドウのプロジェクトだけを対象にすることが検証されている。
-- [ ] `[自動テスト]` ウィンドウを閉じたとき、そのウィンドウのターミナルのセッションだけが終了・回収されることが検証されている。
-- [ ] `[自動テスト]` `architecture.rs`（Capabilities の `windows` が `["main", "win-*"]`・権限が `core:window:default`・`core:event:allow-listen`・`core:event:allow-unlisten` の 3 つだけで emit 系や `core:event:default` がないこと・CSP が変わっていない・IPC の登録）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
+- [x] `[自動テスト]` `projects.json` の `version: 2` の読み書き、`version: 1` からの読み替え、破損時の `.bak`、使えないプロジェクトを含むウィンドウ・すべて使えないウィンドウの扱いが検証されている。
+- [x] `[自動テスト]` 2 つのウィンドウの状態で、`get_workspace_context`・`remove_project`・`project:<id>` の検索・`worktree_id` の解決が、呼んだウィンドウのプロジェクトだけを対象にすることが検証されている。
+- [x] `[自動テスト]` ウィンドウを閉じたとき、そのウィンドウのターミナルのセッションだけが終了・回収されることが検証されている。
+- [x] `[自動テスト]` `architecture.rs`（Capabilities の `windows` が `["main", "win-*"]`・権限が `core:window:default`・`core:event:allow-listen`・`core:event:allow-unlisten` の 3 つだけで emit 系や `core:event:default` がないこと・CSP が変わっていない・IPC の登録）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 
 ### 手動確認
 - [ ] `[手動確認]` nod を開いた状態で、`nod .`（同じリポジトリ）でそのウィンドウが前に出る。別のリポジトリでは新しいウィンドウが開く。`nod -a <別のリポジトリ>` で最後にフォーカスしたウィンドウに足されて選ばれる。`nod -r <path>` で中身が入れ替わる。`nod -n .` で新しいウィンドウが開く。2 つ目の nod はウィンドウを作らずにすぐ終わる。

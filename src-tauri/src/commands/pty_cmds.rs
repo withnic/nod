@@ -25,16 +25,19 @@ async fn call_pty<T: Send + 'static>(
 
 #[tauri::command]
 pub(crate) async fn pty_spawn(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     events: Channel<PtyEvent>,
     worktree_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<String, AppError> {
+    let label = window.label().to_owned();
     call_pty(state, move |state| {
-        let cwd = state.service().terminal_cwd(&worktree_id)?;
+        let cwd = state.service().terminal_cwd(&label, &worktree_id)?;
         let output = events.clone();
         state.pty().spawn(
+            &label,
             &cwd,
             cols,
             rows,
@@ -51,30 +54,39 @@ pub(crate) async fn pty_spawn(
 
 #[tauri::command]
 pub(crate) async fn pty_write(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_id: String,
     data: Vec<u8>,
 ) -> Result<(), AppError> {
-    call_pty(state, move |state| state.pty().write(&session_id, &data)).await
+    let label = window.label().to_owned();
+    call_pty(state, move |state| {
+        state.pty().write(&label, &session_id, &data)
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn pty_resize(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), AppError> {
+    let label = window.label().to_owned();
     call_pty(state, move |state| {
-        state.pty().resize(&session_id, cols, rows)
+        state.pty().resize(&label, &session_id, cols, rows)
     })
     .await
 }
 
 #[tauri::command]
 pub(crate) async fn pty_close(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), AppError> {
-    call_pty(state, move |state| state.pty().close(&session_id)).await
+    let label = window.label().to_owned();
+    call_pty(state, move |state| state.pty().close(&label, &session_id)).await
 }

@@ -264,8 +264,8 @@ fn search_and_tree_hide_external_symlinks_and_metadata_aliases() {
     let file_link = try_symlink_file(&outside.join("outside.txt"), &repo.join("link.txt")).unwrap();
 
     let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
-    let id = &service.get_repo_context().unwrap().worktrees[0].id;
-    let tree = service.list_worktree_tree(id, None).unwrap();
+    let id = &service.get_repo_context("main").unwrap().worktrees[0].id;
+    let tree = service.list_worktree_tree("main", id, None).unwrap();
     assert_eq!(
         tree.iter()
             .map(|entry| entry.name.as_str())
@@ -273,7 +273,7 @@ fn search_and_tree_hide_external_symlinks_and_metadata_aliases() {
         ["inside.txt"]
     );
     assert!(matches!(
-        service.list_worktree_tree(id, Some("external")),
+        service.list_worktree_tree("main", id, Some("external")),
         Err(AppError::PathOutOfBounds(_))
     ));
     for (mode, pattern) in [
@@ -281,23 +281,26 @@ fn search_and_tree_hide_external_symlinks_and_metadata_aliases() {
         (SearchMode::Grep, "search-marker"),
     ] {
         let results = service
-            .search_worktrees(&SearchQuery {
-                worktree_id: id.clone(),
-                pattern: pattern.to_owned(),
-                mode,
-                case_sensitive: true,
-                regex: false,
-                max_results: 10,
-                extensions: Vec::new(),
-                include_tests: true,
-            })
+            .search_worktrees(
+                "main",
+                &SearchQuery {
+                    worktree_id: id.clone(),
+                    pattern: pattern.to_owned(),
+                    mode,
+                    case_sensitive: true,
+                    regex: false,
+                    max_results: 10,
+                    extensions: Vec::new(),
+                    include_tests: true,
+                },
+            )
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "inside.txt");
     }
     if file_link {
         assert!(matches!(
-            service.read_worktree_file(id, "link.txt"),
+            service.read_worktree_file("main", id, "link.txt"),
             Err(AppError::PathOutOfBounds(_))
         ));
     }
@@ -317,22 +320,29 @@ fn untracked_symlink_diff_displays_only_link_target() {
         return;
     }
     let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
-    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let id = &service.get_repo_context("main").unwrap().worktrees[0].id;
     let results = service
-        .list_worktree_diff(id, DiffScopeType::Uncommitted, None, None)
+        .list_worktree_diff("main", id, DiffScopeType::Uncommitted, None, None)
         .unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].path, "link.txt");
     assert_eq!(results[0].status, FileStatus::Untracked);
     assert_eq!(results[0].content_hash, sha256_hex(target.as_bytes()));
     let detail = service
-        .get_diff_file_detail(id, "link.txt", DiffScopeType::Uncommitted, None, None)
+        .get_diff_file_detail(
+            "main",
+            id,
+            "link.txt",
+            DiffScopeType::Uncommitted,
+            None,
+            None,
+        )
         .unwrap();
     assert_eq!(detail.new_content.as_deref(), Some(target));
     assert!(detail.unified_diff.contains(&format!("+{target}")));
     assert!(!detail.unified_diff.contains(secret));
     assert!(matches!(
-        service.read_worktree_file(id, "link.txt"),
+        service.read_worktree_file("main", id, "link.txt"),
         Err(AppError::PathOutOfBounds(_))
     ));
 }
@@ -349,7 +359,7 @@ fn editor_dispatches_only_allowed_editors_and_validated_absolute_paths() {
 
     let editor = Arc::new(RecordingEditor::default());
     let service = fixture.service(&repo, editor.clone());
-    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let id = &service.get_repo_context("main").unwrap().worktrees[0].id;
     let allowed = [
         ExternalEditor::Code,
         ExternalEditor::Cursor,
@@ -362,13 +372,13 @@ fn editor_dispatches_only_allowed_editors_and_validated_absolute_paths() {
             candidate
         );
         service
-            .open_in_external_editor(id, Some("source file.txt"), candidate)
+            .open_in_external_editor("main", id, Some("source file.txt"), candidate)
             .unwrap();
     }
     assert!(serde_json::from_str::<ExternalEditor>(r#""arbitrary-editor""#).is_err());
     for denied in ["../outside", ".git/config", "external"] {
         assert!(matches!(
-            service.open_in_external_editor(id, Some(denied), ExternalEditor::Code),
+            service.open_in_external_editor("main", id, Some(denied), ExternalEditor::Code),
             Err(AppError::PathOutOfBounds(_))
         ));
     }
@@ -376,7 +386,7 @@ fn editor_dispatches_only_allowed_editors_and_validated_absolute_paths() {
         let path = format!("bad{character}file.txt");
         fs::write(repo.join(&path), "content").unwrap();
         assert!(matches!(
-            service.open_in_external_editor(id, Some(&path), ExternalEditor::Code),
+            service.open_in_external_editor("main", id, Some(&path), ExternalEditor::Code),
             Err(AppError::InvalidInput(_))
         ));
     }
@@ -411,7 +421,12 @@ fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
     fs::write(&outside_rules, "keep.txt\n").unwrap();
 
     let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
-    let id = service.get_repo_context().unwrap().worktrees.remove(0).id;
+    let id = service
+        .get_repo_context("main")
+        .unwrap()
+        .worktrees
+        .remove(0)
+        .id;
     let query = SearchQuery {
         worktree_id: id,
         pattern: ".txt".to_owned(),
@@ -423,7 +438,7 @@ fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
         include_tests: true,
     };
     let assert_visible = || {
-        let results = service.search_worktrees(&query).unwrap();
+        let results = service.search_worktrees("main", &query).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].path, "nested/keep.txt");
     };
@@ -437,7 +452,7 @@ fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
     if linked {
         fs::remove_file(repo.join(".gitignore")).unwrap();
         fs::rename(repo.join("nested/.gitignore"), repo.join(".gitignore")).unwrap();
-        let results = service.search_worktrees(&query).unwrap();
+        let results = service.search_worktrees("main", &query).unwrap();
         assert_eq!(results.len(), 2);
     }
 }
@@ -451,9 +466,9 @@ fn image_previews_cannot_follow_links_outside_the_worktree() {
     fs::write(outside.join("photo.png"), b"\x89PNG").unwrap();
     symlink_dir(&outside, &repo.join("external")).unwrap();
     let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
-    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    let id = &service.get_repo_context("main").unwrap().worktrees[0].id;
     assert!(matches!(
-        service.read_worktree_file(id, "external/photo.png"),
+        service.read_worktree_file("main", id, "external/photo.png"),
         Err(AppError::PathOutOfBounds(_))
     ));
 }

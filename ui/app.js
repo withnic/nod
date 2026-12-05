@@ -2259,7 +2259,12 @@ function setup() {
     }
   });
 
-  void settingsReady.then(() => refreshRepository(true, null, { allPullRequests: true }));
+  const webview = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
+  const workspaceListener = webview.listen("nod:workspace-changed", ({ payload }) => {
+    void settingsReady.then(() => refreshRepository(true, payload.select_project_id));
+  }).catch(error => status(errorMessage(error), true));
+  void Promise.all([settingsReady, workspaceListener])
+    .then(() => refreshRepository(true, null, { allPullRequests: true }));
 }
 
 setup();

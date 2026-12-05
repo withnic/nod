@@ -2,14 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nod_core::features::repo::windows::OpenMode;
 use nod_core::AppError;
-use nod_lib::app::NodService;
+use nod_lib::app::detect_repositories;
 use nod_lib::infra::console::attach_parent_console;
-#[cfg(windows)]
-use nod_lib::infra::folder_picker::{FolderPicker, NativeFolderPicker};
+use nod_lib::{OpenRequest, RunError};
 
 const USAGE: &str = "nod [options] [path...]
   -e, --existing   path をすでに開いているウィンドウがあれば前に出す。なければ新しいウィンドウで開く（既定）
@@ -87,6 +86,49 @@ fn exit_code(result: Result<(), CliError>) -> i32 {
     }
 }
 
+fn validate_open(
+    mode: OpenMode,
+    mode_given: bool,
+    mut paths: Vec<PathBuf>,
+    cwd: &Path,
+) -> Result<OpenRequest, CliError> {
+    if mode_given && paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let paths: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            }
+        })
+        .collect();
+    if paths.iter().any(|path| !path.is_absolute()) {
+        return Err(CliError::Arguments);
+    }
+    let repositories = detect_repositories(&paths).map_err(CliError::Repository)?;
+    Ok(OpenRequest { mode, repositories })
+}
+
+fn forwarded_open(args: Vec<String>, cwd: String) -> Option<OpenRequest> {
+    let Action::Open {
+        mode,
+        mode_given,
+        paths,
+    } = parse_args(args.into_iter().skip(1).map(OsString::from)).ok()?
+    else {
+        return None;
+    };
+    // A forwarded relative path must never fall back to the primary's cwd.
+    let cwd = Path::new(&cwd);
+    if !cwd.is_absolute() {
+        return None;
+    }
+    validate_open(mode, mode_given, paths, cwd).ok()
+}
+
 fn run_cli() -> Result<(), CliError> {
     match parse_args(std::env::args_os().skip(1))? {
         Action::Help => {
@@ -98,41 +140,21 @@ fn run_cli() -> Result<(), CliError> {
             println!("nod {}", env!("CARGO_PKG_VERSION"));
         }
         Action::Open {
+            mode,
             mode_given,
-            mut paths,
-            ..
+            paths,
         } => {
-            if mode_given && paths.is_empty() {
-                paths.push(PathBuf::from("."));
-            }
-            #[cfg(windows)]
-            let no_arguments = paths.is_empty();
-            let service = NodService::new(&paths);
-            #[cfg(windows)]
-            let service = match service {
-                Err(AppError::NotFound(_)) if no_arguments => {
-                    let Some(folder) = NativeFolderPicker.pick_folder() else {
-                        return Ok(());
-                    };
-                    NodService::new(&[folder])
+            let cwd = std::env::current_dir().map_err(|err| {
+                CliError::Repository(AppError::Io(format!("working directory: {err}")))
+            })?;
+            let request = validate_open(mode, mode_given, paths, &cwd)?;
+            nod_lib::run(request, cwd, forwarded_open).map_err(|err| match err {
+                RunError::Repository(err) => CliError::Repository(err),
+                RunError::Tauri(err) => {
+                    attach_parent_console();
+                    eprintln!("nod: failed to start: {err}");
+                    CliError::Startup
                 }
-                result => result,
-            };
-            #[cfg(windows)]
-            if let Err(err) = &service {
-                if no_arguments {
-                    rfd::MessageDialog::new()
-                        .set_title("Nod")
-                        .set_level(rfd::MessageLevel::Error)
-                        .set_description(format!("Could not open a Git repository: {err}"))
-                        .show();
-                }
-            }
-            let service = service.map_err(CliError::Repository)?;
-            nod_lib::run(service).map_err(|err| {
-                attach_parent_console();
-                eprintln!("nod: failed to start: {err}");
-                CliError::Startup
             })?;
         }
     }
@@ -222,6 +244,59 @@ mod tests {
             assert_eq!(result, Err(CliError::Arguments));
             assert_eq!(exit_code(result.map(|_| ())), 1);
         }
+    }
+
+    fn non_repository() -> tempfile::TempDir {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Stop discovery at this fixture even when the test temp directory is inside Git.
+        let mut marker = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        marker
+            .write_all(
+                b"gitdir: missing
+",
+            )
+            .unwrap();
+        marker.persist(dir.path().join(".git")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rejects_non_repository_before_forwarding() {
+        let cwd = non_repository();
+        let result = validate_open(OpenMode::New, true, Vec::new(), cwd.path());
+        assert!(matches!(
+            result,
+            Err(CliError::Repository(AppError::NotFound(_)))
+        ));
+        assert_eq!(exit_code(result.map(|_| ())), 1);
+    }
+
+    #[test]
+    fn forwarded_requests_only_allow_validated_opens() {
+        let cwd = non_repository();
+        let valid_cwd = cwd.path().to_string_lossy().into_owned();
+        let forwarded = |args: &[&str], cwd: &str| {
+            forwarded_open(
+                std::iter::once("nod")
+                    .chain(args.iter().copied())
+                    .map(str::to_owned)
+                    .collect(),
+                cwd.to_owned(),
+            )
+        };
+        assert!(forwarded(&[], &valid_cwd).unwrap().repositories.is_empty());
+        for args in [
+            &["--version"][..],
+            &["--help"],
+            &["--unknown"],
+            &["-a"],
+            &["missing"],
+        ] {
+            assert!(forwarded(args, &valid_cwd).is_none());
+        }
+        assert!(forwarded(&["."], "relative").is_none());
     }
 
     #[test]

@@ -233,6 +233,7 @@ fn tauri_conf_is_valid() {
     let windows = conf["app"]["windows"].as_array().expect("app.windows");
     assert_eq!(windows.len(), 1);
     assert_eq!(windows[0]["label"], "main");
+    assert_eq!(windows[0]["create"], false);
 
     let csp = conf["app"]["security"]["csp"].as_str().expect("csp string");
     let directives: BTreeMap<&str, Vec<&str>> = csp
@@ -285,7 +286,7 @@ fn bundle_icons_exist_and_pngs_are_rgba() {
 #[test]
 fn capabilities_grant_only_minimal_permissions() {
     let cap = read_json(&tauri_dir().join("capabilities").join("default.json"));
-    assert_eq!(cap["windows"], serde_json::json!(["main"]));
+    assert_eq!(cap["windows"], serde_json::json!(["main", "win-*"]));
     let perms = cap["permissions"].as_array().expect("permissions array");
     let actual: BTreeSet<String> = perms
         .iter()
@@ -296,10 +297,14 @@ fn capabilities_grant_only_minimal_permissions() {
         })
         .collect();
     assert_eq!(actual.len(), perms.len(), "duplicate permissions");
-    let expected: BTreeSet<String> = ["core:window:default"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let expected: BTreeSet<String> = [
+        "core:window:default",
+        "core:event:allow-listen",
+        "core:event:allow-unlisten",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(actual, expected);
 }
 

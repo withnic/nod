@@ -1,9 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Basic window operations for the main window.",
-  "windows": ["main"],
+  "description": "Basic window operations and workspace notifications.",
+  "windows": ["main", "win-*"],
   "permissions": [
-    "core:window:default"
+    "core:window:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

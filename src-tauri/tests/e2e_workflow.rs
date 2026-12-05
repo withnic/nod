@@ -64,7 +64,7 @@ fn reviews_changes_across_bare_worktrees() {
     let path = "workflow.txt";
     let editor = Arc::new(RecordingEditor::default());
     let service = fixture.service(fixture.path(), editor.clone());
-    let context = service.get_repo_context().unwrap();
+    let context = service.get_repo_context("main").unwrap();
     assert!(context.is_bare);
     assert_eq!(context.bare_dir, normalize_path(&bare).unwrap());
     let mut names: Vec<_> = context
@@ -85,7 +85,7 @@ fn reviews_changes_across_bare_worktrees() {
 
     let changes = |service: &nod_lib::app::NodService| {
         let files = service
-            .list_worktree_diff(id, Uncommitted, None, None)
+            .list_worktree_diff("main", id, Uncommitted, None, None)
             .unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, path);
@@ -93,7 +93,7 @@ fn reviews_changes_across_bare_worktrees() {
         files.into_iter().next().unwrap()
     };
     let progress = || {
-        let context = service.get_repo_context().unwrap();
+        let context = service.get_repo_context("main").unwrap();
         let review = context.worktrees.iter().find(|tree| tree.id == id).unwrap();
         (review.dirty_count, review.viewed_count)
     };
@@ -103,6 +103,7 @@ fn reviews_changes_across_bare_worktrees() {
     assert_eq!(progress(), (1, 0));
     service
         .set_file_viewed(
+            "main",
             id,
             Uncommitted,
             WORKTREE_TARGET_REF,
@@ -127,7 +128,7 @@ fn reviews_changes_across_bare_worktrees() {
     fixture.git(&review, &["commit", "-am", "Update review file"]);
     let to = fixture.git(&review, &["rev-parse", "HEAD"]);
     assert_eq!(to.len(), 40);
-    let commits = service.list_worktree_commits(id).unwrap();
+    let commits = service.list_worktree_commits("main", id).unwrap();
     assert_eq!(
         commits
             .iter()
@@ -138,14 +139,14 @@ fn reviews_changes_across_bare_worktrees() {
 
     let short = fixture.git(&review, &["rev-parse", "--short", "HEAD"]);
     let commit = service
-        .get_diff_file_detail(id, path, Commit, Some(&short), None)
+        .get_diff_file_detail("main", id, path, Commit, Some(&short), None)
         .unwrap();
     assert_eq!(commit.target_ref, to);
     assert!(commit.unified_diff.contains("-workflow revised"));
     assert!(commit.unified_diff.contains("+workflow e2e_review_ok"));
 
     let range = service
-        .get_diff_file_detail(id, path, Range, Some("review"), Some(&initial))
+        .get_diff_file_detail("main", id, path, Range, Some("review"), Some(&initial))
         .unwrap();
     assert_eq!(range.target_ref, format!("{initial}..{to}"));
     assert_eq!(range.summary.status, FileStatus::A);
@@ -167,7 +168,7 @@ fn reviews_changes_across_bare_worktrees() {
             extensions: Vec::new(),
             include_tests: true,
         };
-        let single = service.search_worktrees(&query).unwrap();
+        let single = service.search_worktrees("main", &query).unwrap();
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].worktree_id, id);
         assert_eq!(single[0].path, path);
@@ -179,10 +180,13 @@ fn reviews_changes_across_bare_worktrees() {
             );
         }
         let all = service
-            .search_worktrees(&SearchQuery {
-                worktree_id: "all".to_owned(),
-                ..query
-            })
+            .search_worktrees(
+                "main",
+                &SearchQuery {
+                    worktree_id: "all".to_owned(),
+                    ..query
+                },
+            )
             .unwrap();
         let mut worktrees: Vec<_> = all.iter().map(|hit| hit.worktree_name.as_str()).collect();
         worktrees.sort_unstable();
@@ -197,7 +201,7 @@ fn reviews_changes_across_bare_worktrees() {
     ];
     for choice in editors {
         service
-            .open_in_external_editor(id, Some(path), choice)
+            .open_in_external_editor("main", id, Some(path), choice)
             .unwrap();
     }
     let expected_path = dunce::canonicalize(review.join(path)).unwrap();
@@ -209,7 +213,7 @@ fn reviews_changes_across_bare_worktrees() {
         assert_eq!(Path::new(actual_path), expected_path);
     }
 
-    let cwd = service.terminal_cwd(id).unwrap();
+    let cwd = service.terminal_cwd("main", id).unwrap();
     assert_eq!(
         normalize_path(&cwd).unwrap(),
         normalize_path(&review).unwrap()
@@ -232,6 +236,7 @@ fn assert_pty_workflow(cwd: &Path) {
     let (exit, exited) = mpsc::channel();
     let id = manager
         .spawn(
+            "main",
             cwd,
             80,
             24,
@@ -266,13 +271,13 @@ fn assert_pty_workflow(cwd: &Path) {
                 .windows(4)
                 .position(|part| part == b"\x1b[6n")
             {
-                manager.write(&id, b"\x1b[1;1R").unwrap();
+                manager.write("main", &id, b"\x1b[1;1R").unwrap();
                 scanned += offset + 4;
             }
             scanned = scanned.max(data.len().saturating_sub(3));
         }
     }
-    manager.write(&id, read).unwrap();
+    manager.write("main", &id, read).unwrap();
     while !data.windows(marker.len()).any(|window| window == marker) {
         data.extend(
             chunks
@@ -280,7 +285,7 @@ fn assert_pty_workflow(cwd: &Path) {
                 .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&data))),
         );
     }
-    manager.write(&id, quit).unwrap();
+    manager.write("main", &id, quit).unwrap();
     assert_eq!(
         exited
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -288,10 +293,10 @@ fn assert_pty_workflow(cwd: &Path) {
         id
     );
     assert!(matches!(
-        manager.write(&id, b"x"),
+        manager.write("main", &id, b"x"),
         Err(AppError::NotFound(_))
     ));
-    manager.close(&id).unwrap();
+    manager.close("main", &id).unwrap();
 }
 
 #[test]
