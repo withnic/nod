@@ -153,7 +153,7 @@ pub struct PullRequestCheckoutResult {
 ### 3.5 `settings.json`
 
 * `layout.panels.pull_requests` を足す。既定値は `(Left, 1, false)`（Projects と同じ場所に置き、外枠のアイコンで切り替える）。既存の `settings.json` にない場合は既定値で補う（既存の欠損補完の仕組み）。
-* 同じ `(position, slot)` で複数が `visible == true` のときの優先順は `projects` → `diff_files` → `project_files` → `terminal` → `pull_requests`。
+* 同じ `(position, slot)` で複数が `visible == true` のときの優先順は `projects` → `diff_files` → `project_files` → `terminal` → `pull_requests`（仕様 009 で `project_files` は `worktree_files` に改名され、最後に `project_tree` が加わる）。
 * Settings 画面の配置の選択肢に Pull Requests を加える。
 * トップレベルに `github: { enabled: bool }` を足す（既定 `true`、欠けていれば既定値で補う）。Settings 画面に「GitHub integration（gh CLI）」のチェックボックスを置き、保存と同時に反映する（オフにしたら表示を消し、オンにしたら取得する）。オン/オフは UI の表示と `gh` を呼ぶかどうかだけを決め、IPC 側では見ない。
 

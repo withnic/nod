@@ -11,7 +11,7 @@ nod でコードを読みながら、統合ターミナルで動かしている 
 ## 2. スコープ定義
 
 ### In-Scope
-* **行の選び方**: ファイル表示（All Files）と差分表示（Unified / Split）で、行番号のクリックで 1 行、Shift+クリックで範囲を選ぶ。テキストを選択している場合は、選択の最初と最後の行を範囲とする。Markdown の Preview・画像では使えない（Source 表示に切り替えれば使える）。
+* **行の選び方**: ファイル表示（All Files。仕様 009 以降は Worktree Files と、Project Files で開いた worktree の中のファイル。Project Files の worktree の外のファイルは対象外）と差分表示（Unified / Split）で、行番号のクリックで 1 行、Shift+クリックで範囲を選ぶ。テキストを選択している場合は、選択の最初と最後の行を範囲とする。Markdown の Preview・画像では使えない（Source 表示に切り替えれば使える）。
 * **送る操作**: 表示のツールバーの「Send to terminal」ボタンと、ショートカット（既定 `Ctrl/Cmd+Shift+L`。Shortcuts で変えられる）。
 * **送り先**: 統合ターミナルの今のタブ。タブがない・シェルが動いていないときは送らずに「Open a terminal tab first」と表示する。ターミナルのパネルが隠れているときは表示してからタブにフォーカスを移す。
 * **送る文字**: 既定は `src/infra/gh_runner.rs:120-145 `（1 行なら `:120`。末尾に空白 1 つ）。コミット・範囲のスコープでは `src/infra/gh_runner.rs:120-145 (at a1b2c3d) ` のようにコミットを添える。形は `settings.json` のテンプレートで変えられる。
