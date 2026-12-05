@@ -258,6 +258,7 @@ nod/
 * `2026-12-03`: **Cargo workspace（`crates/nod-core` + `src-tauri`）を採用** — `04_architecture_rules.md` §5-B に従い、Core 層への OS / FS / UI 依存混入を `Cargo.toml` と `clippy.toml` でコンパイル・Lint 時に確実に防止するため。
 * `2026-12-03`: **フロントエンドは Node.js ビルド不要の Vanilla JS + 軽量ターミナルを採用** — ビルドツールチェーンを Rust のみに限定して環境依存を最小化するため。フル TUI（`xterm.js` セルフホスト同梱等）は MVP 後の拡張余地として残す。
 * `2026-12-05`: **xterm.js と Fit Addon を配布物に同梱** — Windows ConPTY のカーソル位置問い合わせに応答し、対話 CLI の画面制御を処理する。起動前に作成した Tauri Channel で出力を受け取る。実行時の外部通信とフロントエンドのビルドは不要。
+* `2026-12-05`: **CI とリリースを GitHub Actions で回す** — `ci.yml` は PR のときだけ、Ubuntu 22.04 と Windows で `cargo fmt --all --check`（Ubuntu のみ）・clippy・test を回す。`release.yml` は `v*` タグの push で、タグとアプリのバージョンが一致するかを確かめてから GitHub Release を下書きで作り、Windows（`build-windows.ps1` をそのまま使う）・macOS（arm64 / x64 の dmg）・Linux（AppImage / deb）のビルドを添付する。公開は下書きを見てから手で行う。Tauri CLI は Node.js を使わず、バージョンを固定した公式バイナリを SHA-256 で確かめて使う。Rust のツールチェーンはバージョンを固定し、新しい clippy の lint で CI が急に落ちないようにする。main はルールセットで削除・force push を禁止し、PR と CI の成功を必須にする（管理者は飛ばせる）。
 * `2026-12-03`: **対象 OS に Linux を追加** — 開発・CI 環境（Linux）でのビルド・結合テスト・PTY 検証を一貫して実行できるようにするため（XDG 状態パスと `/bin/sh` フォールバックを明文化）。
 * `2026-12-03`: **`open_in_external_editor` を許可リスト制で MVP に含める** — 任意コマンド実行リスクを防ぎつつ、レビュー中に気になった箇所をすぐ慣れたエディタで開ける実用性を確保するため。許可リストは `Code` / `Cursor` / `Zed` の 3 種に統一し、`EditorPort` 経由でテスト可能にする。
 * `2026-12-03`: **Core ポートトレイト導入と `app.rs` の薄い DI 配線化** — 3 層規約を厳守し、業務ロジック（`viewed_count` 集計・Stale Reset・Range diff 組立・50 件フォールバック）が `clippy.toml` 対象外の `src-tauri/src/app.rs` へ漏れて第 4 層化することを防ぐため。

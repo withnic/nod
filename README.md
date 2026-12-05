@@ -67,6 +67,15 @@ The installer downloads WebView2 if needed. Launch Nod from the Start menu
 or double-click the standalone app to choose a repository. From a terminal,
 you can still pass a repository path or launch from inside a repository.
 
+### Releases
+
+Bump `version` in `src-tauri/tauri.conf.json` and the workspace `Cargo.toml`,
+then push a matching tag such as `v0.1.0`. The `Release` workflow builds
+Windows (installer and standalone exe), macOS (Apple Silicon and Intel dmg),
+and Linux (AppImage and deb), and attaches them to a draft GitHub Release.
+Check the draft and publish it. The builds are not code-signed, so Windows
+SmartScreen and macOS Gatekeeper warn on first launch.
+
 ## Test
 
 The three checks below must pass before every commit:
