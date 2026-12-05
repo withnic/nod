@@ -79,6 +79,15 @@ impl<'de> Deserialize<'de> for AppSettings {
         }
 
         let mut input = Map::deserialize(deserializer)?;
+        if let Some(panels) = input
+            .get_mut("layout")
+            .and_then(|layout| layout.get_mut("panels"))
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(legacy) = panels.remove("project_files") {
+                panels.entry("worktree_files").or_insert(legacy);
+            }
+        }
         let defaults = serde_json::to_value(Self::default()).map_err(serde::de::Error::custom)?;
         if let Value::Object(defaults) = defaults {
             fill_defaults(&mut input, defaults);
@@ -212,9 +221,10 @@ pub struct DockSize {
 pub struct PanelsSettings {
     pub projects: PanelLayout,
     pub diff_files: PanelLayout,
-    pub project_files: PanelLayout,
+    pub worktree_files: PanelLayout,
     pub terminal: PanelLayout,
     pub pull_requests: PanelLayout,
+    pub project_tree: PanelLayout,
 }
 
 impl Default for PanelsSettings {
@@ -231,7 +241,12 @@ impl Default for PanelsSettings {
                 slot: 2,
                 visible: true,
             },
-            project_files: PanelLayout {
+            worktree_files: PanelLayout {
+                position: Left,
+                slot: 2,
+                visible: false,
+            },
+            project_tree: PanelLayout {
                 position: Left,
                 slot: 2,
                 visible: false,
@@ -334,9 +349,10 @@ impl AppSettings {
         for panel in [
             &mut panels.projects,
             &mut panels.diff_files,
-            &mut panels.project_files,
+            &mut panels.worktree_files,
             &mut panels.terminal,
             &mut panels.pull_requests,
+            &mut panels.project_tree,
         ] {
             panel.slot = panel.slot.clamp(1, 2);
             panel.visible = panel.visible && occupied.insert((panel.position, panel.slot));
@@ -348,6 +364,92 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_panel_uses_legacy_values_only_when_the_new_key_is_absent() {
+        let legacy = serde_json::json!({"position": "right", "slot": 1, "visible": true});
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "layout": {"panels": {"project_files": legacy, "project_tree": {"position": "top"}}}
+        }))
+        .unwrap();
+        let panels = &settings.layout.panels;
+        assert_eq!(
+            panels.worktree_files,
+            PanelLayout {
+                position: DockPosition::Right,
+                slot: 1,
+                visible: true,
+            }
+        );
+        assert_eq!(
+            panels.project_tree,
+            PanelLayout {
+                position: DockPosition::Top,
+                slot: 2,
+                visible: false,
+            }
+        );
+
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "layout": {"panels": {"project_files": legacy, "worktree_files": {"slot": 1}}}
+        }))
+        .unwrap();
+        let panels = settings.layout.panels;
+        assert_eq!(
+            panels.worktree_files,
+            PanelLayout {
+                position: DockPosition::Left,
+                slot: 1,
+                visible: false,
+            }
+        );
+        assert_eq!(
+            panels.project_tree,
+            PanelLayout {
+                position: DockPosition::Left,
+                slot: 2,
+                visible: false,
+            }
+        );
+    }
+
+    #[test]
+    fn project_tree_yields_to_every_earlier_panel_in_a_shared_slot() {
+        let names = [
+            "projects",
+            "diff_files",
+            "worktree_files",
+            "terminal",
+            "pull_requests",
+            "project_tree",
+        ];
+        for first_visible in 0..names.len() {
+            let panels: Map<String, Value> = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    (
+                        (*name).to_string(),
+                        serde_json::json!({
+                            "position": "right", "slot": 2, "visible": index >= first_visible,
+                        }),
+                    )
+                })
+                .collect();
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "layout": {"panels": panels}
+            }))
+            .unwrap();
+            let normalized = serde_json::to_value(settings.sanitized().layout.panels).unwrap();
+            for (index, name) in names.iter().enumerate() {
+                assert_eq!(
+                    normalized[name]["visible"],
+                    index == first_visible,
+                    "{name}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn terminal_template_defaults_for_missing_and_invalid_values() {
@@ -491,7 +593,7 @@ mod tests {
                 "panels":{
                     "projects":{"slot":0},
                     "diff_files":{"slot":-10},
-                    "project_files":{"slot":300,"visible":true},
+                    "worktree_files":{"slot":300,"visible":true},
                     "terminal":{"position":"left","slot":2,"visible":true}
                 }
             }
@@ -516,7 +618,7 @@ mod tests {
             [
                 p.projects.slot,
                 p.diff_files.slot,
-                p.project_files.slot,
+                p.worktree_files.slot,
                 p.terminal.slot
             ],
             [1, 1, 2, 2]
@@ -525,7 +627,7 @@ mod tests {
             [
                 p.projects.visible,
                 p.diff_files.visible,
-                p.project_files.visible,
+                p.worktree_files.visible,
                 p.terminal.visible
             ],
             [true, false, true, false]

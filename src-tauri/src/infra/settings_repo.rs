@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
-use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
+use jsonc_parser::cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode};
 use jsonc_parser::{parse_to_serde_value, ParseOptions};
 use nod_core::features::settings::{model::AppSettings, port::SettingsStore};
 use nod_core::shared::clock::Clock;
@@ -161,7 +161,15 @@ fn edit(bytes: &[u8], settings: &AppSettings) -> Result<Option<String>, AppError
     let Value::Object(new) = serde_json::to_value(settings).map_err(encode_error)? else {
         unreachable!("AppSettings serializes as an object");
     };
-    edit_object(&root.object_value_or_set(), &old, new);
+    let object = root.object_value_or_set();
+    edit_object(&object, &old, new);
+    for layout in properties_named(&object, "layout").filter_map(|prop| prop.object_value()) {
+        for panels in properties_named(&layout, "panels").filter_map(|prop| prop.object_value()) {
+            for legacy in properties_named(&panels, "project_files") {
+                legacy.remove();
+            }
+        }
+    }
     Ok(Some(root.to_string()))
 }
 
@@ -173,12 +181,7 @@ fn edit_object(object: &CstObject, old: &Map<String, Value>, new: Map<String, Va
         }
 
         // serde_json uses the last occurrence when a document has duplicate keys.
-        let prop = object.properties().into_iter().rev().find(|prop| {
-            prop.name()
-                .and_then(|name| name.decoded_value().ok())
-                .as_deref()
-                == Some(&key)
-        });
+        let prop = properties_named(object, &key).last();
         match (prop, previous, value) {
             (Some(prop), Some(Value::Object(old)), Value::Object(new)) => {
                 if let Some(child) = prop.value().and_then(|node| node.as_object()) {
@@ -191,6 +194,18 @@ fn edit_object(object: &CstObject, old: &Map<String, Value>, new: Map<String, Va
             }
         }
     }
+}
+
+fn properties_named<'a>(
+    object: &CstObject,
+    key: &'a str,
+) -> impl Iterator<Item = CstObjectProp> + 'a {
+    object.properties().into_iter().filter(move |prop| {
+        prop.name()
+            .and_then(|name| name.decoded_value().ok())
+            .as_deref()
+            == Some(key)
+    })
 }
 
 fn cst_value(value: Value) -> CstInputValue {
@@ -287,6 +302,50 @@ mod tests {
   "github": {"enabled": true},
 }
 "#;
+
+    #[test]
+    fn saving_removes_the_legacy_worktree_panel_key_and_keeps_other_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SettingsRepo::with_base_dir(dir.path());
+        fs::write(
+            &repo.file,
+            r#"// Keep the header
+{
+  "layout": {"panels": {
+    "project_files": {"position":"left"},
+    "project_files": {"position":"right","slot":1,"visible":true},
+    // Keep this panel comment
+    "project_tree": {"extra": 42},
+  }},
+  "project_files": {"unknown_top_level_key": true},
+}
+"#,
+        )
+        .unwrap();
+
+        let settings = repo.load().unwrap();
+        assert_eq!(
+            settings.layout.panels.worktree_files.position,
+            nod_core::features::settings::model::DockPosition::Right
+        );
+        repo.save(&settings).unwrap();
+        let saved = fs::read_to_string(&repo.file).unwrap();
+        assert!(saved.contains("// Keep the header"));
+        assert!(saved.contains("// Keep this panel comment"));
+        let document = parse(&saved).unwrap();
+        let panels = &document["layout"]["panels"];
+        assert!(panels.get("project_files").is_none());
+        assert_eq!(
+            panels["worktree_files"],
+            json!({"position":"right","slot":1,"visible":true})
+        );
+        assert_eq!(
+            panels["project_tree"],
+            json!({"position":"left","slot":2,"visible":false,"extra":42})
+        );
+        assert_eq!(document["project_files"]["unknown_top_level_key"], true);
+        assert_eq!(repo.load().unwrap(), settings);
+    }
 
     #[test]
     fn creates_a_commented_default_template_at_a_normalized_path() {

@@ -227,6 +227,8 @@ pub fn run(
                 git_cmds::list_worktree_diff,
                 git_cmds::get_diff_file_detail,
                 git_cmds::set_file_viewed,
+                git_cmds::list_project_tree,
+                git_cmds::read_project_file,
                 git_cmds::list_worktree_tree,
                 git_cmds::read_worktree_file,
                 git_cmds::search_worktrees,

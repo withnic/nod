@@ -82,14 +82,14 @@
 ## 5. 受け入れ基準チェックリスト
 
 ### Core・Infra
-- [ ] `[自動テスト]` worktree の判定（`.bare` 構成で一番上に並ぶ worktree・`worktrees/` の下にある worktree・通常のリポジトリで根そのものが worktree・`root_dir` の外の worktree を除く）が単体テストで検証されている。
-- [ ] `[自動テスト]` 実際の `.bare` 構成（`git init --bare` + 一番上に 2 つの worktree + 親フォルダの `AGENTS.md`）で、根の一覧に worktree の印が付き、`.bare` と `.git` ファイルが出ないこと、`read_project_file` で `AGENTS.md` が読めることが結合テストで検証されている。
-- [ ] `[自動テスト]` `list_project_tree` / `read_project_file` が、worktree の中のパスを `InvalidInput`、`..`・絶対パス・`.git` / `.bare` を含むパス・`root_dir` の外へ出るシンボリックリンクを `PathOutOfBounds`、未登録の `project_id` を `NotFound` にすることが検証されている。
-- [ ] `[自動テスト]` 通常のリポジトリで、根の一覧がその worktree 1 項目（`worktree` 付き）になることが検証されている。
+- [x] `[自動テスト]` worktree の判定（`.bare` 構成で一番上に並ぶ worktree・`worktrees/` の下にある worktree・通常のリポジトリで根そのものが worktree・`root_dir` の外の worktree を除く）が単体テストで検証されている。
+- [x] `[自動テスト]` 実際の `.bare` 構成（`git init --bare` + 一番上に 2 つの worktree + 親フォルダの `AGENTS.md`）で、根の一覧に worktree の印が付き、`.bare` と `.git` ファイルが出ないこと、`read_project_file` で `AGENTS.md` が読めることが結合テストで検証されている。
+- [x] `[自動テスト]` `list_project_tree` / `read_project_file` が、worktree の中のパスを `InvalidInput`、`..`・絶対パス・`.git` / `.bare` を含むパス・`root_dir` の外へ出るシンボリックリンクを `PathOutOfBounds`、未登録の `project_id` を `NotFound` にすることが検証されている。
+- [x] `[自動テスト]` 通常のリポジトリで、根の一覧がその worktree 1 項目（`worktree` 付き）になることが検証されている。
 
 ### 設定
-- [ ] `[自動テスト]` `project_files` から `worktree_files` への読み替え・保存時の古い名前の削除・`project_tree` の既定値・欠損補完・優先順の正規化が単体テストで検証されている。
-- [ ] `[自動テスト]` `architecture.rs`（IPC の登録・`ui/app.js` の `invoke` 名・生 HTML シンク禁止）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
+- [x] `[自動テスト]` `project_files` から `worktree_files` への読み替え・保存時の古い名前の削除・`project_tree` の既定値・欠損補完・優先順の正規化が単体テストで検証されている。
+- [x] `[自動テスト]` `architecture.rs`（IPC の登録・`ui/app.js` の `invoke` 名・生 HTML シンク禁止）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 
 ### 手動確認
 - [ ] `[手動確認]` 「All Files」が「Worktree Files」になり、今と同じように選択中の worktree の中身が出る。既存の `settings.json` のパネルの配置がそのまま効く。

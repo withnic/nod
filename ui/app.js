@@ -24,6 +24,8 @@ const state = {
   commitRequest: 0,
   listRequest: 0,
   treeRequest: 0,
+  projectTrees: new Map(),
+  displayedProjectTree: null,
   worktreeButtons: new Map(),
   viewRequest: 0,
   repoRequest: 0,
@@ -466,7 +468,9 @@ async function refreshRepository(reload = false, preferredProjectId = null,
     const project = state.projects.find(item => item.id === (preferredProjectId ?? state.project?.id))
       ?? state.projects.find(item => item.id === workspace.active_project_id)
       ?? state.projects[0];
+    const sameProject = project?.id === state.project?.id;
     showProject(project, !allPullRequests);
+    if (reload && sameProject) void loadProjectTree();
     updateHistoryButtons();
     const selected = state.worktrees.find(tree => tree.id === state.worktree?.id);
     if (!selected) {
@@ -487,8 +491,8 @@ async function refreshRepository(reload = false, preferredProjectId = null,
         const selection = state.selection;
         void loadCommits(selected);
         void loadFiles();
-        void loadProjectFiles();
-        if (selection) void openFile(selection.kind, selection.path, selection.search, false);
+        void loadWorktreeFiles();
+        if (selection) void openFile(selection.kind, selection.path, selection.search, false, selection.source);
       }
     }
     if (allPullRequests) refreshAllPullRequests();
@@ -509,6 +513,7 @@ function showProject(project, fetchPullRequests = true) {
   $("repo-path").title = path;
   if (changed) {
     ++state.worktreeNavigation;
+    void loadProjectTree();
     renderPullRequests();
     if (fetchPullRequests && project) void refreshPullRequests(project.id);
   }
@@ -539,9 +544,10 @@ function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest 
   restoreScope(scopeArgs);
   state.pullRequestRange = fromPullRequest ? { ...diffArgs(), projectId } : null;
   renderWorktrees();
+  updateProjectTreeWorktrees();
   clearViewer();
   void loadFiles();
-  void loadProjectFiles();
+  void loadWorktreeFiles();
   if (state.worktree) void loadCommits(state.worktree);
   if (previousId !== state.worktree?.id) {
     window.dispatchEvent(new CustomEvent("nod:worktree-changed", {
@@ -656,7 +662,7 @@ async function loadFiles() {
   }
 }
 
-// Re-read the diff list (and the open diff) without collapsing the All Files tree.
+// Re-read the diff list (and the open diff) without collapsing the Worktree Files tree.
 function refreshChangedFiles() {
   const worktree = state.worktree;
   if (!worktree) return;
@@ -670,9 +676,9 @@ function refreshChangedFiles() {
   }
 }
 
-async function loadProjectFiles() {
+async function loadWorktreeFiles() {
   const request = ++state.treeRequest;
-  const list = $("project-file-list");
+  const list = $("worktree-file-list");
   const worktreeId = state.worktree?.id;
   if (!worktreeId) {
     note(list, "No worktrees.");
@@ -681,9 +687,60 @@ async function loadProjectFiles() {
   note(list, "Loading files…");
   try {
     const entries = await invoke("list_worktree_tree", { worktreeId, dir: null });
-    if (request === state.treeRequest) renderTree(list, entries, worktreeId, request);
+    if (request === state.treeRequest) {
+      void renderTree(list, entries, { worktreeId, current: () => request === state.treeRequest });
+    }
   } catch (error) {
     if (request === state.treeRequest) note(list, errorMessage(error));
+  }
+}
+
+function saveProjectTreeScroll() {
+  const displayed = state.displayedProjectTree;
+  if (displayed && !displayed.loading && !$("panel-project-tree").hidden) {
+    displayed.view.scrollTop = $("project-tree-list").scrollTop;
+  }
+}
+
+async function loadProjectTree() {
+  saveProjectTreeScroll();
+  const project = state.project;
+  const list = $("project-tree-list");
+  $("project-tree-title").textContent = project?.name ?? "Project Files";
+  $("refresh-project-tree").disabled = !project;
+  if (!project) {
+    state.displayedProjectTree = null;
+    note(list, "No project selected.");
+    return;
+  }
+  const projectId = project.id;
+  if (!state.projectTrees.has(projectId)) {
+    state.projectTrees.set(projectId, { expanded: new Set(["/"]), scrollTop: 0 });
+  }
+  const view = state.projectTrees.get(projectId);
+  const displayed = { view, loading: true };
+  state.displayedProjectTree = displayed;
+  const current = () => state.displayedProjectTree === displayed;
+  note(list, "Loading files…");
+  try {
+    const rootEntries = await invoke("list_project_tree", { projectId, dir: null });
+    if (!current()) return;
+    const rootWorktree = rootEntries.length === 1 && rootEntries[0].path === "" && rootEntries[0].worktree;
+    const entries = rootWorktree ? rootEntries : [{ name: project.name, path: "", is_dir: true }];
+    await renderTree(list, entries, { projectId, view, rootEntries, current, prefix: "" });
+  } catch (error) {
+    if (current()) note(list, errorMessage(error));
+  } finally {
+    if (current()) {
+      displayed.loading = false;
+      if (!$("panel-project-tree").hidden) list.scrollTop = view.scrollTop;
+    }
+  }
+}
+
+function updateProjectTreeWorktrees() {
+  for (const summary of $("project-tree-list").querySelectorAll("summary[data-worktree-id]")) {
+    summary.setAttribute("aria-current", String(summary.dataset.worktreeId === state.worktree?.id));
   }
 }
 
@@ -790,8 +847,8 @@ async function persistViewed(args, changes, viewed, direction) {
   }
 }
 
-function fileButton(kind, path, label, className) {
-  const item = button(label, () => openFile(kind, path), className);
+function fileButton(kind, path, label, className, source = null) {
+  const item = button(label, () => openFile(kind, path, null, true, source), className);
   item.dataset.path = path;
   item.dataset.kind = kind;
   item.title = path;
@@ -800,7 +857,10 @@ function fileButton(kind, path, label, className) {
 
 function updateFileSelection() {
   for (const item of document.querySelectorAll(".file-list button[data-path]")) {
-    const current = item.dataset.kind === state.selection?.kind && item.dataset.path === state.selection.path;
+    const selection = state.selection;
+    const current = item.dataset.kind === selection?.kind && item.dataset.path === selection.path
+      && (!item.dataset.worktreeId || item.dataset.worktreeId === selection.args.worktreeId)
+      && (!item.dataset.projectId || item.dataset.projectId === selection.args.projectId);
     item.setAttribute("aria-current", String(current));
   }
 }
@@ -838,40 +898,79 @@ function handleFileListKey(event) {
   }
 }
 
-function renderTree(container, entries, worktreeId, request) {
+function renderTree(container, entries, context) {
   if (!entries.length) {
     note(container, "Empty directory.");
     return;
   }
+  const { worktreeId, projectId, view, rootEntries, current, prefix } = context;
   const fragment = document.createDocumentFragment();
+  const expanded = [];
   for (const entry of entries) {
+    const treePath = prefix ? prefix + "/" + entry.path : entry.path;
     if (!entry.is_dir) {
-      const file = fileButton("file", entry.path, entry.name, "tree-file");
+      const kind = worktreeId ? "file" : "project-file";
+      const source = projectId ? (worktreeId ? { worktreeId } : { projectId }) : null;
+      const identity = worktreeId ? { worktreeId } : { projectId };
+      const file = fileButton(kind, entry.path, entry.name, "tree-file", source);
+      Object.assign(file.dataset, identity);
       file.classList.toggle("is-ignored", entry.is_ignored === true);
       fragment.append(file);
       continue;
     }
     const directory = element("details", null, "directory");
     directory.classList.toggle("is-ignored", entry.is_ignored === true);
+    const summary = element("summary", entry.name);
+    const nestedWorktree = entry.worktree;
+    if (nestedWorktree) {
+      summary.dataset.worktreeId = nestedWorktree.worktree_id;
+      summary.append(element("span", nestedWorktree.branch, "tree-branch"));
+    }
     const children = element("div");
-    directory.append(element("summary", entry.name), children);
+    directory.append(summary, children);
     let requested = false;
-    directory.addEventListener("toggle", async () => {
-      if (!directory.open || requested) return;
+    const loadChildren = async () => {
+      if (requested || !current()) return;
       requested = true;
       note(children, "Loading directory…");
       try {
-        const descendants = await invoke("list_worktree_tree", { worktreeId, dir: entry.path });
-        if (request === state.treeRequest) renderTree(children, descendants, worktreeId, request);
+        let descendants;
+        let nestedContext = context;
+        if (nestedWorktree) {
+          const id = nestedWorktree.worktree_id;
+          descendants = await invoke("list_worktree_tree", { worktreeId: id, dir: null });
+          nestedContext = { ...context, worktreeId: id, prefix: treePath };
+        } else if (worktreeId) {
+          descendants = await invoke("list_worktree_tree", { worktreeId, dir: entry.path });
+        } else if (entry.path === "") {
+          descendants = rootEntries;
+        } else {
+          descendants = await invoke("list_project_tree", { projectId, dir: entry.path });
+        }
+        if (current()) await renderTree(children, descendants, nestedContext);
       } catch (error) {
+        if (current()) note(children, errorMessage(error));
         requested = false;
-        note(children, errorMessage(error));
+      }
+    };
+    const expansionPath = entry.path === "" && !nestedWorktree ? "/" : treePath;
+    directory.open = view?.expanded.has(expansionPath) ?? false;
+    directory.addEventListener("toggle", () => {
+      if (!current()) return;
+      if (directory.open) {
+        view?.expanded.add(expansionPath);
+        void loadChildren();
+      } else {
+        view?.expanded.delete(expansionPath);
       }
     });
     fragment.append(directory);
+    if (directory.open) expanded.push(loadChildren);
   }
   container.replaceChildren(fragment);
   updateFileSelection();
+  if (projectId) updateProjectTreeWorktrees();
+  return Promise.all(expanded.map(load => load()));
 }
 
 function clearViewer() {
@@ -882,8 +981,14 @@ function clearViewer() {
   updateFileSelection();
 }
 
+function locationAvailable(location) {
+  return location.kind === "project-file"
+    ? state.projects.some(project => project.id === location.args.projectId)
+    : Boolean(projectForWorktree(location.args.worktreeId));
+}
+
 function updateHistoryButtons() {
-  const available = location => projectForWorktree(location.args.worktreeId);
+  const available = locationAvailable;
   $("history-back").disabled = !state.history.slice(0, Math.max(0, state.historyIndex)).some(available);
   $("history-forward").disabled = !state.history.slice(state.historyIndex + 1).some(available);
 }
@@ -902,38 +1007,42 @@ function navigateHistory(direction) {
   for (let index = state.historyIndex + direction; index >= 0 && index < state.history.length; index += direction) {
     const location = state.history[index];
     const { worktreeId } = location.args;
-    if (!projectForWorktree(worktreeId)) continue;
+    if (!locationAvailable(location)) continue;
     state.historyIndex = index;
     updateHistoryButtons();
-    if (state.worktree?.id !== worktreeId) {
+    if (!location.source && state.worktree?.id !== worktreeId) {
       selectWorktree(worktreeId, location.args);
     } else if (location.kind === "diff") {
       restoreScope(location.args);
       void loadFiles();
     }
-    void openFile(location.kind, location.path, location.search, false);
+    void openFile(location.kind, location.path, location.search, false, location.source);
     return;
   }
 }
 
-async function openFile(kind, path, search = null, record = true) {
-  const args = kind === "diff" ? diffArgs() : { worktreeId: state.worktree?.id };
-  if (!args?.worktreeId) return;
+async function openFile(kind, path, search = null, record = true, source = null) {
+  const args = kind === "diff" ? diffArgs() : source ?? { worktreeId: state.worktree?.id };
+  const location = { kind, path, search, args, source };
+  if (!args || !locationAvailable(location)) return;
+  const worktree = projectForWorktree(args.worktreeId)?.repo.worktrees.find(tree => tree.id === args.worktreeId);
   const request = ++state.viewRequest;
   const listRequest = state.listRequest;
   const selection = {
-    kind, path, search, args, worktreePath: state.worktree.path,
+    ...location, worktreePath: worktree?.path,
     blame: null, blamePending: false, blameError: null,
   };
   state.selection = selection;
-  if (record) rememberFile({ kind, path, search, args });
+  if (record) rememberFile(location);
   state.document = null;
   renderViewer();
   updateFileSelection();
   try {
     const result = kind === "diff"
       ? await readAfterViewedWrite(() => invoke("get_diff_file_detail", { ...args, path }))
-      : await invoke("read_worktree_file", { ...args, path });
+      : kind === "project-file"
+        ? await invoke("read_project_file", { ...args, path })
+        : await invoke("read_worktree_file", { ...args, path });
     if (request !== state.viewRequest) return;
     state.document = result;
     if (search && result.language === "markdown") state.markdownMode = "source";
@@ -957,7 +1066,8 @@ async function openFile(kind, path, search = null, record = true) {
 
 function canAnnotate() {
   const result = state.document;
-  return result && !(state.selection.kind === "diff" ? result.summary.is_binary : result.is_binary);
+  return result && state.selection.args.worktreeId
+    && !(state.selection.kind === "diff" ? result.summary.is_binary : result.is_binary);
 }
 
 async function loadBlame() {
@@ -1481,9 +1591,10 @@ function renderViewer(keepScroll = false) {
   $("md-modes").hidden = !markdown;
   $("md-source").setAttribute("aria-pressed", String(!preview));
   $("md-preview").setAttribute("aria-pressed", String(preview));
-  $("viewer-path").textContent = selection?.path ?? "Review";
+  const readOnly = selection?.kind === "project-file";
+  $("viewer-path").textContent = readOnly ? "Project file (read-only) · " + selection.path : selection?.path ?? "Review";
   $("viewer-path").title = selection?.path ?? "";
-  $("open-editor").disabled = !selection || !result;
+  $("open-editor").disabled = !selection?.args.worktreeId || !result;
   $("diff-modes").hidden = !isDiff;
   $("split").setAttribute("aria-pressed", String(split));
   $("unified").setAttribute("aria-pressed", String(!split));
@@ -1534,7 +1645,7 @@ function renderViewer(keepScroll = false) {
     warning.hidden = false;
   }
 
-  const blame = state.annotate ? selection.blame ?? new Map() : null;
+  const blame = state.annotate && !readOnly ? selection.blame ?? new Map() : null;
   const scroll = keepScroll ? [content.scrollLeft, content.scrollTop] : [0, 0];
   if (preview) {
     content.replaceChildren(renderMarkdown(lines(result.content.replace(/\r\n/g, "\n")), blame));
@@ -1573,11 +1684,12 @@ function renderViewer(keepScroll = false) {
 }
 
 async function openEditor() {
-  const { worktree, selection } = state;
-  if (!worktree || !selection) return;
+  const { selection } = state;
+  const worktreeId = selection?.args.worktreeId;
+  if (!worktreeId || !state.document) return;
   try {
     await invoke("open_in_external_editor", {
-      worktreeId: worktree.id,
+      worktreeId,
       path: selection.path,
       editor: $("editor").value,
     });
@@ -2176,9 +2288,10 @@ function setupLayout(updateShortcuts) {
   const names = {
     projects: "Projects",
     diff_files: "Changed Files",
-    project_files: "All Files",
+    worktree_files: "Worktree Files",
     terminal: "Terminal",
     pull_requests: "Pull Requests",
+    project_tree: "Project Files",
   };
   const defaults = {
     version: 1,
@@ -2191,9 +2304,10 @@ function setupLayout(updateShortcuts) {
       panels: {
         projects: { position: "left", slot: 1, visible: true },
         diff_files: { position: "left", slot: 2, visible: true },
-        project_files: { position: "left", slot: 2, visible: false },
+        worktree_files: { position: "left", slot: 2, visible: false },
         terminal: { position: "bottom", slot: 1, visible: false },
         pull_requests: { position: "left", slot: 1, visible: false },
+        project_tree: { position: "left", slot: 2, visible: false },
       },
     },
   };
@@ -2262,7 +2376,8 @@ function setupLayout(updateShortcuts) {
       control.hidden = name === "pull_requests" && !state.githubEnabled;
       const visible = !control.hidden && activeSlots.get(key) === name;
       const activity = $("activity-" + position);
-      if (!node.hidden && scroll) panel.scrollTop = scroll.scrollTop;
+      if (name === "project_tree") saveProjectTreeScroll();
+      else if (!node.hidden && scroll) panel.scrollTop = scroll.scrollTop;
       if (control.parentElement !== activity) activity.append(control);
       if (node.parentElement !== host) host.append(node);
       node.hidden = !visible;
@@ -2277,8 +2392,9 @@ function setupLayout(updateShortcuts) {
       second.hidden = !activeSlots.has(slotKey(side, 2));
       $("dock-" + side).hidden = first.hidden && second.hidden;
     }
-    for (const { node, scroll, scrollTop } of panels) {
-      if (!node.hidden && scroll && scrollTop !== undefined) scroll.scrollTop = scrollTop;
+    for (const { name, node, scroll, scrollTop } of panels) {
+      const top = name === "project_tree" ? state.displayedProjectTree?.view.scrollTop : scrollTop;
+      if (!node.hidden && scroll && top !== undefined) scroll.scrollTop = top;
     }
     terminalToggle.setAttribute("aria-expanded", String(!$("panel-terminal").hidden));
   }
@@ -2494,6 +2610,10 @@ function setup() {
   });
   $("refresh-pull-requests").addEventListener("click", () => refreshPullRequests());
   $("refresh-changes").addEventListener("click", refreshChangedFiles);
+  $("refresh-project-tree").addEventListener("click", async () => {
+    const projectId = state.project?.id;
+    if (await refreshRepository() && state.project?.id === projectId) void loadProjectTree();
+  });
   for (const id of ["scope", "base-ref", "target-ref"]) {
     $(id).addEventListener("change", () => {
       state.pullRequestRange = null;
@@ -2524,7 +2644,8 @@ function setup() {
   }
   $("open-editor").addEventListener("click", openEditor);
   $("file-list").addEventListener("keydown", handleFileListKey);
-  $("project-file-list").addEventListener("keydown", handleFileListKey);
+  $("worktree-file-list").addEventListener("keydown", handleFileListKey);
+  $("project-tree-list").addEventListener("keydown", handleFileListKey);
   $("find-file").addEventListener("click", () => openSearch("file"));
   $("find-text").addEventListener("click", () => openSearch("grep"));
   $("search-form").addEventListener("submit", search);

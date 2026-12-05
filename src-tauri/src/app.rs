@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use nod_core::features::diff::model::{
-    BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
+    BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, ProjectTreeEntry,
+    TreeEntry,
 };
 use nod_core::features::diff::service::DiffService;
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort, service::EditorService};
 use nod_core::features::github::model::{PullRequestCheckoutResult, PullRequestListResponse};
 use nod_core::features::github::service::GithubService;
 use nod_core::features::repo::model::{
-    CommitInfo, ProjectContext, RepoContext, WorkspaceContext, WorktreeInfo,
+    project_tree_worktrees, CommitInfo, ProjectContext, RepoContext, WorkspaceContext, WorktreeInfo,
 };
 use nod_core::features::repo::port::ProjectsStore;
 use nod_core::features::repo::projects::{
@@ -774,6 +775,30 @@ impl NodService {
         project
             .viewed
             .set_viewed(&wt.id, scope, target_ref, path, content_hash, viewed)
+    }
+
+    pub fn list_project_tree(
+        &self,
+        label: &str,
+        project_id: &str,
+        dir: Option<&str>,
+    ) -> Result<Vec<ProjectTreeEntry>, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        let root = project.repo.root_dir();
+        let worktrees = project_tree_worktrees(root, &project.repo.list_worktrees()?);
+        project.diff.list_project_tree(root, &worktrees, dir)
+    }
+
+    pub fn read_project_file(
+        &self,
+        label: &str,
+        project_id: &str,
+        path: &str,
+    ) -> Result<FileContentResponse, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        let root = project.repo.root_dir();
+        let worktrees = project_tree_worktrees(root, &project.repo.list_worktrees()?);
+        project.diff.read_project_file(root, &worktrees, path)
     }
 
     pub fn list_worktree_tree(

@@ -586,6 +586,40 @@ mod tests {
     }
 
     #[test]
+    fn project_tree_worktrees_use_paths_relative_to_the_registered_root() {
+        use crate::features::repo::model::project_tree_worktrees;
+
+        let (svc, _) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            ..FakeGit::default()
+        });
+        let original = svc.list_worktrees().unwrap().remove(0);
+        let worktrees = [
+            "/repo",
+            "/repo/main",
+            "/repo/worktrees/feat",
+            "/repo-other/main",
+        ]
+        .into_iter()
+        .map(|path| WorktreeInfo {
+            id: worktree_id_for(path),
+            branch: path.rsplit('/').next().unwrap().to_string(),
+            path: path.to_string(),
+            ..original.clone()
+        })
+        .collect::<Vec<_>>();
+
+        let paths = project_tree_worktrees("/repo", &worktrees);
+        assert_eq!(paths.len(), 3);
+        for (relative, worktree) in ["", "main", "worktrees/feat"].into_iter().zip(&worktrees) {
+            assert_eq!(paths[relative].worktree_id, worktree.id);
+            assert_eq!(paths[relative].branch, worktree.branch);
+        }
+        let paths_from_fs_root = project_tree_worktrees("/", &worktrees);
+        assert_eq!(paths_from_fs_root["repo/worktrees/feat"].branch, "feat");
+    }
+
+    #[test]
     fn list_worktrees_excludes_bare_entry() {
         let (svc, _) = service(FakeGit {
             worktree_list: bare_layout_list(),

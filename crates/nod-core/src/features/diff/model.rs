@@ -146,6 +146,21 @@ impl DiffEntryContent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectTreeEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+    pub worktree: Option<ProjectTreeWorktree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectTreeWorktree {
+    pub worktree_id: String,
+    pub branch: String,
+}
+
 /// Result of a bounded regular file read (`read_worktree_file`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRead {

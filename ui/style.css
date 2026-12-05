@@ -259,6 +259,9 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .tree-file { display: block; width: 100%; }
 .directory { padding-left: 9px; }
 .directory summary { cursor: pointer; padding: 4px 0; overflow-wrap: anywhere; }
+.tree-branch { color: var(--muted); font-size: .85em; margin-inline-start: .6em; }
+.directory summary[aria-current="true"] { font-weight: 600; }
+.directory summary[aria-current="true"] .tree-branch { color: inherit; }
 .tree-file.is-ignored, .directory.is-ignored > summary { color: var(--muted); opacity: .65; }
 .directory.is-ignored > summary::marker { color: #747d8c; }
 .tree-file.is-ignored:is(:hover, :focus-visible, [aria-current="true"]),

@@ -307,6 +307,36 @@ fn search_and_tree_hide_external_symlinks_and_metadata_aliases() {
 }
 
 #[test]
+fn project_tree_never_follows_directory_links() {
+    let fixture = GitFixture::new();
+    let bare = fixture.init(true);
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("example.txt"), "outside").unwrap();
+    let inside = fixture.path().join("inside");
+    fs::create_dir(&inside).unwrap();
+    fs::write(inside.join("example.txt"), "inside").unwrap();
+    symlink_dir(outside.path(), &fixture.path().join("external")).unwrap();
+    symlink_dir(&inside, &fixture.path().join("alias")).unwrap();
+    let service = fixture.service(&bare, Arc::new(RecordingEditor::default()));
+    let workspace = service.get_workspace_context("main").unwrap();
+    let project = &workspace.projects[0];
+    let root = service
+        .list_project_tree("main", &project.id, None)
+        .unwrap();
+    for name in ["external", "alias"] {
+        assert!(!root.iter().any(|entry| entry.name == name));
+        assert!(matches!(
+            service.list_project_tree("main", &project.id, Some(name)),
+            Err(AppError::PathOutOfBounds(_))
+        ));
+        assert!(matches!(
+            service.read_project_file("main", &project.id, &format!("{name}/example.txt")),
+            Err(AppError::PathOutOfBounds(_))
+        ));
+    }
+}
+
+#[test]
 fn untracked_symlink_diff_displays_only_link_target() {
     let fixture = GitFixture::new();
     let repo = fixture.init(false);

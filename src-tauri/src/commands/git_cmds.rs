@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use nod_core::features::diff::model::{
-    BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
+    BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, ProjectTreeEntry,
+    TreeEntry,
 };
 use nod_core::features::editor::model::ExternalEditor;
 use nod_core::features::repo::model::{CommitInfo, ProjectContext, RepoContext, WorkspaceContext};
@@ -163,6 +164,34 @@ pub(crate) async fn set_file_viewed(
             &content_hash,
             viewed,
         )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn list_project_tree(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+    dir: Option<String>,
+) -> Result<Vec<ProjectTreeEntry>, AppError> {
+    let label = window.label().to_owned();
+    call_service(service, move |nod| {
+        nod.list_project_tree(&label, &project_id, dir.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn read_project_file(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+    path: String,
+) -> Result<FileContentResponse, AppError> {
+    let label = window.label().to_owned();
+    call_service(service, move |nod| {
+        nod.read_project_file(&label, &project_id, &path)
     })
     .await
 }

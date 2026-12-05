@@ -124,6 +124,9 @@ fn discovers_bare_worktrees_and_refreshes_context() {
         &["worktree", "add", "-b", "review", "../review", "main"],
     );
 
+    fs::write(fixture.path().join(".git"), "gitdir: ./.bare\n").unwrap();
+    fs::write(fixture.path().join("AGENTS.md"), "# Project instructions\n").unwrap();
+
     let service = start(&fixture, fixture.path());
     let context = service.get_repo_context("main").unwrap();
     assert!(context.is_bare);
@@ -148,6 +151,86 @@ fn discovers_bare_worktrees_and_refreshes_context() {
         .iter()
         .any(|wt| wt.branch == "review" && !wt.is_main));
 
+    fs::create_dir(fixture.path().join("review/src")).unwrap();
+    fs::write(
+        fixture.path().join("review/src/example.txt"),
+        "linked worktree\n",
+    )
+    .unwrap();
+    let project_id = &service.get_workspace_context("main").unwrap().projects[0].id;
+    let root = service.list_project_tree("main", project_id, None).unwrap();
+    assert!(root
+        .iter()
+        .all(|entry| !matches!(entry.name.as_str(), ".git" | ".bare")));
+    assert_eq!(
+        root.iter()
+            .filter_map(|entry| entry.worktree.as_ref().map(|wt| (entry, wt)))
+            .map(|(entry, wt)| (entry.path.as_str(), wt.branch.as_str()))
+            .collect::<Vec<_>>(),
+        [("main", "main"), ("review", "review")]
+    );
+    for entry in root.iter().filter(|entry| entry.worktree.is_some()) {
+        let worktree = entry.worktree.as_ref().unwrap();
+        assert!(
+            entry.is_dir
+                && context
+                    .worktrees
+                    .iter()
+                    .any(|wt| wt.id == worktree.worktree_id)
+        );
+    }
+    let instructions = service
+        .read_project_file("main", project_id, "AGENTS.md")
+        .unwrap();
+    assert_eq!(instructions.content, "# Project instructions\n");
+    assert_eq!(instructions.language, "markdown");
+    assert!(instructions.worktree_id.is_empty());
+    for path in [
+        "..",
+        "review/../AGENTS.md",
+        "/AGENTS.md",
+        "C:/AGENTS.md",
+        ".git",
+        ".bare",
+        "review/.git",
+    ] {
+        assert!(
+            matches!(
+                service.list_project_tree("main", project_id, Some(path)),
+                Err(AppError::PathOutOfBounds(_))
+            ),
+            "{path}"
+        );
+        assert!(
+            matches!(
+                service.read_project_file("main", project_id, path),
+                Err(AppError::PathOutOfBounds(_))
+            ),
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        service.list_project_tree("main", project_id, Some("review/src")),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        service.read_project_file("main", project_id, "review/src/example.txt"),
+        Err(AppError::InvalidInput(_))
+    ));
+    #[cfg(windows)]
+    assert!(matches!(
+        service.read_project_file("main", project_id, "REVIEW/src/example.txt"),
+        Err(AppError::PathOutOfBounds(_) | AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.list_project_tree("main", "unknown", None),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.read_project_file("main", "unknown", "AGENTS.md"),
+        Err(AppError::NotFound(_))
+    ));
+
     fixture.git(&bare, &["worktree", "add", "-b", "late", "../late", "main"]);
     let current = service.get_repo_context("main").unwrap();
     assert_eq!(current.worktrees.len(), 3);
@@ -156,6 +239,36 @@ fn discovers_bare_worktrees_and_refreshes_context() {
         .get_repo_context("main")
         .unwrap();
     assert_eq!(linked, current);
+}
+
+#[test]
+fn normal_project_tree_represents_the_root_worktree_as_one_entry() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::write(repo.join("README.md"), "worktree file").unwrap();
+    let service = start(&fixture, &repo);
+    let workspace = service.get_workspace_context("main").unwrap();
+    let project = &workspace.projects[0];
+    let entries = service
+        .list_project_tree("main", &project.id, None)
+        .unwrap();
+    let [root] = entries.as_slice() else {
+        panic!("expected the root worktree as the only entry");
+    };
+    assert_eq!(root.name, "repo");
+    assert!(root.path.is_empty() && root.is_dir);
+    assert_eq!(
+        root.worktree.as_ref().unwrap().worktree_id,
+        project.repo.worktrees[0].id
+    );
+    assert!(matches!(
+        service.read_project_file("main", &project.id, "README.md"),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        service.list_project_tree("main", &project.id, Some("src")),
+        Err(AppError::InvalidInput(_))
+    ));
 }
 
 #[test]
@@ -797,6 +910,21 @@ fn window_labels_scope_projects_search_worktrees_and_pull_requests() {
         panic!("expected one project in win-1")
     };
     for (label, visible, hidden) in [("main", a, b), ("win-1", b, a)] {
+        assert_eq!(
+            service
+                .list_project_tree(label, &visible.id, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            service.list_project_tree(label, &hidden.id, None),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.read_project_file(label, &hidden.id, "window.txt"),
+            Err(AppError::NotFound(_))
+        ));
         let mut query = SearchQuery {
             worktree_id: format!("project:{}", visible.id),
             pattern: "window.txt".into(),

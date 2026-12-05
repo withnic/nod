@@ -306,8 +306,8 @@ paths with `nod path1 path2`. Each project has its own worktree group. Select
 any worktree to change the review target and project path. Use **×** to remove
 a project from the list.
 
-Use the **Settings** gear to assign Projects, Changed Files, All Files and
-Terminal to either slot on any edge. Set their initial visibility, default dock
+Use the **Settings** gear to assign Projects, Changed Files, Worktree Files,
+Terminal, Pull Requests and Project Files to either slot on any edge. Set their initial visibility, default dock
 sizes and project path bar position or size. The outer icon bars toggle panels
 for the current window. Drag a dock divider to resize it for the current
 window. **Save** writes the default layout to `settings.jsonc`.
@@ -316,9 +316,42 @@ window. **Save** writes the default layout to `settings.jsonc`.
 
 **Annotate** shows blame on tracked source lines in file and diff views.
 Markdown files have **Source** and **Preview** modes, supported images open
-inline, and ignored entries are dimmed in **All Files**. Both search modes
+inline, and ignored entries are dimmed in **Worktree Files**. Both search modes
 support current-worktree, current-project and all-project scopes, extension
 filters and an **Include test files** checkbox.
+
+**Worktree Files** shows the selected worktree. **Project Files** starts at the
+project root and labels worktree folders with their branches. Files inside a
+worktree open with that worktree's Annotate and external editor actions while
+the current review target stays selected. Files alongside the worktrees open
+read-only, with Markdown and image previews. **Refresh project files** reloads
+the tree, and nod remembers expanded folders for each project until exit.
+Settings reads the legacy `layout.panels.project_files` key and writes it as
+`worktree_files` the next time you save.
+
+### Phase 16 manual checks
+
+1. With an older `settings.jsonc` containing `layout.panels.project_files`,
+   reload Settings. Check that **Worktree Files** uses the existing placement
+   and shows the selected worktree. Save settings and verify that the panel is
+   now stored as `worktree_files`.
+2. Open a `.bare` project with two worktrees and a root-level `AGENTS.md`.
+   Open **Project Files**. Check the root, both branch labels, and the active
+   worktree highlight. Open `AGENTS.md`, switch between **Source** and
+   **Preview**, and verify that Annotate, Open in editor and Send to terminal
+   are disabled.
+3. Expand a different worktree in **Project Files**. Check that ignored
+   entries are dimmed. Open a tracked text file, turn on **Annotate**, and open
+   it in an external editor. Confirm that Worktrees selection, the diff scope
+   and the terminal session stay on the original worktree. Use Back and Forward
+   to revisit both files.
+4. Open a regular repository and check that **Project Files** starts with one
+   root worktree entry.
+5. Expand folders and scroll in **Project Files**. Switch to **Changed Files**
+   and **Worktree Files** and back using the outer icons. Check that each
+   panel keeps its expanded folders and scroll position. Switch projects and
+   back to check that each remembers its own folders. Add a file to the project
+   root and use **Refresh project files** to make it appear.
 
 ### Phase 09 manual checks
 
@@ -327,12 +360,12 @@ filters and an **Include test files** checkbox.
    and Forward across projects. Use the Worktrees refresh icon, remove a project with **×**,
    and restart while retaining a project to check persistence. Remove the last
    project and check the **Add project** prompt.
-2. Set **Changed Files** and **All Files** to the same side and slot. Open All
+2. Set **Changed Files** and **Worktree Files** to the same side and slot. Open Worktree
    Files, expand a folder and scroll. Switch via the outer icons and switch
    back. Check that the folder, selected item and scroll position persist.
    Click the active icon again to hide the panel, then reopen it.
 3. Open `settings.jsonc` from Settings. Set `diff_files` to `right` slot `1` and
-   `project_files` to `right` slot `2`, with both visible, then reload. Check
+   `worktree_files` to `right` slot `2`, with both visible, then reload. Check
    vertical stacking and that either remaining panel fills the dock when the
    other is hidden. Hide both and check that only the icon bar remains. Move
    panels to the top, bottom and left, test horizontal slot placement on the
@@ -344,7 +377,7 @@ filters and an **Include test files** checkbox.
 4. Toggle **Annotate** in a tracked file and in Unified and Split diffs.
    Switch a Markdown file containing bold text, headings and a table between
    **Source** and **Preview**. Open a JPG or PNG and check its size and
-   dimensions. Inspect an ignored file and directory in **All Files**.
+   dimensions. Inspect an ignored file and directory in **Worktree Files**.
    Search across both projects with an extension filter, toggle **Include
    test files**, and open a result from the other project.
 5. On Windows, select terminal text and press `Ctrl+C`, then verify the copied

@@ -126,9 +126,16 @@
       </div>
       <div id="file-list" class="file-list" role="group" aria-label="Changed files" tabindex="0"></div>
     </section>
-    <section id="panel-project-files" class="panel" aria-labelledby="all-files-title" hidden>
-      <header class="section-bar"><h2 id="all-files-title">All Files</h2></header>
-      <div id="project-file-list" class="file-list" role="group" aria-label="All files" tabindex="0"></div>
+    <section id="panel-worktree-files" class="panel" aria-labelledby="worktree-files-title" hidden>
+      <header class="section-bar"><h2 id="worktree-files-title">Worktree Files</h2></header>
+      <div id="worktree-file-list" class="file-list" role="group" aria-label="Worktree files" tabindex="0"></div>
+    </section>
+    <section id="panel-project-tree" class="panel" aria-labelledby="project-tree-title" hidden>
+      <header class="section-bar">
+        <h2 id="project-tree-title">Project Files</h2>
+        <button id="refresh-project-tree" class="icon-button" type="button" aria-label="Refresh project files" title="Refresh project files" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
+      </header>
+      <div id="project-tree-list" class="file-list" role="group" aria-label="Project files" tabindex="0"></div>
     </section>
     <section id="panel-terminal" class="panel" aria-label="Terminal" hidden>
       <div class="terminal-bar">
@@ -145,7 +152,8 @@
   <template id="panel-icons">
     <span data-icon="projects"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18m-12 0v11"/></svg></span>
     <span data-icon="diff-files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h5m-2.5-2.5v5M8 17h5"/></svg></span>
-    <span data-icon="project-files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z"/></svg></span>
+    <span data-icon="worktree-files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z"/></svg></span>
+    <span data-icon="project-tree"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h6l2 2h6v5H3zM6 11v9h6m-6-5h6m2-1h6v3h-6zm0 5h6v3h-6z"/></svg></span>
     <span data-icon="terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span>
     <span data-icon="pull-requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17v-6a6 6 0 0 0-6-6m2-2-2 2 2 2"/></svg></span>
   </template>

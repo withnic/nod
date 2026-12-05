@@ -334,6 +334,8 @@ fn all_ipc_commands_are_registered() {
         "git_cmds::list_worktree_diff",
         "git_cmds::get_diff_file_detail",
         "git_cmds::set_file_viewed",
+        "git_cmds::list_project_tree",
+        "git_cmds::read_project_file",
         "git_cmds::list_worktree_tree",
         "git_cmds::read_worktree_file",
         "git_cmds::search_worktrees",
@@ -362,7 +364,7 @@ fn all_ipc_commands_are_registered() {
 fn frontend_invokes_only_registered_commands() {
     let source = read(&workspace_root().join("ui/app.js"));
     let commands = registered_ipc_commands();
-    assert_eq!(commands.len(), 24);
+    assert_eq!(commands.len(), 26);
     let registered: BTreeSet<_> = commands
         .iter()
         .map(|name| name.rsplit("::").next().expect("command name"))

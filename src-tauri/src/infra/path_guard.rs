@@ -52,6 +52,56 @@ pub fn resolve_in_worktree(worktree_path: &str, rel_path: &str) -> Result<PathBu
     Ok(resolved)
 }
 
+/// Project paths must retain their listed spelling and cannot traverse links.
+pub(super) fn resolve_in_project(root_dir: &str, rel_path: &str) -> Result<PathBuf, AppError> {
+    validate_rel_path(rel_path)?;
+    let root = canonical_worktree(root_dir)?;
+    if path_to_normalized_string(&root)? != root_dir {
+        return Err(out_of_bounds("project root has changed"));
+    }
+    let mut path = root.clone();
+    for component in rel_path.split('/').filter(|part| !part.is_empty()) {
+        if cfg!(windows) && component.contains(':') {
+            return Err(out_of_bounds("drive or stream component is not allowed"));
+        }
+        #[cfg(target_os = "macos")]
+        if !fs::read_dir(&path)
+            .map_err(|err| io_error("failed to inspect project directory", &err))?
+            .any(|entry| entry.is_ok_and(|entry| entry.file_name() == component))
+        {
+            return Err(AppError::NotFound(rel_path.to_string()));
+        }
+        path.push(component);
+        let meta = fs::symlink_metadata(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => AppError::NotFound(rel_path.to_string()),
+            _ => io_error("failed to inspect project path", &err),
+        })?;
+        if is_link(&meta) {
+            return Err(out_of_bounds("project path traverses a link"));
+        }
+    }
+    let resolved = dunce::canonicalize(&path)
+        .map_err(|err| io_error("failed to resolve project path", &err))?;
+    validate_resolved_path(&root, &resolved)?;
+    if resolved.as_os_str() != path.as_os_str() {
+        return Err(out_of_bounds("project path must use its original spelling"));
+    }
+    Ok(resolved)
+}
+
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
 fn validate_resolved_path(root: &Path, resolved: &Path) -> Result<(), AppError> {
     let inner = resolved
         .strip_prefix(root)
