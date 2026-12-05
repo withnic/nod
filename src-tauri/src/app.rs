@@ -14,7 +14,9 @@ use nod_core::features::repo::model::{
 use nod_core::features::repo::port::ProjectsStore;
 use nod_core::features::repo::projects::{project_id_for, ProjectEntry, ProjectsState};
 use nod_core::features::repo::service::RepoService;
-use nod_core::features::search::model::{SearchMatch, SearchQuery, SearchTarget, ALL_WORKTREES};
+use nod_core::features::search::model::{
+    SearchMatch, SearchQuery, SearchTarget, ALL_WORKTREES, PROJECT_SCOPE_PREFIX,
+};
 use nod_core::features::search::service::SearchService;
 use nod_core::features::viewed::service::ViewedService;
 use nod_core::shared::clock::Clock;
@@ -422,18 +424,36 @@ impl NodService {
     }
 
     pub fn search_worktrees(&self, query: &SearchQuery) -> Result<Vec<SearchMatch>, AppError> {
-        let worktrees = if query.worktree_id == ALL_WORKTREES {
-            // The current frontend can only open matches from the active project's list.
-            self.active_project()?
-                .map(|project| project.repo.list_worktrees())
-                .transpose()?
-                .unwrap_or_default()
+        let scope = query.worktree_id.as_str();
+        let project_id = scope.strip_prefix(PROJECT_SCOPE_PREFIX);
+        let worktrees = if scope == ALL_WORKTREES || project_id.is_some() {
+            let mut projects = self
+                .workspace
+                .read()
+                .map_err(workspace_lock_error)?
+                .projects
+                .clone();
+            if let Some(id) = project_id {
+                projects.retain(|project| project.id == id);
+                if projects.is_empty() {
+                    return Err(AppError::NotFound(format!("project {id}")));
+                }
+            } else if projects.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut worktrees = Vec::new();
+            for project in projects {
+                worktrees.extend(project.repo.list_worktrees()?);
+            }
+            worktrees
         } else {
-            vec![self.resolve_worktree(&query.worktree_id)?.1]
+            vec![self.resolve_worktree(scope)?.1]
         };
         let targets = worktrees
             .into_iter()
             .map(|wt| SearchTarget {
+                project_id: wt.project_id,
+                project_name: wt.project_name,
                 id: wt.id,
                 name: wt.name,
                 path: wt.path,

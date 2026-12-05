@@ -6,8 +6,8 @@ use std::sync::Arc;
 use regex::RegexBuilder;
 
 use super::model::{
-    truncate_line_text, SearchMatch, SearchQuery, SearchRequest, SearchTarget, DEFAULT_MAX_RESULTS,
-    MAX_PATTERN_BYTES, MAX_RESULTS_LIMIT,
+    normalize_extensions, truncate_line_text, SearchMatch, SearchQuery, SearchRequest,
+    SearchTarget, DEFAULT_MAX_RESULTS, MAX_PATTERN_BYTES, MAX_RESULTS_LIMIT,
 };
 use super::port::SearchPort;
 use crate::shared::error::AppError;
@@ -22,7 +22,6 @@ impl SearchService {
     }
 
     /// Searches `targets` in order until `max_results` matches are collected.
-    /// `targets` is the single resolved worktree, or every worktree for `"all"`.
     pub fn search(
         &self,
         query: &SearchQuery,
@@ -37,6 +36,8 @@ impl SearchService {
             }
             let hits = self.port.search(target, &request, remaining)?;
             out.extend(hits.into_iter().take(remaining).map(|hit| SearchMatch {
+                project_id: target.project_id.clone(),
+                project_name: target.project_name.clone(),
                 worktree_id: target.id.clone(),
                 worktree_name: target.name.clone(),
                 path: hit.path,
@@ -77,6 +78,8 @@ pub fn validate_query(query: &SearchQuery) -> Result<SearchRequest, AppError> {
     Ok(SearchRequest {
         mode: query.mode,
         matcher,
+        extensions: normalize_extensions(&query.extensions),
+        include_tests: query.include_tests,
         max_results: clamp_max_results(query.max_results),
     })
 }
@@ -145,12 +148,16 @@ mod tests {
             case_sensitive: false,
             regex: false,
             max_results: 0,
+            extensions: Vec::new(),
+            include_tests: true,
         }
     }
 
     fn targets(n: usize) -> Vec<SearchTarget> {
         (0..n)
             .map(|i| SearchTarget {
+                project_id: "project-id".into(),
+                project_name: "project".into(),
                 id: format!("{i:016x}"),
                 name: format!("wt{i}"),
                 path: format!("/repo/wt{i}"),

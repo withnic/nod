@@ -388,6 +388,8 @@ fn browses_files_and_searches_one_or_all_worktrees() {
         case_sensitive: false,
         regex: false,
         max_results: 100,
+        extensions: Vec::new(),
+        include_tests: true,
     };
     let results = service.search_worktrees(&query).unwrap();
     assert_eq!(results.len(), 1);
@@ -460,6 +462,8 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
                 case_sensitive: true,
                 regex: false,
                 max_results: 10,
+                extensions: Vec::new(),
+                include_tests: true,
             })
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -562,10 +566,12 @@ fn workspace_routes_diff_and_viewed_to_each_repository() {
             case_sensitive: false,
             regex: false,
             max_results: 10,
+            extensions: Vec::new(),
+            include_tests: true,
         })
         .unwrap();
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].worktree_id, *first_id);
+    let worktree_ids: Vec<_> = matches.iter().map(|hit| hit.worktree_id.as_str()).collect();
+    assert_eq!(worktree_ids, [first_id.as_str(), second_id.as_str()]);
 
     let mark = |id: &str| {
         let files = changes(&service, id);
@@ -709,4 +715,131 @@ fn dialog_adds_activates_and_cancels_without_duplicate_registration() {
     assert_eq!(workspace.projects.len(), 2);
     assert_eq!(workspace.active_project_id, Some(existing.id));
     assert_eq!(fs::read(registry).unwrap(), before);
+}
+
+#[test]
+fn search_filters_and_scopes_work_across_projects_in_both_modes() {
+    let first = GitFixture::new();
+    let second = GitFixture::new();
+    let roots = [first.init(false), second.init(false)];
+    first.git(&roots[0], &["commit", "--allow-empty", "-m", "initial"]);
+    let linked = first.path().join("linked");
+    first.git(
+        &roots[0],
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+
+    for root in roots.iter().chain(std::iter::once(&linked)) {
+        for file in [
+            "needle.go",
+            "needle_test.go",
+            "needle.py",
+            "test_needle.py",
+            "needle.md",
+        ] {
+            fs::write(root.join(file), "first line\nneedle\n").unwrap();
+        }
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    let service = start_workspace(state.path(), &roots, []).unwrap();
+    let workspace = service.get_workspace_context().unwrap();
+    let a = &workspace.projects[0];
+    let b = &workspace.projects[1];
+    assert_eq!(a.repo.worktrees.len(), 2);
+    let b_worktree = &b.repo.worktrees[0];
+
+    for mode in [SearchMode::File, SearchMode::Grep] {
+        let mut query = SearchQuery {
+            worktree_id: "all".into(),
+            pattern: "needle".into(),
+            mode,
+            case_sensitive: true,
+            regex: false,
+            max_results: 0,
+            extensions: vec![".GO".into(), "py".into(), " ".into(), "go".into()],
+            include_tests: false,
+        };
+        let hits = service.search_worktrees(&query).unwrap();
+        assert_eq!(hits.len(), 6);
+        for (project, worktree) in workspace.projects.iter().flat_map(|project| {
+            project
+                .repo
+                .worktrees
+                .iter()
+                .map(move |worktree| (project, worktree))
+        }) {
+            let mut paths: Vec<_> = hits
+                .iter()
+                .filter(|hit| hit.worktree_id == worktree.id)
+                .map(|hit| {
+                    assert_eq!(hit.project_id, project.id);
+                    assert_eq!(hit.project_name, project.name);
+                    assert_eq!(hit.worktree_name, worktree.name);
+                    assert_eq!(hit.line, (mode == SearchMode::Grep).then_some(2));
+                    hit.path.as_str()
+                })
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, ["needle.go", "needle.py"]);
+        }
+
+        query.include_tests = true;
+        let hits = service.search_worktrees(&query).unwrap();
+        assert_eq!(hits.len(), 12);
+        for test_file in ["needle_test.go", "test_needle.py"] {
+            assert_eq!(hits.iter().filter(|hit| hit.path == test_file).count(), 3);
+        }
+        assert!(hits.iter().all(|hit| hit.path != "needle.md"));
+
+        query.extensions = vec![" MD ".into()];
+        query.worktree_id = format!("project:{}", a.id);
+        let hits = service.search_worktrees(&query).unwrap();
+        let mut ids: Vec<_> = hits
+            .iter()
+            .map(|hit| {
+                assert_eq!(hit.project_id, a.id);
+                assert_eq!(hit.path, "needle.md");
+                hit.worktree_id.as_str()
+            })
+            .collect();
+        ids.sort_unstable();
+        let mut expected: Vec<_> = a
+            .repo
+            .worktrees
+            .iter()
+            .map(|tree| tree.id.as_str())
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
+
+        query.worktree_id = b_worktree.id.clone();
+        let hits = service.search_worktrees(&query).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].worktree_id, b_worktree.id);
+        assert_eq!(hits[0].project_id, b.id);
+        assert_eq!(hits[0].path, "needle.md");
+
+        query.worktree_id = "project:missing".into();
+        assert!(matches!(
+            service.search_worktrees(&query),
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    service.remove_project(&a.id).unwrap();
+    service.remove_project(&b.id).unwrap();
+    for mode in [SearchMode::File, SearchMode::Grep] {
+        let query = SearchQuery {
+            worktree_id: "all".into(),
+            pattern: "needle".into(),
+            mode,
+            case_sensitive: false,
+            regex: false,
+            max_results: 0,
+            extensions: Vec::new(),
+            include_tests: true,
+        };
+        assert!(service.search_worktrees(&query).unwrap().is_empty());
+    }
 }

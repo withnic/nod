@@ -155,6 +155,9 @@ fn walk_search(
             let Some(path) = relative_path(root, entry.path()) else {
                 return WalkState::Continue;
             };
+            if !request.matches_path_filters(&path) {
+                return WalkState::Continue;
+            }
             let found = match request.mode {
                 SearchMode::File if request.matcher.is_match(&path) => vec![SearchHit {
                     match_ranges: request.match_ranges(&path, path.len()),

@@ -238,9 +238,9 @@
 - [ ] `[手動確認]` UI のプロジェクト追加ボタンからネイティブフォルダ選択でプロジェクトを追加・切替・取り外しでき、再起動後も維持される。
 
 ### 検索の絞り込み・複数プロジェクト横断
-- [ ] `[自動テスト]` 拡張子フィルタ（`.go`, `py`, `MD` 等の正規化含む）が File 検索・Grep 検索の双方で正しく絞り込める。
-- [ ] `[自動テスト]` `include_tests = false` で Go (`*_test.go`)・Python (`test_*.py`, `*_test.py`)・JS/TS・Rust 等のテストファイルが除外され、`true` で含まれる。
-- [ ] `[自動テスト]` 単一 worktree / 単一プロジェクト全 worktree (`project:<id>`、未存在 ID は `NotFound`) / 全プロジェクト横断 (`all`、0 件時は空配列) の検索が結合テストで検証されている。
+- [x] `[自動テスト]` 拡張子フィルタ（`.go`, `py`, `MD` 等の正規化含む）が File 検索・Grep 検索の双方で正しく絞り込める。
+- [x] `[自動テスト]` `include_tests = false` で Go (`*_test.go`)・Python (`test_*.py`, `*_test.py`)・JS/TS・Rust 等のテストファイルが除外され、`true` で含まれる。
+- [x] `[自動テスト]` 単一 worktree / 単一プロジェクト全 worktree (`project:<id>`、未存在 ID は `NotFound`) / 全プロジェクト横断 (`all`、0 件時は空配列) の検索が結合テストで検証されている。
 
 ### Git Annotate・gitignore・画像・Markdown
 - [ ] `[自動テスト]` `git blame --porcelain` パーサー（通常コミット・未コミット行・複数行グループ）と `get_file_blame` の実リポジトリ結合テスト（`uncommitted` / `commit` / `range`・未追跡/バイナリ時の空配列返却・`-` 始まり ref 拒否・パストラバーサル拒否）が通る。

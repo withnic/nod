@@ -98,9 +98,11 @@
         <button type="submit">Search</button>
       </div>
       <div class="search-options">
-        <select id="search-worktree" aria-label="Search worktree"></select>
+        <select id="search-worktree" aria-label="Search scope"></select>
         <label><input id="case-sensitive" type="checkbox"> Match case</label>
         <label><input id="regex" type="checkbox"> Regex</label>
+        <input id="search-extensions" type="text" aria-label="File extensions" placeholder="Extensions (e.g. .go, .py, .md)">
+        <label><input id="include-tests" type="checkbox" checked> Include test files</label>
       </div>
     </form>
     <div id="search-status" role="status"></div>

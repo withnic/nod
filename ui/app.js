@@ -3,6 +3,8 @@
 const $ = id => document.getElementById(id);
 const invoke = window.__TAURI__?.core.invoke;
 const state = {
+  projects: [],
+  project: null,
   worktrees: [],
   worktree: null,
   commits: null,
@@ -99,11 +101,13 @@ async function refreshRepository(reload = false) {
   const request = ++state.repoRequest;
   if (reload) status("Refreshing repository…");
   try {
-    const repo = await readAfterViewedWrite(() => invoke("get_repo_context"));
+    const workspace = await readAfterViewedWrite(() => invoke("get_workspace_context"));
     if (request !== state.repoRequest) return;
-    $("repo-path").textContent = repo.root_dir;
-    $("repo-path").title = repo.root_dir;
-    state.worktrees = repo.worktrees;
+    state.projects = workspace.projects;
+    const project = state.projects.find(item => item.id === state.project?.id)
+      ?? state.projects.find(item => item.id === workspace.active_project_id)
+      ?? state.projects[0];
+    showProject(project);
     updateHistoryButtons();
     const selected = state.worktrees.find(tree => tree.id === state.worktree?.id);
     if (!selected) {
@@ -124,7 +128,24 @@ async function refreshRepository(reload = false) {
   }
 }
 
-function selectWorktree(id, scopeArgs = null) {
+function showProject(project) {
+  state.project = project;
+  state.worktrees = project?.repo.worktrees ?? [];
+  const path = project?.repo.root_dir ?? "";
+  $("repo-path").textContent = path;
+  $("repo-path").title = path;
+}
+
+function projectForWorktree(id) {
+  return state.projects.find(project => project.repo.worktrees.some(tree => tree.id === id));
+}
+
+function selectWorktree(id, scopeArgs = null, projectId = null) {
+  const project = projectId
+    ? state.projects.find(item => item.id === projectId)
+    : projectForWorktree(id);
+  if (id != null && !project?.repo.worktrees.some(tree => tree.id === id)) return false;
+  if (project && project !== state.project) showProject(project);
   const previousId = state.worktree?.id;
   state.worktree = state.worktrees.find(tree => tree.id === id) ?? null;
   state.commits = null;
@@ -141,6 +162,7 @@ function selectWorktree(id, scopeArgs = null) {
       detail: { worktree: state.worktree },
     }));
   }
+  return true;
 }
 
 async function loadCommits(worktree) {
@@ -442,7 +464,7 @@ function clearViewer() {
 }
 
 function updateHistoryButtons() {
-  const available = location => state.worktrees.some(tree => tree.id === location.args.worktreeId);
+  const available = location => projectForWorktree(location.args.worktreeId);
   $("history-back").disabled = !state.history.slice(0, Math.max(0, state.historyIndex)).some(available);
   $("history-forward").disabled = !state.history.slice(state.historyIndex + 1).some(available);
 }
@@ -461,7 +483,7 @@ function navigateHistory(direction) {
   for (let index = state.historyIndex + direction; index >= 0 && index < state.history.length; index += direction) {
     const location = state.history[index];
     const { worktreeId } = location.args;
-    if (!state.worktrees.some(tree => tree.id === worktreeId)) continue;
+    if (!projectForWorktree(worktreeId)) continue;
     state.historyIndex = index;
     updateHistoryButtons();
     if (state.worktree?.id !== worktreeId) {
@@ -693,7 +715,8 @@ function openSearch(mode) {
   $("search-title").textContent = mode === "file" ? "Find file" : "Find in files";
   $("search-worktree").replaceChildren(
     option(`Current worktree · ${state.worktree.branch}`, state.worktree.id),
-    option("All worktrees", "all"),
+    option("Current project · All worktrees", "project:" + state.project.id),
+    option("All projects · All worktrees", "all"),
   );
   $("search-results").replaceChildren();
   status("", false, $("search-status"));
@@ -715,22 +738,33 @@ async function search(event) {
     case_sensitive: $("case-sensitive").checked,
     regex: $("regex").checked,
     max_results: 200,
+    extensions: $("search-extensions").value.split(/[\s,]+/).filter(Boolean),
+    include_tests: $("include-tests").checked,
   };
   try {
     const matches = await invoke("search_worktrees", { query });
     if (request !== state.searchRequest || !$("search").open) return;
     status(matches.length ? `${matches.length} results` : "No results.", false, feedback);
+    const showProjectName = state.projects.length > 1;
     results.replaceChildren(...matches.map(match => {
       const line = match.line == null ? "" : `:${match.line}:${match.column}`;
       const hit = button(null, () => {
+        const alreadySelected = state.worktree?.id === match.worktree_id
+          && (!match.project_id || state.project?.id === match.project_id);
+        if (!alreadySelected && !selectWorktree(match.worktree_id, null, match.project_id)) {
+          status("The worktree is unavailable. Refresh the workspace and try again.", true, feedback);
+          return;
+        }
         $("search").close();
-        if (state.worktree?.id !== match.worktree_id) selectWorktree(match.worktree_id);
         const search = match.line == null ? null : {
           line: match.line, snippet: match.line_text, ranges: match.match_ranges,
         };
         void openFile("file", match.path, search);
       }, "search-hit");
-      const label = element("span", `${match.worktree_name} / `);
+      const names = showProjectName && match.project_name
+        ? [match.project_name, match.worktree_name]
+        : [match.worktree_name];
+      const label = element("span", names.join(" / ") + " / ");
       appendSearchHighlights(label, match.path, query.mode === "file" ? match.match_ranges : []);
       label.append(line);
       hit.append(label);

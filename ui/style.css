@@ -169,6 +169,8 @@ dialog::backdrop { background: #05080bb8; }
 #search-form .section-bar { padding: 0 0 10px; }
 #pattern { flex: 1; min-width: 0; }
 .search-options { padding-block: 9px; flex-wrap: wrap; }
+#search-extensions { flex: 1 1 220px; min-width: 0; }
+.search-options label { white-space: nowrap; }
 #search-status { color: var(--muted); padding-block: 5px; }
 #search-results { max-height: 48vh; overflow: auto; }
 .search-hit { display: grid; width: 100%; gap: 3px; overflow-wrap: anywhere; }

@@ -288,6 +288,8 @@ fn search_and_tree_hide_external_symlinks_and_metadata_aliases() {
                 case_sensitive: true,
                 regex: false,
                 max_results: 10,
+                extensions: Vec::new(),
+                include_tests: true,
             })
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -417,6 +419,8 @@ fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
         case_sensitive: true,
         regex: false,
         max_results: 10,
+        extensions: Vec::new(),
+        include_tests: true,
     };
     let assert_visible = || {
         let results = service.search_worktrees(&query).unwrap();

@@ -164,6 +164,8 @@ fn reviews_changes_across_bare_worktrees() {
             case_sensitive: true,
             regex: false,
             max_results: 10,
+            extensions: Vec::new(),
+            include_tests: true,
         };
         let single = service.search_worktrees(&query).unwrap();
         assert_eq!(single.len(), 1);
