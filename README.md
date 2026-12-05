@@ -1,5 +1,7 @@
 # nod
 
+![nod — a lightweight native code review editor for parallel Git worktrees](docs/images/nod-banner.jpg)
+
 A lightweight native code review editor for quickly reviewing and approving
 ("nodding" at) changes that AI coding agents made in parallel across Git
 worktrees (`.bare` layouts and regular repositories).
