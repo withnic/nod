@@ -185,7 +185,7 @@ filters and an **Include test files** checkbox.
 
 1. Add a second repository with **+** and select worktrees across both projects.
    Check the project path, scope, diff data, dirty and viewed counts, and Back
-   and Forward across projects. Use **Refresh**, remove a project with **×**,
+   and Forward across projects. Use the Worktrees refresh icon, remove a project with **×**,
    and restart while retaining a project to check persistence. Remove the last
    project and check the **Add project** prompt.
 2. Set **Changed Files** and **All Files** to the same side and slot. Open All

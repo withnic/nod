@@ -24,14 +24,16 @@
   <div class="workspace" id="workspace">
     <div id="project-bar"><span id="repo-path"></span></div>
     <div class="dock-frame">
-      <div class="activity-bar" id="activity-top" role="group" aria-label="top panels" hidden></div>
+      <div class="activity-strip">
+        <div class="activity-bar" id="activity-top" role="group" aria-label="top panels" hidden></div>
+        <div class="activity-bar" id="activity-left" role="group" aria-label="left panels" hidden></div>
+      </div>
       <div class="dock" id="dock-top" hidden>
         <div class="dock-slot" id="slot-top-1" hidden></div>
         <div class="dock-slot" id="slot-top-2" hidden></div>
         <div class="dock-resize" role="separator" aria-label="Resize top dock"
           aria-orientation="horizontal" tabindex="0"></div>
       </div>
-      <div class="activity-bar" id="activity-left" role="group" aria-label="left panels" hidden></div>
       <div class="dock" id="dock-left" hidden>
         <div class="dock-slot" id="slot-left-1" hidden></div>
         <div class="dock-slot" id="slot-left-2" hidden></div>
@@ -86,13 +88,16 @@
         <h2 id="projects-title">Worktrees</h2>
         <div class="toolbar">
           <button id="add-project" type="button" aria-label="Add project" title="Add project">+</button>
-          <button id="refresh" type="button">Refresh</button>
+          <button id="refresh" class="icon-button" type="button" aria-label="Refresh worktrees" title="Refresh worktrees"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
         </div>
       </header>
       <div id="worktrees"></div>
     </section>
     <section id="panel-diff-files" class="panel" aria-labelledby="changed-title" hidden>
-      <header class="section-bar"><h2 id="changed-title">Changed Files</h2></header>
+      <header class="section-bar">
+        <h2 id="changed-title">Changed Files</h2>
+        <button id="refresh-changes" class="icon-button" type="button" aria-label="Refresh changed files" title="Refresh changed files" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
+      </header>
       <section class="scope" aria-label="Diff scope">
         <label for="scope">Scope</label>
         <select id="scope" disabled>

@@ -95,9 +95,19 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
   min-width: 0;
   min-height: 0;
 }
-#activity-left { grid-area: 2 / 1 / 5 / 2; }
+/* Top panel icons sit at the head of the left strip instead of a band of their own. */
+.activity-strip {
+  grid-area: 1 / 1 / 5 / 2;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.activity-strip:not(:has(> .activity-bar:not([hidden]))) { display: none; }
+.activity-strip > .activity-bar { flex-direction: column; box-shadow: none; background: none; }
+.activity-strip > #activity-left { flex: 1; }
+#activity-top:not([hidden]) + #activity-left:not([hidden]) { border-top: 1px solid var(--line); }
 #activity-right { grid-area: 2 / 5 / 5 / 6; }
-#activity-top { grid-area: 1 / 1 / 2 / 6; }
 #activity-bottom { grid-area: 5 / 1 / 6 / 6; }
 #dock-left { grid-area: 3 / 2 / 4 / 3; width: min(var(--left-size), var(--dock-width-limit, 72cqw)); }
 #dock-right { grid-area: 3 / 4 / 4 / 5; width: min(var(--right-size), var(--dock-width-limit, 72cqw)); }
@@ -145,15 +155,27 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 
 .section-bar, .viewer-bar { justify-content: space-between; padding: 8px 10px; }
 #worktrees { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 8px; }
-.project-group { display: grid; gap: 5px; margin-bottom: 10px; }
-.project-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.project-heading h3 {
-  margin: 0;
-  font-size: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.project-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 2px;
+  margin-bottom: 6px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
 }
+.project-trees { display: grid; gap: 3px; min-width: 0; }
+.project-remove {
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  color: var(--muted);
+  line-height: 1;
+}
+.project-remove:hover:not(:disabled) { color: var(--text); }
+.worktree-project, .project-empty { color: var(--muted); }
+.project-empty { padding: 5px 6px; }
 .worktree { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 8px; text-align: left; }
 .worktree progress { grid-column: 1 / -1; width: 100%; height: 5px; }
 .worktree small { color: var(--muted); white-space: nowrap; }

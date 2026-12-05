@@ -65,15 +65,19 @@ function renderWorktrees() {
     return;
   }
   list.replaceChildren(...state.projects.map(project => {
+    // No heading row: each worktree carries "project: branch", and × sits inside the group.
     const group = element("section", null, "project-group");
-    const header = element("header", null, "project-heading");
-    const title = element("h3", project.name);
-    title.title = project.repo.root_dir;
-    const remove = button("×", () => changeProjects(() => invoke("remove_project", { projectId: project.id })));
+    group.setAttribute("aria-label", project.name);
+    group.title = project.repo.root_dir;
+    const trees = element("div", null, "project-trees");
+    const remove = button("×", () => changeProjects(() => invoke("remove_project", { projectId: project.id })),
+      "project-remove");
     remove.title = "Remove " + project.name;
     remove.setAttribute("aria-label", remove.title);
-    header.append(title, remove);
-    group.append(header);
+    group.append(trees, remove);
+    if (!project.repo.worktrees.length) {
+      trees.append(element("span", project.name + ": no worktrees", "project-empty"));
+    }
     for (const tree of project.repo.worktrees) {
       const progress = element("progress");
       progress.setAttribute("aria-label", tree.branch + " review progress");
@@ -83,10 +87,12 @@ function renderWorktrees() {
       item.title = tree.path;
       item.dataset.worktreeId = tree.id;
       item.setAttribute("aria-pressed", String(tree.id === state.worktree?.id));
-      item.append(element("span", tree.branch, "worktree-name"), element("small"), progress);
+      const name = element("span", null, "worktree-name");
+      name.append(element("span", project.name + ": ", "worktree-project"), tree.branch);
+      item.append(name, element("small"), progress);
       updateWorktreeProgress(item, tree, state.worktrees.indexOf(tree));
       state.worktreeButtons.set(tree.id, item);
-      group.append(item);
+      trees.append(item);
     }
     return group;
   }));
@@ -253,6 +259,7 @@ function populateRefs(scopeArgs = null) {
 function restoreScope(args) {
   $("scope").value = args?.scope ?? "uncommitted";
   $("scope").disabled = !state.worktree;
+  $("refresh-changes").disabled = !state.worktree;
   populateRefs(args);
   updateScopeControls();
 }
@@ -304,6 +311,20 @@ async function loadFiles() {
     renderChanges(args);
   } catch (error) {
     if (request === state.listRequest) note(list, errorMessage(error));
+  }
+}
+
+// Re-read the diff list (and the open diff) without collapsing the All Files tree.
+function refreshChangedFiles() {
+  const worktree = state.worktree;
+  if (!worktree) return;
+  const selection = state.selection;
+  void refreshRepository(); // worktree progress counts
+  if ($("scope").value === "uncommitted") {
+    void loadFiles();
+    if (selection?.kind === "diff") void openFile("diff", selection.path, selection.search, false);
+  } else {
+    void loadCommits(worktree); // also reloads the list and the open diff
   }
 }
 
@@ -1812,6 +1833,7 @@ function setup() {
   $("add-project").addEventListener("click", () =>
     changeProjects(() => invoke("add_project_via_dialog"), { cancelOnNull: true }));
   $("refresh").addEventListener("click", () => refreshRepository(true));
+  $("refresh-changes").addEventListener("click", refreshChangedFiles);
   for (const id of ["scope", "base-ref", "target-ref"]) {
     $(id).addEventListener("change", () => {
       updateScopeControls();
