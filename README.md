@@ -218,6 +218,10 @@ Change the key binding in **Shortcuts** under **Send to terminal**.
    in **Commit**, and the `To` SHA in **Range**. For deletion-only ranges, check
    the before-side numbers with the seven-character SHA of HEAD, the selected
    commit's first parent, or `From`, respectively.
+   In **Split**, drag across several deleted lines within the **Before** column
+   where the **After** column also contains added lines. Check that only the
+   **Before** lines are highlighted and that the paste uses their line numbers
+   and the corresponding before-side SHA.
 3. Keep a tab open in a different worktree or project, return to the source
    file, and send again. Check the absolute path and the brief notice naming
    the destination project and branch. Send to the original worktree tab

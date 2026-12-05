@@ -1070,7 +1070,9 @@ function selectedViewerLines() {
     }
     if (selected.length && !touchesText(selected[0])) selected.shift();
     if (selected.length && !touchesText(selected.at(-1))) selected.pop();
-    return selected;
+    // A text range in one Split column also intersects the other column in DOM order.
+    const side = selected[0]?.side;
+    return side && side === selected.at(-1).side ? selected.filter(line => line.side === side) : selected;
   }
   if (!gutterSelection) return [];
   const { anchor, end } = gutterSelection;
