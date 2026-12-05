@@ -175,22 +175,22 @@ pub struct PullRequestCheckoutResult {
 ## 5. 受け入れ基準チェックリスト
 
 ### Core
-- [ ] `[自動テスト]` `gh pr list` の JSON の解析（欠けたフィールド・未知のフィールド・`reviewDecision` の空文字と `null`・更新日時順の並べ替え）が単体テストで検証されている。
-- [ ] `[自動テスト]` CI の結果の集約（失敗が 1 つ・実行中が 1 つ・すべて成功／NEUTRAL／SKIPPED・`StatusContext` の `ERROR` / `PENDING`・0 件・未知の値）が単体テストで検証されている。
-- [ ] `[自動テスト]` CI のページの選択（失敗したチェック優先・実行中・すべて成功で Checks タブ・github.com 以外の URL や空の URL で Checks タブ・0 件で `None`）と URL の検証（`http://`・別ホスト・`https://github.com.evil.example/`・空白や引用符や制御文字・長すぎる URL を拒否）が単体テストで検証されている。
-- [ ] `[自動テスト]` 手元の worktree との突き合わせ（`pr/<番号>` 優先・フォークでない PR の `head_ref` 一致・フォークの PR は `head_ref` が一致しても対応させない・対応なし）が単体テストで検証されている。
-- [ ] `[自動テスト]` 取り込み先のパス（`.bare` 構成・通常のリポジトリ・親のない root）が単体テストで検証されている。
-- [ ] `[自動テスト]` 偽の `GhPort` を使い、`list_pull_requests` の各 `status`（`ok` / `gh_not_found` / `not_authenticated` / `not_github_repo` / `no_worktree`）、`checkout_pull_request`（既存の worktree を選ぶ・新しく取り込む・パスがすでにある・閉じた PR・範囲外の番号）、`update_pull_request_worktree`（`pr/<番号>` 以外を拒否・未コミットの変更があると拒否・成功）が検証されている。
+- [x] `[自動テスト]` `gh pr list` の JSON の解析（欠けたフィールド・未知のフィールド・`reviewDecision` の空文字と `null`・更新日時順の並べ替え）が単体テストで検証されている。
+- [x] `[自動テスト]` CI の結果の集約（失敗が 1 つ・実行中が 1 つ・すべて成功／NEUTRAL／SKIPPED・`StatusContext` の `ERROR` / `PENDING`・0 件・未知の値）が単体テストで検証されている。
+- [x] `[自動テスト]` CI のページの選択（失敗したチェック優先・実行中・すべて成功で Checks タブ・github.com 以外の URL や空の URL で Checks タブ・0 件で `None`）と URL の検証（`http://`・別ホスト・`https://github.com.evil.example/`・空白や引用符や制御文字・長すぎる URL を拒否）が単体テストで検証されている。
+- [x] `[自動テスト]` 手元の worktree との突き合わせ（`pr/<番号>` 優先・フォークでない PR の `head_ref` 一致・フォークの PR は `head_ref` が一致しても対応させない・対応なし）が単体テストで検証されている。
+- [x] `[自動テスト]` 取り込み先のパス（`.bare` 構成・通常のリポジトリ・親のない root）が単体テストで検証されている。
+- [x] `[自動テスト]` 偽の `GhPort` を使い、`list_pull_requests` の各 `status`（`ok` / `gh_not_found` / `not_authenticated` / `not_github_repo` / `no_worktree`）、`checkout_pull_request`（既存の worktree を選ぶ・新しく取り込む・パスがすでにある・閉じた PR・範囲外の番号）、`update_pull_request_worktree`（`pr/<番号>` 以外を拒否・未コミットの変更があると拒否・成功）が検証されている。
 
 ### Infra
-- [ ] `[自動テスト]` `gh` の環境変数（プロンプト無効・フック無効の `GIT_CONFIG_*`・継承した `GIT_DIR` 等の除去）の組み立てが単体テストで検証されている。
-- [ ] `[自動テスト]` 注入したプログラムで、起動できない場合の `GhNotFound`、終了コード 4 の `NotAuthenticated`、GitHub のリモートがない場合の `NotGithubRepo`、その他の失敗の `GitCommandFailed`（stderr を含まない）、タイムアウト時の `Timeout` と子プロセスの回収が検証されている。
-- [ ] `[自動テスト]` 注入したプログラムでブラウザの起動引数（OS ごとのコマンドと URL が 1 つの引数で渡ること。`&` などを含む URL も 1 つの引数のまま）と、`https://github.com/` 以外を Infra でも拒否することが検証されている。
-- [ ] `[自動テスト]` 取り込みに失敗したとき、この呼び出しで作られたパスと `pr/<番号>` ブランチだけが片付けられ、前から存在したパス・ブランチは残ることが検証されている（注入した偽の `gh` と、テスト用に隔離した Git 環境の一時リポジトリで確かめる）。
+- [x] `[自動テスト]` `gh` の環境変数（プロンプト無効・フック無効の `GIT_CONFIG_*`・継承した `GIT_DIR` 等の除去）の組み立てが単体テストで検証されている。
+- [x] `[自動テスト]` 注入したプログラムで、起動できない場合の `GhNotFound`、終了コード 4 の `NotAuthenticated`、GitHub のリモートがない場合の `NotGithubRepo`、その他の失敗の `GitCommandFailed`（stderr を含まない）、タイムアウト時の `Timeout` と子プロセスの回収が検証されている。
+- [x] `[自動テスト]` 注入したプログラムでブラウザの起動引数（OS ごとのコマンドと URL が 1 つの引数で渡ること。`&` などを含む URL も 1 つの引数のまま）と、`https://github.com/` 以外を Infra でも拒否することが検証されている。
+- [x] `[自動テスト]` 取り込みに失敗したとき、この呼び出しで作られたパスと `pr/<番号>` ブランチだけが片付けられ、前から存在したパス・ブランチは残ることが検証されている（注入した偽の `gh` と、テスト用に隔離した Git 環境の一時リポジトリで確かめる）。
 
 ### Presentation・設定
-- [ ] `[自動テスト]` `settings.json` の `pull_requests` の既定値・欠損補完・優先順の正規化と、`github.enabled` の既定値（`true`）・欠損補完が単体テストで検証されている。
-- [ ] `[自動テスト]` `architecture.rs`（IPC 24 個の登録・`ui/app.js` の `invoke` 名・生 HTML シンク禁止・CSP と Capabilities が変わっていないこと）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
+- [x] `[自動テスト]` `settings.json` の `pull_requests` の既定値・欠損補完・優先順の正規化と、`github.enabled` の既定値（`true`）・欠損補完が単体テストで検証されている。
+- [x] `[自動テスト]` `architecture.rs`（IPC 24 個の登録・`ui/app.js` の `invoke` 名・生 HTML シンク禁止・CSP と Capabilities が変わっていないこと）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 
 ### 手動確認
 - [ ] `[手動確認]` `gh auth login` 済みの環境で、Pull Requests パネルに開いている PR が出て、レビュー状態・CI のアイコンが GitHub の表示と一致する。Worktrees 一覧の対応する行にバッジが出る。

@@ -25,6 +25,10 @@ const state = {
   searchRequest: 0,
   savingViewed: false,
   viewedWrite: Promise.resolve(),
+  githubEnabled: false,
+  pullRequests: new Map(),
+  pullRequestRange: null,
+  worktreeNavigation: 0,
 };
 
 function element(tag, text, className) {
@@ -58,7 +62,9 @@ function status(message, isError = false, node = $("status")) {
 
 function renderWorktrees() {
   const list = $("worktrees");
-  const focusedTree = document.activeElement?.dataset.worktreeId;
+  const focused = document.activeElement;
+  const focusedTree = focused?.closest(".worktree-row")?.dataset.worktreeId;
+  const focusedControl = focused?.dataset.prControl;
   state.worktreeButtons.clear();
   if (!state.projects.length) {
     note(list, "Add project to start reviewing a Git repository.");
@@ -78,6 +84,7 @@ function renderWorktrees() {
     if (!project.repo.worktrees.length) {
       trees.append(element("span", project.name + ": no worktrees", "project-empty"));
     }
+    const pullRequests = state.githubEnabled ? state.pullRequests.get(project.id)?.byWorktree : null;
     for (const tree of project.repo.worktrees) {
       const progress = element("progress");
       progress.setAttribute("aria-label", tree.branch + " review progress");
@@ -85,18 +92,313 @@ function renderWorktrees() {
         if (tree.id !== state.worktree?.id) selectWorktree(tree.id, null, project.id);
       }, "worktree");
       item.title = tree.path;
-      item.dataset.worktreeId = tree.id;
       item.setAttribute("aria-pressed", String(tree.id === state.worktree?.id));
       const name = element("span", null, "worktree-name");
       name.append(element("span", project.name + ": ", "worktree-project"), tree.branch);
       item.append(name, element("small"), progress);
       updateWorktreeProgress(item, tree, state.worktrees.indexOf(tree));
       state.worktreeButtons.set(tree.id, item);
-      trees.append(item);
+      const row = element("div", null, "worktree-row");
+      row.dataset.worktreeId = tree.id;
+      row.append(item);
+      if (state.githubEnabled) {
+        const pr = pullRequests?.get(tree.id);
+        const number = /^pr\/([1-9]\d*)$/.exec(tree.branch)?.[1];
+        const imported = number && Number(number) <= 0xffffffff;
+        if (pr || imported) {
+          const actions = element("div", null, "pr-meta worktree-pr");
+          if (pr) {
+            const details = [pr.title, reviewStates[pr.review_decision]?.label, ciStates[pr.ci_state]?.label]
+              .filter(Boolean).join(" · ");
+            actions.title = details;
+            actions.append(pullRequestNumber(project.id, pr, details), ...pullRequestIndicators(project.id, pr));
+          }
+          if (imported) actions.append(pullRequestUpdate(project.id, number, tree.id, true));
+          row.append(actions);
+        }
+      }
+      trees.append(row);
     }
     return group;
   }));
-  state.worktreeButtons.get(focusedTree)?.focus({ preventScroll: true });
+  const item = state.worktreeButtons.get(focusedTree);
+  const control = focusedControl && item?.parentElement.querySelector(`[data-pr-control="${focusedControl}"]`);
+  (control || item)?.focus({ preventScroll: true });
+}
+
+const githubUnavailable = {
+  gh_not_found: "Install GitHub CLI (gh) and make sure it is on PATH.",
+  not_authenticated: "Run gh auth login to sign in to GitHub.",
+  not_github_repo: "This project has no GitHub remote that gh can use.",
+  no_worktree: "This project has no worktree where gh can run.",
+};
+const reviewStates = {
+  approved: { icon: "✓", label: "Approved" },
+  changes_requested: { icon: "!", label: "Changes requested" },
+  review_required: { icon: "◇", label: "Review required" },
+};
+const ciStates = {
+  success: { icon: "✓", label: "CI passed" },
+  failure: { icon: "×", label: "CI failed" },
+  pending: { icon: "◷", label: "CI running" },
+};
+
+function pullRequestState(projectId) {
+  if (!state.pullRequests.has(projectId)) {
+    state.pullRequests.set(projectId, { byWorktree: new Map(), operations: new Map() });
+  }
+  return state.pullRequests.get(projectId);
+}
+
+function refreshPullRequests(projectId = state.project?.id) {
+  if (!invoke || !state.githubEnabled || !projectId) return;
+  const cache = pullRequestState(projectId);
+  if (cache.pending) return cache.pending;
+  cache.listError = "";
+  cache.pending = invoke("list_pull_requests", { projectId }).then(response => {
+    cache.response = response;
+    cache.byWorktree.clear();
+    for (const pr of response.items) {
+      if (pr.local_worktree_id && !cache.byWorktree.has(pr.local_worktree_id)) {
+        cache.byWorktree.set(pr.local_worktree_id, pr);
+      }
+    }
+    if (state.githubEnabled) renderWorktrees();
+  }).catch(error => {
+    cache.listError = `Could not refresh pull requests. ${errorMessage(error)}`;
+  }).finally(() => {
+    cache.pending = null;
+    if (state.project?.id === projectId) renderPullRequests();
+  });
+  if (state.project?.id === projectId) renderPullRequests();
+  return cache.pending;
+}
+
+function refreshAllPullRequests() {
+  for (const project of state.projects) void refreshPullRequests(project.id);
+}
+
+function labelControl(node, label, title = label) {
+  node.setAttribute("aria-label", label);
+  node.title = title;
+  return node;
+}
+
+function pullRequestAction(text, kind, label, action, title = label) {
+  const control = button(text, event => {
+    event.stopPropagation();
+    if (state.githubEnabled && control.getAttribute("aria-disabled") !== "true") void action();
+  }, "pr-action");
+  control.dataset.prControl = kind;
+  return labelControl(control, label, title);
+}
+
+function pullRequestNumber(projectId, pr, details = pr.title) {
+  return pullRequestAction(`#${pr.number}`, "number", `Open on GitHub · #${pr.number}`,
+    () => openPullRequestUrl(projectId, pr.url), `Open on GitHub · ${details}`);
+}
+
+function pullRequestIndicators(projectId, pr) {
+  const indicators = [];
+  const review = reviewStates[pr.review_decision];
+  if (review) {
+    const icon = element("span", review.icon, `pr-indicator pr-review ${pr.review_decision}`);
+    icon.setAttribute("role", "img");
+    indicators.push(labelControl(icon, review.label));
+  }
+  const ci = ciStates[pr.ci_state];
+  if (ci) {
+    const icon = pr.ci_url
+      ? pullRequestAction(ci.icon, "ci", `Open CI · ${ci.label}`, () => openPullRequestUrl(projectId, pr.ci_url))
+      : labelControl(element("span", ci.icon), ci.label);
+    if (!pr.ci_url) {
+      icon.setAttribute("role", "img");
+      icon.addEventListener("click", event => event.stopPropagation());
+    }
+    icon.classList.add("pr-indicator", "pr-ci", pr.ci_state);
+    indicators.push(icon);
+  }
+  return indicators;
+}
+
+function pullRequestUpdate(projectId, number, worktreeId, fromWorktrees = false) {
+  const busy = state.pullRequests.get(projectId)?.operations.has(String(number));
+  const label = `${busy ? "Updating" : "Update"} PR #${number}`;
+  const control = pullRequestAction(busy ? "…" : "↻", "update", label,
+    () => updatePullRequest(projectId, number, worktreeId, fromWorktrees));
+  control.classList.add("pr-indicator");
+  if (busy) control.setAttribute("aria-disabled", "true");
+  return control;
+}
+
+function renderPullRequests() {
+  const project = state.project;
+  const cache = state.pullRequests.get(project?.id);
+  const list = $("pull-requests-list");
+  const projectName = $("pull-requests-project");
+  projectName.textContent = project?.name ?? "";
+  projectName.title = projectName.textContent;
+  const refresh = $("refresh-pull-requests");
+  refresh.disabled = !state.githubEnabled || !project;
+  refresh.setAttribute("aria-disabled", String(Boolean(cache?.pending)));
+  list.setAttribute("aria-busy", String(Boolean(cache?.pending)));
+  const unavailable = githubUnavailable[cache?.response?.status];
+  const activity = $("activity-pull-requests");
+  if (activity) {
+    activity.classList.toggle("pr-unavailable", Boolean(unavailable));
+    labelControl(activity, unavailable ? `Pull Requests · ${unavailable}` : "Pull Requests");
+  }
+  const feedback = $("pull-requests-status");
+  const message = [cache?.actionError, cache?.listError].filter(Boolean).join(" ");
+  status(message, Boolean(message), feedback);
+  feedback.hidden = !message;
+  if (!state.githubEnabled || !project || unavailable || !cache?.response?.items.length) {
+    const empty = unavailable || (!project ? "Select a project to see its pull requests."
+      : cache?.pending ? "Loading pull requests…" : cache?.response ? "No open pull requests." : "");
+    if (empty) note(list, empty);
+    else list.replaceChildren();
+    return;
+  }
+  const focused = document.activeElement;
+  const focusedRow = focused?.closest(".pr-row");
+  const focusedControl = focused?.dataset.prControl;
+  let nextFocus;
+  list.replaceChildren(...cache.response.items.map(pr => {
+    const row = element("div", null, "pr-row");
+    row.dataset.number = pr.number;
+    row.dataset.projectId = project.id;
+    const select = () => selectPullRequest(project.id, pr);
+    row.addEventListener("click", () => void select());
+    const summary = element("div", null, "pr-summary");
+    const title = element("button", pr.title || `Pull request #${pr.number}`, "pr-title");
+    title.type = "button";
+    title.title = title.textContent;
+    title.dataset.prControl = "select";
+    summary.append(pullRequestNumber(project.id, pr), title);
+    const meta = element("div", null, "pr-meta");
+    if (pr.author) meta.append(element("span", pr.author));
+    if (pr.is_draft) meta.append(element("span", "Draft", "pr-tag"));
+    meta.append(...pullRequestIndicators(project.id, pr));
+    if (pr.local_worktree_id) meta.append(element("span", "Local", "pr-tag"));
+    const operation = cache.operations.get(String(pr.number));
+    if (operation) {
+      title.setAttribute("aria-disabled", "true");
+      const progress = element("span", operation, "pr-progress");
+      progress.setAttribute("role", "status");
+      meta.append(progress);
+    }
+    if (pr.is_imported) meta.append(pullRequestUpdate(project.id, pr.number, pr.local_worktree_id));
+    row.append(summary, meta);
+    if (focusedRow?.dataset.projectId === project.id && focusedRow.dataset.number === row.dataset.number) {
+      nextFocus = row.querySelector(`[data-pr-control="${focusedControl}"]`) ?? title;
+    }
+    return row;
+  }));
+  nextFocus?.focus({ preventScroll: true });
+}
+
+function reportPullRequestError(projectId, message, fromWorktrees = false) {
+  pullRequestState(projectId).actionError = message;
+  if (!state.githubEnabled) return;
+  if (state.project?.id === projectId) renderPullRequests();
+  if (fromWorktrees || state.project?.id !== projectId || $("panel-pull-requests").hidden) {
+    status(message, true);
+  }
+}
+
+async function openPullRequestUrl(projectId, url) {
+  try {
+    await invoke("open_github_url", { url });
+  } catch (error) {
+    reportPullRequestError(projectId, `Could not open GitHub. ${errorMessage(error)}`);
+  }
+}
+
+function pullRequestError(error, number) {
+  const message = errorMessage(error);
+  if (message.includes("unknown_flag")) return "gh を更新してください。";
+  if (message.includes("branch_exists")) {
+    return `Branch pr/${number} already exists. Delete it with \`git branch -D pr/${number}\` and try again.`;
+  }
+  if (message.includes("not_fast_forward")) return "Update refused because the branch cannot fast-forward.";
+  if (message.includes("uncommitted changes")) return "Update refused because the worktree has uncommitted changes.";
+  return message;
+}
+
+async function runPullRequestOperation(projectId, number, progress, action, fromWorktrees = false) {
+  const cache = pullRequestState(projectId);
+  const key = String(number);
+  if (!state.githubEnabled || cache.operations.has(key)) return;
+  const previousError = cache.actionError;
+  cache.actionError = "";
+  if (previousError && $("status").textContent === previousError) status("");
+  cache.operations.set(key, progress);
+  renderPullRequests();
+  renderWorktrees();
+  try {
+    await action();
+  } catch (error) {
+    reportPullRequestError(projectId, pullRequestError(error, number), fromWorktrees);
+  } finally {
+    cache.operations.delete(key);
+    renderPullRequests();
+    renderWorktrees();
+  }
+}
+
+async function refreshAfterPullRequestChange(projectId, updatedWorktreeId = null) {
+  const cache = pullRequestState(projectId);
+  // A list started before the Git operation completed may still carry the old worktree mapping.
+  void Promise.resolve(cache.pending).then(() => {
+    if (state.projects.some(project => project.id === projectId)) return refreshPullRequests(projectId);
+  });
+  let result;
+  do {
+    result = await refreshRepository(true, null, { updatedWorktreeId });
+  } while (result === false);
+  if (!result) throw new Error("Could not reload worktrees after the PR operation. Refresh Worktrees and try again.");
+}
+
+function selectPullRequest(projectId, pr) {
+  const cache = pullRequestState(projectId);
+  if (!state.githubEnabled || projectId !== state.project?.id || cache.operations.has(String(pr.number))) return;
+  const select = (id, imported = false) => {
+    const worktree = state.worktrees.find(tree => tree.id === id);
+    if (!worktree) throw new Error("The worktree is unavailable. Refresh pull requests and try again.");
+    const scope = worktree.base_commit_sha ? {
+      scope: "range",
+      baseRef: worktree.base_commit_sha,
+      targetRef: imported ? worktree.head_sha : pr.head_sha || worktree.head_sha,
+    } : {
+      scope: $("scope").value,
+      baseRef: $("base-ref").value,
+      targetRef: $("target-ref").value,
+    };
+    cache.actionError = "";
+    selectWorktree(id, scope, projectId, Boolean(worktree.base_commit_sha));
+    renderPullRequests();
+  };
+  if (pr.local_worktree_id) {
+    try {
+      select(pr.local_worktree_id);
+    } catch (error) {
+      reportPullRequestError(projectId, errorMessage(error));
+    }
+    return;
+  }
+  const navigation = ++state.worktreeNavigation;
+  return runPullRequestOperation(projectId, pr.number, "Importing…", async () => {
+    const result = await invoke("checkout_pull_request", { projectId, number: pr.number });
+    await refreshAfterPullRequestChange(projectId);
+    if (state.githubEnabled && state.worktreeNavigation === navigation) select(result.worktree_id, result.created);
+  });
+}
+
+function updatePullRequest(projectId, number, worktreeId, fromWorktrees) {
+  return runPullRequestOperation(projectId, number, "Updating…", async () => {
+    await invoke("update_pull_request_worktree", { worktreeId });
+    await refreshAfterPullRequestChange(projectId, worktreeId);
+  }, fromWorktrees);
 }
 
 let changingProjects = false;
@@ -146,23 +448,33 @@ async function readAfterViewedWrite(read) {
   return result;
 }
 
-async function refreshRepository(reload = false, preferredProjectId = null) {
+async function refreshRepository(reload = false, preferredProjectId = null,
+  { allPullRequests = false, updatedWorktreeId = null } = {}) {
   const request = ++state.repoRequest;
   if (reload) status("Refreshing repository…");
   try {
     const workspace = await readAfterViewedWrite(() => invoke("get_workspace_context"));
-    if (request !== state.repoRequest) return;
+    if (request !== state.repoRequest) return false;
     state.projects = workspace.projects;
     const project = state.projects.find(item => item.id === (preferredProjectId ?? state.project?.id))
       ?? state.projects.find(item => item.id === workspace.active_project_id)
       ?? state.projects[0];
-    showProject(project);
+    showProject(project, !allPullRequests);
     updateHistoryButtons();
     const selected = state.worktrees.find(tree => tree.id === state.worktree?.id);
     if (!selected) {
       selectWorktree(state.worktrees[0]?.id);
     } else {
+      const scope = diffArgs();
+      const pr = state.pullRequestRange;
       state.worktree = selected;
+      if (updatedWorktreeId === selected.id && pr?.worktreeId === selected.id && scope?.scope === "range"
+          && scope.baseRef === pr.baseRef && scope.targetRef === pr.targetRef
+          && selected.base_commit_sha && selected.head_sha) {
+        const range = { scope: "range", baseRef: selected.base_commit_sha, targetRef: selected.head_sha };
+        restoreScope(range);
+        state.pullRequestRange = { ...diffArgs(), projectId: project.id };
+      }
       renderWorktrees();
       if (reload) {
         const selection = state.selection;
@@ -172,29 +484,39 @@ async function refreshRepository(reload = false, preferredProjectId = null) {
         if (selection) void openFile(selection.kind, selection.path, selection.search, false);
       }
     }
+    if (allPullRequests) refreshAllPullRequests();
     if (reload) status(state.worktree ? "" : project ? "No worktrees found." : "Add project to start reviewing.");
+    return true;
   } catch (error) {
-    if (request === state.repoRequest) status(errorMessage(error), true);
+    if (request !== state.repoRequest) return false;
+    status(errorMessage(error), true);
   }
 }
 
-function showProject(project) {
+function showProject(project, fetchPullRequests = true) {
+  const changed = project?.id !== state.project?.id;
   state.project = project;
   state.worktrees = project?.repo.worktrees ?? [];
   const path = project?.repo.root_dir ?? "";
   $("repo-path").textContent = path;
   $("repo-path").title = path;
+  if (changed) {
+    ++state.worktreeNavigation;
+    renderPullRequests();
+    if (fetchPullRequests && project) void refreshPullRequests(project.id);
+  }
 }
 
 function projectForWorktree(id) {
   return state.projects.find(project => project.repo.worktrees.some(tree => tree.id === id));
 }
 
-function selectWorktree(id, scopeArgs = null, projectId = null) {
+function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest = false) {
   const project = projectId
     ? state.projects.find(item => item.id === projectId)
     : projectForWorktree(id);
   if (id != null && !project?.repo.worktrees.some(tree => tree.id === id)) return false;
+  ++state.worktreeNavigation;
   if (project && project !== state.project) showProject(project);
   const previousId = state.worktree?.id;
   state.worktree = state.worktrees.find(tree => tree.id === id) ?? null;
@@ -203,6 +525,7 @@ function selectWorktree(id, scopeArgs = null, projectId = null) {
   $("base-ref").replaceChildren();
   $("target-ref").replaceChildren();
   restoreScope(scopeArgs);
+  state.pullRequestRange = fromPullRequest ? { ...diffArgs(), projectId } : null;
   renderWorktrees();
   clearViewer();
   void loadFiles();
@@ -310,7 +633,14 @@ async function loadFiles() {
     state.changes = files;
     renderChanges(args);
   } catch (error) {
-    if (request === state.listRequest) note(list, errorMessage(error));
+    if (request !== state.listRequest) return;
+    const message = errorMessage(error);
+    note(list, message);
+    const pr = state.pullRequestRange;
+    if (state.githubEnabled && pr?.worktreeId === args.worktreeId && args.scope === "range"
+        && pr.baseRef === args.baseRef && pr.targetRef === args.targetRef) {
+      reportPullRequestError(pr.projectId, `Could not load the pull request diff. ${message}`);
+    }
   }
 }
 
@@ -1582,9 +1912,11 @@ function setupLayout() {
     diff_files: "Changed Files",
     project_files: "All Files",
     terminal: "Terminal",
+    pull_requests: "Pull Requests",
   };
   const defaults = {
     version: 1,
+    github: { enabled: true },
     layout: {
       project_bar: { position: "top", size: 44 },
       docks: { left: { size: 300 }, right: { size: 300 }, top: { size: 240 }, bottom: { size: 260 } },
@@ -1593,6 +1925,7 @@ function setupLayout() {
         diff_files: { position: "left", slot: 2, visible: true },
         project_files: { position: "left", slot: 2, visible: false },
         terminal: { position: "bottom", slot: 1, visible: false },
+        pull_requests: { position: "left", slot: 1, visible: false },
       },
     },
   };
@@ -1614,17 +1947,23 @@ function setupLayout() {
     control.title = label;
     control.setAttribute("aria-label", label);
     control.setAttribute("aria-controls", node.id);
-    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees") };
+    if (name === "pull_requests") control.id = "activity-pull-requests";
+    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees, #pull-requests-list") };
   });
 
   function slotKey(position, slot) {
     return position + "-" + slot;
   }
 
-  function applySettings(value) {
+  function applySettings(value, githubEnabled = value.github.enabled) {
+    const wasEnabled = state.githubEnabled;
+    const wasOpen = !$("panel-pull-requests").hidden;
     settings = value;
+    state.githubEnabled = githubEnabled;
     activeSlots = new Map();
-    for (const [name, { position, slot, visible }] of Object.entries(settings.layout.panels)) {
+    for (const { name } of panels) {
+      if (name === "pull_requests" && !state.githubEnabled) continue;
+      const { position, slot, visible } = settings.layout.panels[name];
       const key = slotKey(position, slot);
       if (visible && !activeSlots.has(key)) activeSlots.set(key, name);
     }
@@ -1634,6 +1973,14 @@ function setupLayout() {
     $("project-bar").hidden = bar.position === "hidden";
     for (const side of sides) setDockSize(side, settings.layout.docks[side].size);
     renderLayout();
+    renderPullRequests();
+    if (wasEnabled !== state.githubEnabled) {
+      renderWorktrees();
+      if (state.githubEnabled) refreshAllPullRequests();
+      else ++state.worktreeNavigation;
+    } else if (!wasOpen && !$("panel-pull-requests").hidden) {
+      void refreshPullRequests();
+    }
   }
 
   function renderLayout() {
@@ -1642,7 +1989,8 @@ function setupLayout() {
       const { position, slot } = settings.layout.panels[name];
       const key = slotKey(position, slot);
       const host = $("slot-" + key);
-      const visible = activeSlots.get(key) === name;
+      control.hidden = name === "pull_requests" && !state.githubEnabled;
+      const visible = !control.hidden && activeSlots.get(key) === name;
       const activity = $("activity-" + position);
       if (!node.hidden && scroll) panel.scrollTop = scroll.scrollTop;
       if (control.parentElement !== activity) activity.append(control);
@@ -1651,7 +1999,8 @@ function setupLayout() {
       control.setAttribute("aria-pressed", String(visible));
     }
     for (const side of sides) {
-      $("activity-" + side).hidden = !Object.values(settings.layout.panels).some(panel => panel.position === side);
+      $("activity-" + side).hidden = !panels.some(({ name, control }) =>
+        !control.hidden && settings.layout.panels[name].position === side);
       const first = $("slot-" + slotKey(side, 1));
       const second = $("slot-" + slotKey(side, 2));
       first.hidden = !activeSlots.has(slotKey(side, 1));
@@ -1665,6 +2014,7 @@ function setupLayout() {
   }
 
   function togglePanel(name) {
+    if (name === "pull_requests" && !state.githubEnabled) return;
     const { position, slot } = settings.layout.panels[name];
     const key = slotKey(position, slot);
     if (activeSlots.get(key) === name) activeSlots.delete(key);
@@ -1672,6 +2022,7 @@ function setupLayout() {
     renderLayout();
     const terminal = $("panel-terminal");
     if (name === "terminal" && !terminal.hidden) terminal.dispatchEvent(new Event("nod:terminal-shown"));
+    if (name === "pull_requests" && !$("panel-pull-requests").hidden) void refreshPullRequests();
   }
 
   function sizeRange(side) {
@@ -1764,6 +2115,7 @@ function setupLayout() {
     for (const side of sides) field(side).value = docks[side].size;
     field("bar-position").value = project_bar.position;
     field("bar-size").value = project_bar.size;
+    $("github-enabled").checked = settings.github.enabled;
   }
 
   async function runSettings(action) {
@@ -1781,7 +2133,7 @@ function setupLayout() {
   }
 
   terminalToggle.addEventListener("click", () => togglePanel("terminal"));
-  applySettings(defaults);
+  applySettings(defaults, false);
   if (!invoke) return;
   const open = $("open-settings");
   open.addEventListener("click", () => {
@@ -1814,30 +2166,36 @@ function setupLayout() {
         visible: field(name + "-visible").checked,
       }])),
     };
+    const github = { enabled: $("github-enabled").checked };
     void runSettings(async () => {
-      applySettings(await invoke("save_app_settings", { settings: { version: settings.version, layout } }));
+      applySettings(await invoke("save_app_settings", { settings: { ...settings, github, layout } }));
       dialog.close();
     });
   });
 
   open.disabled = true;
-  void runSettings(async () => applySettings(await invoke("get_app_settings")))
+  return runSettings(async () => applySettings(await invoke("get_app_settings")))
     .finally(() => { open.disabled = false; });
 }
 
 function setup() {
   setupTerminalPane();
-  setupLayout();
+  const settingsReady = setupLayout();
   if (!invoke) {
     status("Tauri runtime not detected.", true);
     return;
   }
   $("add-project").addEventListener("click", () =>
     changeProjects(() => invoke("add_project_via_dialog"), { cancelOnNull: true }));
-  $("refresh").addEventListener("click", () => refreshRepository(true));
+  $("refresh").addEventListener("click", () => {
+    refreshAllPullRequests();
+    void refreshRepository(true);
+  });
+  $("refresh-pull-requests").addEventListener("click", () => refreshPullRequests());
   $("refresh-changes").addEventListener("click", refreshChangedFiles);
   for (const id of ["scope", "base-ref", "target-ref"]) {
     $(id).addEventListener("change", () => {
+      state.pullRequestRange = null;
       updateScopeControls();
       if (state.selection?.kind === "diff") clearViewer();
       void loadFiles();
@@ -1894,7 +2252,7 @@ function setup() {
     }
   });
 
-  void refreshRepository(true);
+  void settingsReady.then(() => refreshRepository(true, null, { allPullRequests: true }));
 }
 
 setup();

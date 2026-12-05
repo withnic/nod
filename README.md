@@ -109,6 +109,25 @@ and a `.bare` layout with linked worktrees are supported. Use `--help` or
 an invalid argument or repository target, and `2` for a startup or environment
 error.
 
+## GitHub Pull Requests
+
+Install GitHub CLI (`gh`) with support for `gh pr checkout --worktree`, put it
+on `PATH`, and run `gh auth login`. Open the Pull Requests activity icon to see
+up to 100 open PRs for the selected project. Worktrees shows matching PR numbers,
+review decisions, and CI badges from the last fetch. The PR number and CI icon
+open GitHub in your default browser. Use either panel's Refresh button to fetch
+current status.
+
+Select a PR title to open its existing worktree or import it on a `pr/<number>`
+branch next to the other worktrees. A `.bare` layout uses `<root>/pr-<number>`.
+A regular repo uses `<parent>/<repo>.pr-<number>`. Use **Update** on an imported
+PR to fast-forward its branch. A dirty or diverged worktree is left untouched.
+GitHub integration is enabled by default and can be turned off in Settings.
+
+The PR range starts at the worktree's merge-base with your local tracking ref
+for the default branch. The diff can differ from GitHub's when the PR targets
+another branch or your local tracking ref is stale.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -225,3 +244,43 @@ filters and an **Include test files** checkbox.
    `Ctrl+Shift+V`, right-click with no selection, and Hex while the terminal
    has focus. Check that each paste inserts the text once. Right-click a
    selection to verify copy and selection clearing.
+
+### GitHub Pull Requests manual checks
+
+1. Run `gh auth login`, open a GitHub project with open PRs in nod, and open
+   **Pull Requests** from the activity bar. Compare PR numbers, titles, authors,
+   Draft, review and CI indicators with GitHub. Check the Local label and
+   corresponding Worktrees badges and tooltips. Switch between projects, then
+   move Pull Requests to another dock and slot in Settings and reopen it.
+2. Use Tab and Enter or Space on a PR title with a local worktree. Check that
+   nod selects it and shows the PR range. Select a PR without a worktree and
+   check the progress indicator, the `pr/<number>` branch, and the new selection
+   and diff. Check the expected paths in both a `.bare` and a regular repo.
+   Try a fork PR whose head branch name matches an unrelated local branch and
+   check that nod imports it into its own worktree.
+3. With a test PR whose remote head has advanced by a fast-forward, use Update
+   from the PR row and from Worktrees. Check that HEAD, the changed files, and
+   the scoped diff reflect the new commits. Repeat with uncommitted changes,
+   and with a clean worktree and a test PR whose remote head has diverged after a
+   force push. Each refusal should explain the reason and preserve HEAD and
+   local changes.
+4. Launch nod once with `gh` removed from the process's `PATH`, once with `gh`
+   installed but no credentials (use `gh auth logout` in a test profile), and
+   once with a project without a GitHub remote. Check the dim activity icon,
+   its tooltip, and the matching guidance inside the panel. Check that local
+   worktree selection and diffs still work.
+5. Turn off **GitHub integration (gh CLI)** in Settings and save. Check that
+   the activity icon, panel, badges, and Update controls disappear immediately
+   and after restarting. Use a process monitor to check that Refresh and project
+   switches launch no `gh` process while disabled. Turn it back on, save, and
+   check that nod fetches PRs and restores the UI.
+6. After CI completes on GitHub, use the Worktrees Refresh button and check
+   that the badge changes. Repeat with Pull Requests Refresh. Confirm that the
+   cached badges remain visible while waiting for a refresh.
+7. On each supported OS, click and keyboard-activate a PR number and CI badge in
+   both panels. Check that the default browser opens the PR and the first failed
+   or running check, or the PR's Checks tab when appropriate. Neither control
+   should select or import a worktree. Verify that a missing CI URL has no action.
+8. In a disposable test repo, set `core.hooksPath` to a tracked directory and
+   use a test PR containing an executable `post-checkout` hook that only writes
+   a marker file. Import the PR and verify that the marker file is absent.

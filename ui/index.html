@@ -93,6 +93,17 @@
       </header>
       <div id="worktrees"></div>
     </section>
+    <section id="panel-pull-requests" class="panel" aria-labelledby="pull-requests-title" hidden>
+      <header class="section-bar">
+        <div class="pr-heading">
+          <h2 id="pull-requests-title">Pull Requests</h2>
+          <div id="pull-requests-project"></div>
+        </div>
+        <button id="refresh-pull-requests" class="icon-button" type="button" aria-label="Refresh pull requests" title="Refresh pull requests" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
+      </header>
+      <div id="pull-requests-status" role="status" hidden></div>
+      <div id="pull-requests-list" aria-label="Open pull requests"></div>
+    </section>
     <section id="panel-diff-files" class="panel" aria-labelledby="changed-title" hidden>
       <header class="section-bar">
         <h2 id="changed-title">Changed Files</h2>
@@ -135,6 +146,7 @@
     <span data-icon="diff-files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h10l4 4v14H5zM14 3v5h5M8 12h5m-2.5-2.5v5M8 17h5"/></svg></span>
     <span data-icon="project-files"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z"/></svg></span>
     <span data-icon="terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span>
+    <span data-icon="pull-requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17v-6a6 6 0 0 0-6-6m2-2-2 2 2 2"/></svg></span>
   </template>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
@@ -154,6 +166,7 @@
         <legend>Project path bar</legend>
         <div id="settings-project-bar"></div>
       </fieldset>
+      <label><input id="github-enabled" type="checkbox"> GitHub integration (gh CLI)</label>
       <div class="toolbar settings-actions">
         <select id="settings-editor" aria-label="Settings editor">
           <option value="code">VS Code</option>
