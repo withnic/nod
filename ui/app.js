@@ -2046,7 +2046,16 @@ function setupTerminalPane() {
     }
 
     term.attachCustomKeyEventHandler(event => {
-      if (event.type !== "keydown" || event.isComposing || event.altKey) return true;
+      if (event.isComposing) return true;
+      // Shift+Enter inserts a newline in AI CLIs (ESC CR, as Alt+Enter) instead of submitting.
+      if (event.key === "Enter" && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        if (event.type === "keydown") {
+          event.preventDefault();
+          sendText(tab, "\x1b\r");
+        }
+        return false;
+      }
+      if (event.type !== "keydown" || event.altKey) return true;
       const key = event.key.toLowerCase();
       const control = event.ctrlKey && !event.metaKey;
       const command = mac && event.metaKey && !event.ctrlKey;

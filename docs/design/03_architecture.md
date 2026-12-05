@@ -258,6 +258,7 @@ nod/
 * 起動時の初期選択と異なる worktree への切替時に、`window` が `nod:worktree-changed` を通知する。`event.detail.worktree` は選択中の `WorktreeInfo`、選択可能な worktree が無い場合は `null`。統合ターミナルの新規タブは作成時の選択中 worktree で起動する。ペインを隠したり worktree を切り替えたりしても既存のセッションは継続する。
 * タブごとに UTF-8 デコーダと ANSI パーサーの状態を保持する。出力は基本 SGR を反映したテキストとして追記し、未対応のカーソル制御や OSC を読み捨てる。長時間の出力でも WebView の保持量を抑えるため、タブごとに最大 256 Ki UTF-16 コード単位かつ 4,096 個のスタイル付きテキスト要素を保持する。表示領域と等幅フォントの計測値から PTY サイズを更新する。
 * 通常入力と IME の変換確定は同じ処理で入力欄の値を送信してクリアする。変換中は送信を保留し、確定文字列と後続の Enter はセッションごとの書き込みキューで順序を保つ。
+* 修飾キーが Shift だけの `Shift+Enter` は、xterm.js の既定（`\r` で送信）を止めて `ESC CR`（`\x1b\r`、Alt+Enter と同じ並び）を送る。Claude Code / Codex CLI / Gemini CLI / Antigravity などの AI CLI の入力欄で、送信せずに改行を入れるため（VS Code の統合ターミナルで AI CLI が使う設定と同じ並び）。IME の変換中は扱わない。
 
 ## 5. テスト戦略
 
