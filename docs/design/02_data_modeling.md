@@ -22,6 +22,19 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceContext {
+    pub projects: Vec<ProjectContext>,
+    pub active_project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectContext {
+    pub id: String,              // 正規化 root_dir から生成する SHA-256 短縮 ID (16桁hex)
+    pub name: String,            // root_dir の末尾ディレクトリ名
+    pub repo: RepoContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoContext {
     pub root_dir: String,        // .bare の親ディレクトリまたは通常リポジトリルート
     pub bare_dir: String,        // .bare 実体パス（通常リポジトリ時は .git パス）
@@ -33,6 +46,10 @@ pub struct RepoContext {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInfo {
     pub id: String,              // 正規化パスから生成する SHA-256 短縮 ID (16桁hex)
+    #[serde(default)]
+    pub project_id: String,      // 所属プロジェクト ID (16桁hex)
+    #[serde(default)]
+    pub project_name: String,    // 所属プロジェクト表示名
     pub name: String,            // ディレクトリ名またはブランチ短縮名
     pub path: String,            // 正規化済み絶対パス
     pub branch: String,          // 例: "feat/auth" (detached時は "HEAD@<short_sha>")
@@ -106,6 +123,8 @@ pub struct TreeEntry {
     pub path: String,            // worktree ルートからの相対パス（'/' 区切り）
     pub is_dir: bool,
     pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_ignored: bool,        // .gitignore に該当する場合 true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,9 +133,21 @@ pub struct FileContentResponse {
     pub path: String,
     pub size_bytes: u64,
     pub is_binary: bool,
-    pub truncated: bool,         // 2MB 超過時は先頭 2MB で切り詰め
+    pub truncated: bool,         // テキスト 2MB / 画像 5MB 超過時は true
     pub language: String,        // 拡張子から推定したハイライト言語 ID
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>, // jpg/png/gif/webp かつ 5MB 以内・マジックバイト一致時に data:<mime>;base64,...
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameLine {
+    pub line: usize,             // 1-based 行番号
+    pub sha: String,             // 40桁小文字 hex（未コミット行は 40 桁 '0'）
+    pub short_sha: String,       // 先頭 7 桁（未コミット時は "uncomm."）
+    pub author: String,
+    pub authored_at: String,     // RFC3339 (UTC)
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,16 +159,24 @@ pub enum SearchMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchQuery {
-    pub worktree_id: String,     // 対象 worktree_id、または "all" で全 worktree 横断
+    pub worktree_id: String,     // 対象 worktree_id、"project:<project_id>"、または "all"（全プロジェクト横断）
     pub pattern: String,
     pub mode: SearchMode,        // "file" or "grep"
     pub case_sensitive: bool,
     pub regex: bool,
     pub max_results: usize,      // デフォルト 200、上限 1000
+    #[serde(default)]
+    pub extensions: Vec<String>, // 絞り込み拡張子（空なら全拡張子対象）
+    #[serde(default = "default_true")]
+    pub include_tests: bool,     // false のとき言語別テストファイルを除外
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchMatch {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub project_name: String,
     pub worktree_id: String,
     pub worktree_name: String,
     pub path: String,
@@ -145,6 +184,12 @@ pub struct SearchMatch {
     pub column: Option<usize>,   // mode == Grep の場合 1-based 列番号
     pub line_text: Option<String>, // mode == Grep の場合（最大 512 文字に UTF-8 境界で切り詰め）
     pub match_ranges: Vec<[usize; 2]>, // パスまたは抜粋内の UTF-16 オフセット [開始, 終了)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub version: u32,            // 1
+    pub layout: LayoutSettings,  // project_bar(top/bottom/left/right/hidden, 28..=320), docks(left/right 180..=600, top/bottom 120..=700), panels(projects/diff_files/project_files/terminal 各々の position/slot 1..=2/visible)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,17 +287,29 @@ pub struct LspServerConfig {
 }
 ```
 
-### 2.4 Tauri IPC コマンド & イベント仕様
+### 2.4 追加のローカル設定・プロジェクト永続化ファイル
 
-* `get_repo_context() -> Result<RepoContext, AppError>`（CLI 起動時に確定・検証済みの起動リポジトリに固定し、WebView 側から任意パスを開けないようにする。worktree 一覧・`dirty_count`・`viewed_count` は呼び出しごとに再計算する。他コマンドの `worktree_id` も呼び出しごとに `RepoService::resolve_worktree` で解決し、不在は `AppError::NotFound`）
+* **登録済みプロジェクト一覧**: `<app_data>/nod/projects.json`（`version: 1`, `projects: [{ "root_dir": "<正規化パス>" }]`。アトミック書き込み・破損時 `.bak` 退避復旧）。
+* **本体レイアウト設定**: `<app_data>/nod/settings.json`（`AppSettings` JSON。未存在時はデフォルト設定で自動生成、欠損フィールドはデフォルト補完、数値は許可範囲へクランプ、破損時は `.bak` 退避復旧）。
+
+### 2.5 Tauri IPC コマンド & イベント仕様
+
+* `get_repo_context() -> Result<RepoContext, AppError>`（互換維持：アクティブプロジェクトの `RepoContext` を返す）
+* `get_workspace_context() -> Result<WorkspaceContext, AppError>`（登録済み全プロジェクトと各 worktree の `dirty_count`・`viewed_count` を返す。WebView から任意パス文字列は受け取らない）
+* `add_project_via_dialog() -> Result<Option<ProjectContext>, AppError>`（OS ネイティブフォルダ選択ダイアログ経由でプロジェクトを追加・永続化。キャンセル時は `None`）
+* `remove_project(project_id: String) -> Result<(), AppError>`（登録済みプロジェクトを取り外して永続化）
 * `list_worktree_commits(worktree_id: String) -> Result<Vec<CommitInfo>, AppError>`
 * `list_worktree_diff(worktree_id: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<Vec<DiffFileSummary>, AppError>`
 * `get_diff_file_detail(worktree_id: String, path: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<DiffDetail, AppError>`
+* `get_file_blame(worktree_id: String, path: String, scope: DiffScopeType, target_ref: Option<String>) -> Result<Vec<BlameLine>, AppError>`（オンデマンド `git blame --porcelain`）
 * `set_file_viewed(worktree_id: String, scope: DiffScopeType, target_ref: String, path: String, content_hash: String, viewed: bool) -> Result<(), AppError>`
 * `list_worktree_tree(worktree_id: String, dir: Option<String>) -> Result<Vec<TreeEntry>, AppError>`
 * `read_worktree_file(worktree_id: String, path: String) -> Result<FileContentResponse, AppError>`
 * `search_worktrees(query: SearchQuery) -> Result<Vec<SearchMatch>, AppError>`
 * `open_in_external_editor(worktree_id: String, path: Option<String>, editor: ExternalEditor) -> Result<(), AppError>`
+* `get_app_settings() -> Result<AppSettings, AppError>`
+* `save_app_settings(settings: AppSettings) -> Result<AppSettings, AppError>`
+* `open_settings_in_editor(editor: ExternalEditor) -> Result<(), AppError>`
 * **PTY ターミナル IPC**:
   * `pty_spawn(worktree_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`session_id` 返却。同時セッション数上限 `MAX_PTY_SESSIONS = 16`）
   * `pty_write(session_id: String, data: Vec<u8>) -> Result<(), AppError>`
@@ -262,7 +319,7 @@ pub struct LspServerConfig {
 
 * **PTY イベントの購読**: イベントはメイン WebView へ直接配信し、再送は行わない。購読前にシェルが出力したプロンプトなどは受信できない場合がある。
 
-* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results` 等）および戻り値は serde 定義どおり snake_case とする。
+* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`projectId`, `worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results`, `include_tests` や `AppSettings` の `project_bar`, `diff_files`, `project_files` 等）および戻り値は serde 定義どおり snake_case とする。
 
 #### スコープ別 `target_ref` / `base_ref` の受け渡しと正規化ルール
 
@@ -276,7 +333,7 @@ pub struct LspServerConfig {
 
 * **許可される入力形式**:
   * `path` / `dir`: worktree ルートからの相対パス（空文字または `/` 区切り）。`..` の判定はパス要素単位（`Component::ParentDir`）で行い、`foo..bar` のようなファイル名は誤拒否しない。バックスラッシュ `\` はクロスプラットフォームのトラバーサル回避防止のため拒否する。
-  * 単一 Git ref（`list_worktree_diff` / `get_diff_file_detail` の `target_ref`, `base_ref`）: `-` 始まり不可、`..`・空白・制御文字・NUL 文字を含まないこと。`commit` / `range` では `git rev-parse --verify <ref>^{commit}` で 40 桁 SHA に解決してから使用する。
+  * 単一 Git ref（`list_worktree_diff` / `get_diff_file_detail` / `get_file_blame` の `target_ref`, `base_ref`）: `-` 始まり不可、`..`・空白・制御文字・NUL 文字を含まないこと。`commit` / `range` では `git rev-parse --verify <ref>^{commit}` で 40 桁 SHA に解決してから使用する（ただし `get_file_blame` の `range` スコープは `DiffDetail.target_ref` 由来の `<from>..<to>` 形式も受け付け、`split_once("..")` で `to` 側を抽出してから単一 ref 検証＋解決する）。
   * 相対パス構文検証（`shared/rel_path.rs`）は上記に加え、空要素（`a//b`・末尾 `/`）、`.` 要素、Windows で `.`/`..` に縮退するドット・空白のみの要素（`.. ` 等）、ドライブ指定（`C:x`）、NTFS 代替データストリーム別名（`.git::$INDEX_ALLOCATION`）も `AppError::PathOutOfBounds` で拒否する（`viewed` キーの表記ゆれ防止と Windows 別名対策）。
   * `set_file_viewed`: `worktree_id` が実在すること（不在は `AppError::NotFound`。実在確認は呼び出し側の `RepoService::resolve_worktree` が行い、`ViewedService` は 16 桁小文字 hex 形式のみ検証して不正は `AppError::InvalidInput`）。`path` が空文字（worktree ルート）の場合は `AppError::InvalidInput`。`path` は上記の相対パス規則（要素単位 `..`・絶対パス・`\`・NUL・`.git` / `.bare` 拒否）を満たすこと（違反は `AppError::PathOutOfBounds`。削除ファイルを扱うためファイル実在は要求しない）。`target_ref` は上表のスコープ別形式に一致すること。`content_hash` は 64 桁の小文字 hex 文字列であること（不一致は `AppError::InvalidInput`）。
   * `SearchQuery.pattern`: 空文字不可、最大 512 バイト。`max_results` は 0 指定時に 200、上限 1000 にクランプ。
@@ -285,7 +342,7 @@ pub struct LspServerConfig {
   * パストラバーサル（`Component::ParentDir` としての `..`、絶対パス、UNC パス、`\` 区切り、NUL 文字 `\0`、パス要素に `.git` または `.bare`（大小文字無視、および Windows の末尾ドット/空白トリム後の `.git.` / `.git ` / `.bare.` や 8.3 短縮名 `GIT~1` 等の別名を含む）を含むパス、シンボリックリンク解決後に `worktree.path` 外へ出るパス）→ `AppError::PathOutOfBounds`。
   * `-` で始まる Git ref 引数（例: `--exec=...`）や不正な `target_ref` / `content_hash` → `AppError::InvalidInput`。
   * 許可リスト外（`code` / `cursor` / `zed` 以外）の `editor` 指定 → デシリアライズまたは `AppError::InvalidInput` で拒否。
-  * 存在しない `worktree_id`、および `pty_write` / `pty_resize` における存在しないまたは終了済みの `session_id` → `AppError::NotFound`。
+  * 存在しない `project_id`（`remove_project` / `search_worktrees` の `project:<id>`）・`worktree_id`、および `pty_write` / `pty_resize` における存在しないまたは終了済みの `session_id` → `AppError::NotFound`。
   * PTY 同時セッション数上限（`MAX_PTY_SESSIONS = 16`）超過時の `pty_spawn` → `AppError::Pty`。
 * **シンボリックリンク・隠しファイル・`.gitignore` の扱い**:
   * **差分・ハッシュ対象（`list_worktree_diff` / `get_diff_file_detail`）**: Git と同じく `symlink_metadata` でリンクをたどらず、`read_link` で取得したリンク先パス文字列を内容として扱う。worktree 外を指す未追跡・追跡中 symlink があっても `list_worktree_diff` 全体は失敗させず、外部ファイルの中身も絶対に読まない。一方、`read_worktree_file` で worktree 外を指す symlink が直接指定された場合は `path_guard` で個別に `AppError::PathOutOfBounds` を返す。
@@ -345,7 +402,7 @@ IPC でフロントエンドへシリアライズ可能な構造化エラーと�
 | `Pty(String)` | PTY 起動・書き込み・リサイズ失敗 |
 | `ExternalEditorFailed(String)` | 外部エディタ起動失敗（未インストール等） |
 
-### 5.2 CLI 終了コード（`nod [path]`）
+### 5.2 CLI 終了コード（`nod [path...]`）
 
 | コード | 種別 | 発生条件 |
 | :---- | :---- | :---- |

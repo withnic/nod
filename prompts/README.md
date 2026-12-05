@@ -26,6 +26,7 @@ Phase 0 で設計書・仕様書・実装フェーズを作成してコミット
 ```sh
 reifu spec review --agent codex --reviewer claude --dry-run
 reifu spec review --agent codex --reviewer claude
+reifu spec review --reviewer claude --fix
 reifu spec review --reviewer claude --phase 02_cache --spec docs/specs/002_cache.md --fix
 ```
 

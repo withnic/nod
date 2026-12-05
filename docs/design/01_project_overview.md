@@ -14,22 +14,23 @@
 
 ## 2. 全体ワークフロー
 
-1. ユーザーがターミナルから `nod [path]`（未指定時はカレントディレクトリ）で起動する。
-2. `nod` が `.bare` リポジトリまたは通常 Git リポジトリを自動検出し、全 `worktree` のブランチ名・未コミット変更件数（`dirty_count`）・`viewed` 進捗を一覧表示する。
-3. ユーザーは左ペイン（または `Alt+1..9`）で対象 worktree を切り替え、スコープ（`Uncommitted` / 個別コミット / 範囲指定）を選択して差分（Unified / Side-by-Side）や任意ファイル全文を確認する。
+1. ユーザーがターミナルから `nod [path...]`（未指定時はカレントディレクトリ、または保存済みプロジェクト）で起動する。
+2. `nod` が `.bare` リポジトリまたは通常 Git リポジトリを自動検出し、登録済み複数プロジェクト配下の全 `worktree` のブランチ名・未コミット変更件数（`dirty_count`）・`viewed` 進捗を一覧表示する。UI の追加ボタン（OS ネイティブフォルダ選択）からプロジェクトを追加・取り外しできる。
+3. ユーザーは左ペイン（または `Alt+1..9`）で対象プロジェクト・worktree を切り替え、スコープ（`Uncommitted` / 個別コミット / 範囲指定）を選択して差分（Unified / Side-by-Side）や任意ファイル全文を確認する。必要に応じて `Annotate`（`git blame`）のオン／オフ切替、Markdown の `Source`（構文色分け）/ `Preview` 切替、画像プレビュー（JPG/PNG 等）を利用でき、All Files ツリーでは `.gitignore` 対象が暗く表示される。
 4. 確認し終えたファイルに `viewed` をチェックする。ファイルが後から再編集されて内容ハッシュが変わった場合は自動的に `viewed` がリセット（Stale Reset）される。
-5. 必要に応じて worktree 指定（または全 worktree 横断）のファイル名検索・コード全文検索（`Ctrl/Cmd+P`, `Ctrl/Cmd+Shift+F`）、許可リスト内の外部エディタ起動、または下部ペインの worktree 連動統合ターミナルでテスト実行・コミットを行う。
-6. 検索結果の一致箇所は明るい緑で表示する。開いたファイルや差分には履歴ボタンまたは変更可能なショートカットで戻れる。
+5. 必要に応じて worktree 指定・プロジェクト指定・全プロジェクト横断のファイル名検索・コード全文検索（`Ctrl/Cmd+P`, `Ctrl/Cmd+Shift+F`、拡張子フィルタ・テストファイル含める/除外対応）、許可リスト内の外部エディタ起動、または worktree 連動統合ターミナル（クリップボード対応）でテスト実行・コミットを行う。
+6. 検索結果の一致箇所は明るい緑で表示する。開いたファイルや差分には履歴ボタンまたは変更可能なショートカットで戻れる。レイアウト（サイドバー・ターミナル・プロジェクトパス表示バーの上下左右配置と既定サイズ）は `settings.json` で変更できる。
 
 ## 3. スコープ定義
 
 | 区分 | 項目 | 内容・仕様 |
 | :---- | :---- | :---- |
-| **In-Scope** | 基盤・起動 | Rust（Cargo workspace）+ Tauri v2 デスクトップアプリ。`nod [path]` CLI 起動、`.bare` / 通常リポジトリの自動検出と全 worktree 列挙。フロントエンド（`ui/`）は Node.js ビルド不要の Vanilla JS（ES2022）+ CSS + HTML。 |
-| | 差分ビューア & コミット選択 | `Uncommitted`（Staged / Unstaged / Untracked 統合）、`merge-base` からのコミット一覧、個別コミット／範囲指定 diff。Unified / Side-by-Side（Split）切替、キーワードハイライト、バイナリ安全スキップ、2MB 切り詰め。 |
+| **In-Scope** | 基盤・起動・複数プロジェクト | Rust（Cargo workspace）+ Tauri v2 デスクトップアプリ。`nod [path...]` CLI 起動、`.bare` / 通常リポジトリの自動検出と全 worktree 列挙、ネイティブフォルダ選択による複数プロジェクトの追加・取り外し・永続化。フロントエンド（`ui/`）は Node.js ビルド不要の Vanilla JS（ES2022）+ CSS + HTML。 |
+| | 差分ビューア & コミット選択 & Annotate | `Uncommitted`（Staged / Unstaged / Untracked 統合）、`merge-base` からのコミット一覧、個別コミット／範囲指定 diff。Unified / Side-by-Side（Split）切替、キーワードハイライト、オンデマンド `git blame`（Annotate）オン／オフ表示、バイナリ安全スキップ、2MB 切り詰め。 |
 | | `viewed` 進捗管理 | worktree・スコープ・パス・`content_hash` に紐づくローカル JSON アトミック永続化。再編集時の Stale Reset、7 日経過エントリの GC。 |
-| | ファイル閲覧・高速検索 | 全ファイルツリー閲覧・全文プレビュー。`ignore` クレートによる並列ファイル名検索・コード全文検索（単一 worktree / 全 worktree 横断、大文字小文字区別、正規表現）。 |
-| | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従。フロントエンドは同梱の xterm.js で端末を描画する。タブ名を変更でき、各タブのタイトル・閉じるボタン・端末背景を同系色で表示する。 |
+| | ファイル閲覧・Markdown・画像・高速検索 | 全ファイルツリー閲覧（`.gitignore` 対象の暗色表示）・全文プレビュー・Markdown `Source`（構文色分け）/ `Preview`（DOM 安全レンダリング）切替・画像プレビュー（JPG/PNG/GIF/WebP、5MB 上限）。`ignore` クレートによる並列ファイル名検索・コード全文検索（単一 worktree / プロジェクト / 全プロジェクト横断、大文字小文字区別、正規表現、拡張子フィルタ、テストファイル含める/除外）。 |
+| | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従、クリップボード（Windows `Ctrl+C`/`Ctrl+V`・右クリック・外部貼り付けアプリ対応）。フロントエンドは同梱の xterm.js で端末を描画する。タブ名を変更でき、各タブのタイトル・閉じるボタン・端末背景を同系色で表示する。 |
+| | 本体設定・UI | `settings.json` による 4 つの独立パネル（プロジェクト/Worktree・Diff ファイル一覧・プロジェクトファイル一覧・統合ターミナル）とプロジェクトパス表示バーの上下左右配置・スロット並置（1 つ目/2 つ目、片方非表示時は自動詰め）・既定サイズ変更。外枠アクティビティバーのアイコンボタンで同じ側のパネルを中身維持のまま切替可能。ヘッダーボタン（Terminal / Shortcuts / Settings）のアイコン化。 |
 | | 外部エディタ起動 | 許可リスト制（`code` / `cursor` / `zed` の 3 種のみ）による検証済み絶対パスでの外部エディタ起動。 |
 | | 将来拡張予約 | `LspLocation` / `LspServerConfig` / `LspManager` トレイトの型定義予約のみ（実プロセス起動なし）。 |
 | | 対象環境 | macOS / Windows 11 / Linux（XDG 状態パス、`$SHELL` / `/bin/sh` フォールバック対応）。 |
