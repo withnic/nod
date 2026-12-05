@@ -42,6 +42,12 @@
       "at": "2026-12-03T11:18:33Z",
       "source": "run",
       "run_id": "20261203T063554Z-b473c4fc0093ae9a"
+    },
+    "05_multi_project_core_and_infra": {
+      "status": "completed",
+      "at": "2026-12-05T05:59:53Z",
+      "source": "run",
+      "run_id": "20261205T054746Z-870eb9d012e47c34"
     }
   }
 }
