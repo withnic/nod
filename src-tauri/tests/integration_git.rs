@@ -843,3 +843,134 @@ fn search_filters_and_scopes_work_across_projects_in_both_modes() {
         assert!(service.search_worktrees(&query).unwrap().is_empty());
     }
 }
+
+#[test]
+fn annotates_worktree_commit_and_range_and_skips_unavailable_files() {
+    use DiffScopeType::{Commit, Range, Uncommitted};
+
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::write(repo.join("tracked.txt"), "first\nsecond\n").unwrap();
+    fs::write(repo.join("deleted.txt"), "will disappear\n").unwrap();
+    fs::write(repo.join("binary.bin"), [0, 42]).unwrap();
+    fs::write(repo.join("large.txt"), vec![b'x'; MAX_FILE_TEXT_BYTES + 1]).unwrap();
+    fixture.git(&repo, &["add", "."]);
+    fixture.git(&repo, &["commit", "-m", "Initial"]);
+    let initial = fixture.git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("tracked.txt"), "first\nupdated\n").unwrap();
+    fixture.git(&repo, &["commit", "-am", "Update"]);
+    let edited = fixture.git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("tracked.txt"), "first\nupdated\nlocal edit\n").unwrap();
+    fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
+    fs::remove_file(repo.join("deleted.txt")).unwrap();
+
+    let service = start(&fixture, &repo);
+    let context = service.get_repo_context().unwrap();
+    let id = &context.worktrees[0].id;
+    let blame = |path, scope, target| service.get_file_blame(id, path, scope, target);
+
+    let worktree = blame("tracked.txt", Uncommitted, None).unwrap();
+    assert_eq!(worktree.len(), 3);
+    assert_eq!(worktree[0].sha, initial);
+    assert_eq!(worktree[1].sha, edited);
+    assert_eq!(worktree[2].short_sha, "uncomm.");
+
+    // Historical scopes must use the blob even when the worktree file is binary.
+    fs::write(repo.join("tracked.txt"), [0, 42]).unwrap();
+    let commit = blame("tracked.txt", Commit, Some("HEAD^")).unwrap();
+    assert_eq!(commit.len(), 2);
+    assert!(commit.iter().all(|line| line.sha == initial));
+    let range = format!("{initial}..{edited}");
+    let range_blame = blame("tracked.txt", Range, Some(&range)).unwrap();
+    assert_eq!(range_blame.len(), 2);
+    assert_eq!(range_blame[1].summary, "Update");
+    assert_eq!(
+        blame("tracked.txt", Range, Some("HEAD")).unwrap(),
+        range_blame
+    );
+
+    for path in ["untracked.txt", "deleted.txt", "binary.bin", "large.txt"] {
+        assert!(blame(path, Uncommitted, None).unwrap().is_empty(), "{path}");
+    }
+    for path in ["untracked.txt", "binary.bin", "large.txt"] {
+        assert!(
+            blame(path, Commit, Some("HEAD")).unwrap().is_empty(),
+            "{path}"
+        );
+    }
+    assert!(blame("tracked.txt", Commit, Some("absent-ref"))
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        blame("tracked.txt", Commit, Some("--help")),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        blame("tracked.txt", Range, Some("HEAD..--help")),
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        blame("../tracked.txt", Uncommitted, None),
+        Err(AppError::PathOutOfBounds(_))
+    ));
+}
+
+#[test]
+fn tree_reports_ignored_files_and_directories_and_reads_image_previews() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::write(repo.join(".gitignore"), "*.tmp\nignored/\n").unwrap();
+    fs::write(repo.join("scratch.tmp"), "temporary\n").unwrap();
+    fs::create_dir(repo.join("ignored")).unwrap();
+    fs::write(repo.join("ignored/child"), "ignored by parent\n").unwrap();
+    fs::create_dir(repo.join("visible")).unwrap();
+    fs::write(repo.join("visible/child"), "visible\n").unwrap();
+    fs::write(repo.join("preview.png"), b"\x89PNG").unwrap();
+    fs::write(repo.join("preview.jpeg"), b"\xff\xd8\xff").unwrap();
+
+    let service = start(&fixture, &repo);
+    let context = service.get_repo_context().unwrap();
+    let id = &context.worktrees[0].id;
+    let entries = service.list_worktree_tree(id, None).unwrap();
+    let is_ignored = |name| {
+        entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+            .is_ignored
+    };
+    assert!(is_ignored("scratch.tmp"));
+    assert!(is_ignored("ignored"));
+    assert!(!is_ignored("visible"));
+    assert!(!is_ignored("preview.png"));
+    assert!(service.list_worktree_tree(id, Some("ignored")).unwrap()[0].is_ignored);
+    assert!(!service.list_worktree_tree(id, Some("visible")).unwrap()[0].is_ignored);
+    for (path, expected) in [
+        ("preview.png", "data:image/png;base64,iVBORw=="),
+        ("preview.jpeg", "data:image/jpeg;base64,/9j/"),
+    ] {
+        let content = service.read_worktree_file(id, path).unwrap();
+        assert!(content.is_binary && !content.truncated);
+        assert_eq!(content.image_data_url.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn check_ignore_drains_matches_while_writing_a_large_batch() {
+    use nod_core::features::diff::port::DiffGitPort;
+    use nod_lib::infra::git_runner::GitRunner;
+
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::write(repo.join(".gitignore"), "*.tmp\n").unwrap();
+    let runner = GitRunner::new(repo.join(".git"));
+    let root = normalize_path(&repo).unwrap();
+    let mut paths: Vec<_> = (0..2048)
+        .map(|i| format!("directory/nested/temporary-file-{i}.tmp"))
+        .collect();
+    #[cfg(unix)]
+    paths.push(":literal.tmp".into());
+    let expected = paths.clone();
+    paths.push("directory/keep.txt".into());
+    assert_eq!(runner.check_ignore(&root, &paths).unwrap(), expected);
+}

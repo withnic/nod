@@ -11,5 +11,6 @@ pub mod path_guard;
 pub mod projects_repo;
 pub mod pty_manager;
 pub mod searcher;
+pub mod settings_repo;
 pub mod viewed_repo;
 pub mod worktree_fs;

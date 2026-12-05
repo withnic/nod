@@ -16,6 +16,9 @@ pub const MAX_UNTRACKED_FILES: usize = 1000;
 /// Leading bytes inspected for a `0x00` byte by [`is_binary`].
 pub const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
+/// Maximum image preview size (5 MiB).
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
 /// Text limit of `read_worktree_file` (2 MiB). Also caps `DiffDetail.unified_diff`.
 pub const MAX_FILE_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -96,6 +99,8 @@ pub struct TreeEntry {
     /// Worktree-relative path (`/` separated).
     pub path: String,
     pub is_dir: bool,
+    #[serde(default)]
+    pub is_ignored: bool,
     pub size_bytes: Option<u64>,
 }
 
@@ -105,11 +110,13 @@ pub struct FileContentResponse {
     pub path: String,
     pub size_bytes: u64,
     pub is_binary: bool,
-    /// True when the text was cut at [`MAX_FILE_TEXT_BYTES`].
+    /// True when text was cut or an image exceeded the preview limit.
     pub truncated: bool,
     /// Highlight language id guessed from the file name.
     pub language: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
 }
 
 /// A worktree entry read for diffing / hashing without following symlinks.
@@ -453,9 +460,209 @@ pub fn validate_single_ref(name: &str, value: &str) -> Result<(), AppError> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameLine {
+    pub line: usize,
+    pub sha: String,
+    pub short_sha: String,
+    pub author: String,
+    pub authored_at: String,
+    pub summary: String,
+}
+
+/// Parses the header and metadata preceding each tab-prefixed source line.
+pub fn parse_blame_porcelain(output: &str) -> Vec<BlameLine> {
+    let mut commits = std::collections::HashMap::<&str, BlameLine>::new();
+    let mut records = Vec::new();
+    let mut lines = output.lines();
+    while let Some(header) = lines.next() {
+        let mut fields = header.split_ascii_whitespace();
+        let (Some(sha), Some(_original), Some(line)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(line) = line.parse() else { continue };
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let metadata = commits.entry(sha).or_insert_with(|| BlameLine {
+            line: 0,
+            sha: sha.to_ascii_lowercase(),
+            short_sha: if sha.bytes().all(|b| b == b'0') {
+                "uncomm.".into()
+            } else {
+                sha[..7].to_ascii_lowercase()
+            },
+            author: String::new(),
+            authored_at: String::new(),
+            summary: String::new(),
+        });
+        for field in lines.by_ref() {
+            if field.starts_with('\t') {
+                let mut record = metadata.clone();
+                record.line = line;
+                records.push(record);
+                break;
+            }
+            if let Some(author) = field.strip_prefix("author ") {
+                metadata.author = author.into();
+            } else if let Some(time) = field.strip_prefix("author-time ") {
+                if let Ok(seconds) = time.parse() {
+                    metadata.authored_at = crate::shared::clock::unix_to_rfc3339(seconds);
+                }
+            } else if let Some(summary) = field.strip_prefix("summary ") {
+                metadata.summary = summary.into();
+            }
+        }
+    }
+    records
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ImageFormat {
+    Jpeg,
+    Png,
+    Gif,
+    Webp,
+}
+
+impl ImageFormat {
+    pub(super) fn from_path(path: &str) -> Option<Self> {
+        let (_, ext) = path.rsplit('/').next()?.rsplit_once('.')?;
+        match ext.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "png" => Some(Self::Png),
+            "gif" => Some(Self::Gif),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
+    pub(super) fn mime(self, bytes: &[u8]) -> Option<&'static str> {
+        Some(match self {
+            Self::Jpeg if bytes.starts_with(b"\xff\xd8\xff") => "image/jpeg",
+            Self::Png if bytes.starts_with(b"\x89PNG") => "image/png",
+            Self::Gif if bytes.starts_with(b"GIF8") => "image/gif",
+            Self::Webp if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
+                "image/webp"
+            }
+            _ => return None,
+        })
+    }
+
+    pub(super) fn data_url(self, bytes: &[u8]) -> Option<String> {
+        let mime = self.mime(bytes)?;
+        let mut url = format!("data:{mime};base64,");
+        encode_base64(bytes, &mut url);
+        Some(url)
+    }
+}
+
+fn encode_base64(bytes: &[u8], output: &mut String) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    output.reserve(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        output.push(ALPHABET[(a >> 2) as usize] as char);
+        output.push(ALPHABET[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        output.push(if chunk.len() >= 2 {
+            ALPHABET[(((b & 15) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        output.push(if chunk.len() == 3 {
+            ALPHABET[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_blame_and_reuses_commit_metadata() {
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        let uncommitted = "0".repeat(40);
+        let output = format!(
+            "{first} 10 1 2\nauthor A B\nauthor-time 0\nsummary Initial\nfilename a\n\tone\n\
+             {first} 11 2\n\ttwo\n\
+             {second} 5 3 1\nauthor C\nauthor-time 86400\nsummary Edit\n\tthree\n\
+             {first} 12 4 1\nfilename a\n\tfour\n\
+             {uncommitted} 5 5 1\nauthor Not Committed Yet\nauthor-time 0\nsummary On disk\n\tfive\n"
+        );
+        let records = parse_blame_porcelain(&output);
+        assert_eq!(
+            records.iter().map(|r| r.line).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+        for index in [0, 1, 3] {
+            assert_eq!(records[index].sha, first);
+            assert_eq!(records[index].short_sha, "aaaaaaa");
+            assert_eq!(records[index].author, "A B");
+            assert_eq!(records[index].authored_at, "1970-01-01T00:00:00Z");
+            assert_eq!(records[index].summary, "Initial");
+        }
+        assert_eq!(records[2].sha, second);
+        assert_eq!(records[2].authored_at, "1970-01-02T00:00:00Z");
+        assert_eq!(records[4].sha, uncommitted);
+        assert_eq!(records[4].short_sha, "uncomm.");
+        assert_eq!(records[4].author, "Not Committed Yet");
+    }
+
+    #[test]
+    fn base64_encodes_all_padding_lengths() {
+        for (plain, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            let mut output = String::new();
+            encode_base64(plain.as_bytes(), &mut output);
+            assert_eq!(output, encoded);
+        }
+    }
+
+    #[test]
+    fn recognizes_images_by_extension_and_signature() {
+        for (path, bytes, expected) in [
+            (
+                "photo.JPG",
+                &b"\xff\xd8\xff"[..],
+                "data:image/jpeg;base64,/9j/",
+            ),
+            (
+                "photo.jpeg",
+                &b"\xff\xd8\xff"[..],
+                "data:image/jpeg;base64,/9j/",
+            ),
+            (
+                "photo.png",
+                &b"\x89PNG"[..],
+                "data:image/png;base64,iVBORw==",
+            ),
+            ("photo.gif", &b"GIF8"[..], "data:image/gif;base64,R0lGOA=="),
+            (
+                "photo.webp",
+                &b"RIFF1234WEBP"[..],
+                "data:image/webp;base64,UklGRjEyMzRXRUJQ",
+            ),
+        ] {
+            let format = ImageFormat::from_path(path).unwrap();
+            assert_eq!(format.data_url(bytes).as_deref(), Some(expected));
+            assert_eq!(format.data_url(b"plain text"), None);
+        }
+        assert!(ImageFormat::from_path("photo.svg").is_none());
+        assert!(ImageFormat::Webp.data_url(b"RIFF1234WAVE").is_none());
+    }
 
     #[test]
     fn file_status_serializes_letters_and_question_mark() {

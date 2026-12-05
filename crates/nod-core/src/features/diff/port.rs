@@ -10,6 +10,17 @@ use super::model::{DiffEntryContent, DiffSpec, FileRead, TreeEntry};
 use crate::shared::error::AppError;
 
 pub trait DiffGitPort: Send + Sync {
+    /// Blame output for a regular file, if Git can annotate it.
+    fn blame(
+        &self,
+        worktree_path: &str,
+        rel_path: &str,
+        target_rev: Option<&str>,
+    ) -> Result<Option<String>, AppError>;
+
+    /// Paths ignored by Git, preserving input spelling and directory suffixes.
+    fn check_ignore(&self, worktree_path: &str, paths: &[String]) -> Result<Vec<String>, AppError>;
+
     /// `git status --porcelain=v1 -z --untracked-files=all` in `worktree_path`
     /// (metadata output, `\r\n` normalised).
     fn status(&self, worktree_path: &str) -> Result<String, AppError>;

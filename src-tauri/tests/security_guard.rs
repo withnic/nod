@@ -441,3 +441,19 @@ fn search_applies_worktree_ignore_rules_without_reading_linked_rules() {
         assert_eq!(results.len(), 2);
     }
 }
+
+#[test]
+fn image_previews_cannot_follow_links_outside_the_worktree() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    let outside = fixture.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("photo.png"), b"\x89PNG").unwrap();
+    symlink_dir(&outside, &repo.join("external")).unwrap();
+    let service = fixture.service(&repo, Arc::new(RecordingEditor::default()));
+    let id = &service.get_repo_context().unwrap().worktrees[0].id;
+    assert!(matches!(
+        service.read_worktree_file(id, "external/photo.png"),
+        Err(AppError::PathOutOfBounds(_))
+    ));
+}

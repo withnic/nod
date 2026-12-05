@@ -30,7 +30,15 @@ impl EditorService {
             validate_rel_path(path)?;
         }
         let abs_path = self.port.resolve_target(worktree_path, rel_path)?;
-        let launch = build_launch(editor, &abs_path)?;
+        self.open_resolved_path(&abs_path, editor)
+    }
+
+    pub fn open_resolved_path(
+        &self,
+        abs_path: &str,
+        editor: ExternalEditor,
+    ) -> Result<(), AppError> {
+        let launch = build_launch(editor, abs_path)?;
         self.port.launch(launch.editor, &launch.args[0])
     }
 }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use nod_core::features::diff::model::{
-    DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
+    BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
 };
 use nod_core::features::diff::service::DiffService;
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort, service::EditorService};
@@ -18,6 +18,7 @@ use nod_core::features::search::model::{
     SearchMatch, SearchQuery, SearchTarget, ALL_WORKTREES, PROJECT_SCOPE_PREFIX,
 };
 use nod_core::features::search::service::SearchService;
+use nod_core::features::settings::{model::AppSettings, service::SettingsService};
 use nod_core::features::viewed::service::ViewedService;
 use nod_core::shared::clock::Clock;
 use nod_core::AppError;
@@ -29,6 +30,7 @@ use crate::infra::git_runner::{GitRunner, RepoLocation};
 use crate::infra::path_guard::resolve_in_worktree;
 use crate::infra::projects_repo::ProjectsRepo;
 use crate::infra::searcher::Searcher;
+use crate::infra::settings_repo::SettingsRepo;
 use crate::infra::viewed_repo::{default_data_dir, ViewedRepo};
 use crate::infra::worktree_fs::WorktreeFs;
 
@@ -99,6 +101,7 @@ pub struct NodService {
     clock: Arc<dyn Clock>,
     search: SearchService,
     editor: EditorService,
+    settings: SettingsService,
 }
 
 fn detect_repo(path: &Path) -> Result<RepoLocation, AppError> {
@@ -113,14 +116,16 @@ impl NodService {
     pub fn new(paths: &[PathBuf]) -> Result<Self, AppError> {
         let base_dir = default_data_dir()?;
         let state_dir = base_dir.join("state");
-        Self::with_workspace_dependencies(
+        let mut service = Self::with_workspace_dependencies(
             paths,
             &state_dir,
             Arc::new(ProjectsRepo::with_base_dir(&base_dir)),
             Arc::new(SystemClock),
             Arc::new(EditorLauncher),
             Arc::new(NativeFolderPicker),
-        )
+        )?;
+        service.settings = SettingsService::new(Arc::new(SettingsRepo::with_base_dir(&base_dir)));
+        Ok(service)
     }
 
     /// Allows existing single-repository callers to isolate all persistence.
@@ -209,6 +214,7 @@ impl NodService {
             clock,
             search: SearchService::new(Arc::new(Searcher)),
             editor: EditorService::new(editor),
+            settings: SettingsService::new(Arc::new(SettingsRepo::with_base_dir(state_dir))),
         })
     }
 
@@ -460,6 +466,32 @@ impl NodService {
             })
             .collect::<Vec<_>>();
         self.search.search(query, &targets)
+    }
+
+    pub fn get_file_blame(
+        &self,
+        worktree_id: &str,
+        path: &str,
+        scope: DiffScopeType,
+        target_ref: Option<&str>,
+    ) -> Result<Vec<BlameLine>, AppError> {
+        let (project, wt) = self.resolve_worktree(worktree_id)?;
+        project
+            .diff
+            .get_file_blame(&wt.path, path, scope, target_ref)
+    }
+
+    pub fn get_app_settings(&self) -> Result<AppSettings, AppError> {
+        self.settings.load()
+    }
+
+    pub fn save_app_settings(&self, settings: AppSettings) -> Result<AppSettings, AppError> {
+        self.settings.save(settings)
+    }
+
+    pub fn open_settings_in_editor(&self, editor: ExternalEditor) -> Result<(), AppError> {
+        self.editor
+            .open_resolved_path(&self.settings.settings_path()?, editor)
     }
 
     pub fn open_in_external_editor(

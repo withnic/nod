@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use nod_core::features::diff::model::{
-    DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
+    BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, TreeEntry,
 };
 use nod_core::features::editor::model::ExternalEditor;
 use nod_core::features::repo::model::{CommitInfo, ProjectContext, RepoContext, WorkspaceContext};
 use nod_core::features::search::model::{SearchMatch, SearchQuery};
+use nod_core::features::settings::model::AppSettings;
 use nod_core::AppError;
 use tauri::State;
 
@@ -183,4 +184,41 @@ pub(crate) async fn open_in_external_editor(
         nod.open_in_external_editor(&worktree_id, path.as_deref(), editor)
     })
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_file_blame(
+    service: State<'_, Arc<AppState>>,
+    worktree_id: String,
+    path: String,
+    scope: DiffScopeType,
+    target_ref: Option<String>,
+) -> Result<Vec<BlameLine>, AppError> {
+    call_service(service, move |nod| {
+        nod.get_file_blame(&worktree_id, &path, scope, target_ref.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_app_settings(
+    service: State<'_, Arc<AppState>>,
+) -> Result<AppSettings, AppError> {
+    call_service(service, NodService::get_app_settings).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_app_settings(
+    service: State<'_, Arc<AppState>>,
+    settings: AppSettings,
+) -> Result<AppSettings, AppError> {
+    call_service(service, move |nod| nod.save_app_settings(settings)).await
+}
+
+#[tauri::command]
+pub(crate) async fn open_settings_in_editor(
+    service: State<'_, Arc<AppState>>,
+    editor: ExternalEditor,
+) -> Result<(), AppError> {
+    call_service(service, move |nod| nod.open_settings_in_editor(editor)).await
 }

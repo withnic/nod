@@ -123,6 +123,7 @@ impl WorktreeFsPort for WorktreeFs {
                 name: name.to_string(),
                 path,
                 is_dir,
+                is_ignored: false,
                 size_bytes,
             });
         }

@@ -14,7 +14,7 @@
 //! comparison) belong to Core `RepoService` / `DiffService`.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -58,6 +58,7 @@ pub struct RepoLocation {
 struct RawOutput {
     status: ExitStatus,
     stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +152,8 @@ impl GitRunner {
             .args(COMMON_ARGS)
             .args(args)
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
         for key in INHERITED_ENV_TO_CLEAR {
             cmd.env_remove(key);
         }
@@ -173,15 +175,41 @@ impl GitRunner {
         args: &[S],
         timeout: Duration,
     ) -> Result<RawOutput, AppError> {
+        self.run_with_input(cwd, args, timeout, None)
+    }
+
+    fn run_with_input<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+    ) -> Result<RawOutput, AppError> {
         let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
         let mut cmd = self.command(cwd, &args);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| {
             AppError::GitCommandFailed(format!("git could not be started: {}", e.kind()))
         })?;
-        wait_with_timeout(&mut child, timeout, &subcommand(&args))
+        // Drain output while feeding stdin. Git can emit matches before EOF.
+        let writer = input
+            .zip(child.stdin.take())
+            .map(|(bytes, mut stdin)| std::thread::spawn(move || stdin.write_all(&bytes)));
+        let out = wait_with_timeout(&mut child, timeout, &subcommand(&args))?;
+        if matches!(out.status.code(), Some(0 | 1)) {
+            if let Some(writer) = writer {
+                writer.join().ok().and_then(Result::ok).ok_or_else(|| {
+                    AppError::GitCommandFailed("failed to write git stdin".into())
+                })?;
+            }
+        }
+        Ok(out)
     }
 
     /// Runs and requires exit status 0.
@@ -332,6 +360,67 @@ impl RepoGitPort for GitRunner {
 }
 
 impl DiffGitPort for GitRunner {
+    fn blame(
+        &self,
+        worktree_path: &str,
+        rel_path: &str,
+        target_rev: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let mut args = vec!["blame", "--porcelain", "--no-textconv"];
+        if let Some(rev) = target_rev {
+            reject_option_like("ref", rev)?;
+            args.push(rev);
+        }
+        args.extend(["--", rel_path]);
+        let out = self.run(Path::new(worktree_path), &args, self.timeout)?;
+        if out.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+        }
+        let error = String::from_utf8_lossy(&out.stderr);
+        if error.starts_with("fatal: no such path ")
+            || error.starts_with("fatal: Cannot lstat ")
+            || error.starts_with("fatal: bad revision ")
+            || error.starts_with("fatal: invalid object name ")
+            || error.starts_with("fatal: no such ref: ")
+        {
+            return Ok(None);
+        }
+        Err(exit_error("blame", out.status))
+    }
+
+    fn check_ignore(&self, worktree_path: &str, paths: &[String]) -> Result<Vec<String>, AppError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::new();
+        for path in paths {
+            if path.contains('\0') {
+                return Err(AppError::InvalidInput("path contains NUL".into()));
+            }
+            // A leading colon is pathspec syntax even on stdin.
+            if path.starts_with(':') {
+                input.extend(b"./");
+            }
+            input.extend(path.as_bytes());
+            input.push(0);
+        }
+        let out = self.run_with_input(
+            Path::new(worktree_path),
+            &["check-ignore", "-z", "--stdin"],
+            self.timeout,
+            Some(input),
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
+                .split_terminator('\0')
+                .map(|path| path.strip_prefix("./:").map_or(path, |_| &path[2..]))
+                .map(str::to_owned)
+                .collect()),
+            Some(1) => Ok(Vec::new()),
+            _ => Err(exit_error("check-ignore", out.status)),
+        }
+    }
+
     fn status(&self, worktree_path: &str) -> Result<String, AppError> {
         self.status_raw(worktree_path)
     }
@@ -430,17 +519,18 @@ fn wait_with_timeout(
             if let Some(mut s) = stderr {
                 let _ = s.read_to_end(&mut buf);
             }
+            buf
         });
         let mut buf = Vec::new();
         let result = match stdout {
             Some(mut s) => s.read_to_end(&mut buf).map(|_| buf),
             None => Ok(buf),
         };
-        let _ = err_reader.join();
-        let _ = tx.send(result);
+        let stderr = err_reader.join().unwrap_or_default();
+        let _ = tx.send(result.map(|stdout| (stdout, stderr)));
     });
 
-    let stdout = match rx.recv_timeout(timeout) {
+    let (stdout, stderr) = match rx.recv_timeout(timeout) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => {
             kill_and_reap(child);
@@ -457,7 +547,13 @@ fn wait_with_timeout(
     // Pipes are closed; the process is exiting. Still bound the wait.
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(RawOutput { status, stdout }),
+            Ok(Some(status)) => {
+                return Ok(RawOutput {
+                    status,
+                    stdout,
+                    stderr,
+                })
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(2));
             }

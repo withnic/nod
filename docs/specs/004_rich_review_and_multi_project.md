@@ -243,16 +243,16 @@
 - [x] `[自動テスト]` 単一 worktree / 単一プロジェクト全 worktree (`project:<id>`、未存在 ID は `NotFound`) / 全プロジェクト横断 (`all`、0 件時は空配列) の検索が結合テストで検証されている。
 
 ### Git Annotate・gitignore・画像・Markdown
-- [ ] `[自動テスト]` `git blame --porcelain` パーサー（通常コミット・未コミット行・複数行グループ）と `get_file_blame` の実リポジトリ結合テスト（`uncommitted` / `commit` / `range`・未追跡/バイナリ時の空配列返却・`-` 始まり ref 拒否・パストラバーサル拒否）が通る。
-- [ ] `[自動テスト]` `list_worktree_tree` で `.gitignore` 対象のファイル・ディレクトリに `is_ignored = true`、非対象に `false` が返る。
-- [ ] `[自動テスト]` 画像ファイル（PNG / JPEG）で `image_data_url` が返り、5 MiB 超過時は `truncated = true`・`image_data_url = None`、拡張子偽装（マジックバイト不一致）時は `image_data_url = None`、worktree 外 symlink 指定時は `PathOutOfBounds` となる。
+- [x] `[自動テスト]` `git blame --porcelain` パーサー（通常コミット・未コミット行・複数行グループ）と `get_file_blame` の実リポジトリ結合テスト（`uncommitted` / `commit` / `range`・未追跡/バイナリ時の空配列返却・`-` 始まり ref 拒否・パストラバーサル拒否）が通る。
+- [x] `[自動テスト]` `list_worktree_tree` で `.gitignore` 対象のファイル・ディレクトリに `is_ignored = true`、非対象に `false` が返る。
+- [x] `[自動テスト]` 画像ファイル（PNG / JPEG）で `image_data_url` が返り、5 MiB 超過時は `truncated = true`・`image_data_url = None`、拡張子偽装（マジックバイト不一致）時は `image_data_url = None`、worktree 外 symlink 指定時は `PathOutOfBounds` となる。
 - [ ] `[手動確認]` ファイルビューアおよび Diff ビューアで `Annotate` のオン／オフ切替ができ、ON 時のみ blame 情報が表示される。
 - [ ] `[手動確認]` `.md` ファイルで `Source`（太字の橙色太字表示を含む構文色分け）と `Preview` を切り替えられる。
 - [ ] `[手動確認]` All Files ツリーで `.gitignore` 対象のファイル・ディレクトリが暗く表示され、JPG/PNG 画像がプレビュー表示される。
 
 ### `settings.json` レイアウト・独立パネル・アイコン化・ターミナルクリップボード
-- [ ] `[自動テスト]` `AppSettings` のデフォルト値・欠損補完・範囲クランプ（上下左右ドックサイズ、4 パネル［`projects` / `diff_files` / `project_files` / `terminal`］の位置・スロット `1..=2`・同一スロット内排他表示正規化、プロジェクトパスバー）、`SettingsRepo` のアトミック保存・破損時 `.bak` 復旧、および `open_settings_in_editor` の許可リスト・パス検証（モック `EditorPort` 注入）が検証されている。
-- [ ] `[自動テスト]` `architecture.rs`（3 層依存・IPC コマンド登録整合・生 HTML シンク禁止・CSP 維持）および `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` がすべて通る。
+- [x] `[自動テスト]` `AppSettings` のデフォルト値・欠損補完・範囲クランプ（上下左右ドックサイズ、4 パネル［`projects` / `diff_files` / `project_files` / `terminal`］の位置・スロット `1..=2`・同一スロット内排他表示正規化、プロジェクトパスバー）、`SettingsRepo` のアトミック保存・破損時 `.bak` 復旧、および `open_settings_in_editor` の許可リスト・パス検証（モック `EditorPort` 注入）が検証されている。
+- [x] `[自動テスト]` `architecture.rs`（3 層依存・IPC コマンド登録整合・生 HTML シンク禁止・CSP 維持）および `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` がすべて通る。
 - [ ] `[手動確認]` `diff_files` と `project_files` が独立パネルとして動作し、同じ側・同じスロットでは外枠アイコンボタンで中身（展開状態・スクロール位置等）を維持したまま切り替えられる。
 - [ ] `[手動確認]` `settings.json` で同じ側の `slot: 1` と `slot: 2` に配置したパネル（例: 右 1 つ目・右 2 つ目）が同時表示され、片方を非表示にすると残りが 1 つ目として領域全体に広がる。
 - [ ] `[手動確認]` ヘッダーの Terminal / Shortcuts / Settings ボタンおよび各側外枠のパネル切替ボタンがアイコン表示され、ツールチップと操作が正常に機能する。

@@ -5,15 +5,16 @@
 //! This feature never imports `repo`; callers pass the worktree id and its
 //! normalised path resolved by `RepoService::resolve_worktree`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::model::{
-    detect_language, is_binary, parse_name_status_z, parse_numstat_z, parse_status_z,
-    truncate_utf8, untracked_pseudo_diff, validate_single_ref, ChangeEntry, DiffDetail,
-    DiffEntryContent, DiffFileSummary, DiffOutput, DiffScopeType, DiffSpec, FileContentResponse,
-    FileStatus, NumstatEntry, TreeEntry, EMPTY_TREE_SHA, MAX_FILE_TEXT_BYTES,
-    MAX_SPLIT_CONTENT_BYTES, WORKTREE_TARGET_REF,
+    detect_language, is_binary, parse_blame_porcelain, parse_name_status_z, parse_numstat_z,
+    parse_status_z, truncate_utf8, untracked_pseudo_diff, validate_single_ref, BlameLine,
+    ChangeEntry, DiffDetail, DiffEntryContent, DiffFileSummary, DiffOutput, DiffScopeType,
+    DiffSpec, FileContentResponse, FileStatus, ImageFormat, NumstatEntry, TreeEntry,
+    EMPTY_TREE_SHA, MAX_FILE_TEXT_BYTES, MAX_IMAGE_BYTES, MAX_SPLIT_CONTENT_BYTES,
+    WORKTREE_TARGET_REF,
 };
 use super::port::{DiffGitPort, WorktreeFsPort};
 use crate::features::viewed::ViewedService;
@@ -194,6 +195,59 @@ impl DiffService {
         Ok(count)
     }
 
+    /// Annotates text lines in the worktree or at the target revision.
+    pub fn get_file_blame(
+        &self,
+        worktree_path: &str,
+        path: &str,
+        scope: DiffScopeType,
+        target_ref: Option<&str>,
+    ) -> Result<Vec<BlameLine>, AppError> {
+        validate_rel_path(path)?;
+        if path.is_empty() {
+            return Err(AppError::PathOutOfBounds(path.into()));
+        }
+        let binary = |bytes: &[u8]| {
+            is_binary(bytes)
+                || ImageFormat::from_path(path)
+                    .and_then(|format| format.mime(bytes))
+                    .is_some()
+        };
+        let rev = if scope == DiffScopeType::Uncommitted {
+            match self
+                .fs
+                .read_file(worktree_path, path, super::model::BINARY_SNIFF_BYTES)
+            {
+                Ok(read)
+                    if read.size_bytes <= MAX_FILE_TEXT_BYTES as u64 && !binary(&read.bytes) => {}
+                Ok(_) | Err(AppError::NotFound(_)) => return Ok(Vec::new()),
+                Err(err) => return Err(err),
+            }
+            None
+        } else {
+            let target = required("target_ref", target_ref)?;
+            let target = if scope == DiffScopeType::Range {
+                target.split_once("..").map_or(target, |(_, to)| to)
+            } else {
+                target
+            };
+            let sha = match self.resolve_commit(worktree_path, "target_ref", target) {
+                Ok(sha) => sha,
+                Err(AppError::NotFound(_)) => return Ok(Vec::new()),
+                Err(err) => return Err(err),
+            };
+            match self.git.show(worktree_path, &sha, path)? {
+                Some(bytes) if bytes.len() <= MAX_FILE_TEXT_BYTES && !binary(&bytes) => {}
+                _ => return Ok(Vec::new()),
+            }
+            Some(sha)
+        };
+        Ok(self
+            .git
+            .blame(worktree_path, path, rev.as_deref())?
+            .map_or_else(Vec::new, |output| parse_blame_porcelain(&output)))
+    }
+
     /// Direct children of `dir` (`None` / `""` = root): directories first, then
     /// by name. `.git` / `.bare` (and their aliases) are never returned.
     pub fn list_worktree_tree(
@@ -209,12 +263,30 @@ impl DiffService {
             .into_iter()
             .filter(|e| !is_reserved_component(&e.name))
             .collect();
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                if entry.is_dir {
+                    format!("{}/", entry.path)
+                } else {
+                    entry.path.clone()
+                }
+            })
+            .collect();
+        let ignored: HashSet<_> = self
+            .git
+            .check_ignore(worktree_path, &paths)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for (entry, path) in entries.iter_mut().zip(paths) {
+            entry.is_ignored = ignored.contains(&path) || ignored.contains(&entry.path);
+        }
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         Ok(entries)
     }
 
-    /// Whole file text (binary -> empty content, > 2 MiB -> cut on a UTF-8
-    /// boundary with `truncated = true`) with a guessed language id.
+    /// Bounded file preview with a language id for text or a data URL for images.
     pub fn read_worktree_file(
         &self,
         worktree_id: &str,
@@ -225,10 +297,30 @@ impl DiffService {
         if path.is_empty() {
             return Err(AppError::InvalidInput("path must not be empty".to_string()));
         }
-        // One extra byte tells whether the text continues past the limit.
-        let read = self
-            .fs
-            .read_file(worktree_path, path, MAX_FILE_TEXT_BYTES + 1)?;
+        let image_format = ImageFormat::from_path(path);
+        // The extra text byte lets truncation preserve a UTF-8 boundary.
+        let limit = image_format.map_or(MAX_FILE_TEXT_BYTES + 1, |_| MAX_IMAGE_BYTES);
+        let read = self.fs.read_file(worktree_path, path, limit)?;
+        if let Some(format) = image_format {
+            let truncated = read.size_bytes > MAX_IMAGE_BYTES as u64;
+            let url = if truncated {
+                None
+            } else {
+                format.data_url(&read.bytes)
+            };
+            if truncated || url.is_some() {
+                return Ok(FileContentResponse {
+                    worktree_id: worktree_id.into(),
+                    path: path.into(),
+                    size_bytes: read.size_bytes,
+                    is_binary: true,
+                    truncated,
+                    language: detect_language(path),
+                    content: String::new(),
+                    image_data_url: url,
+                });
+            }
+        }
         let binary = is_binary(&read.bytes);
         let (content, truncated) = if binary {
             (String::new(), false)
@@ -244,6 +336,7 @@ impl DiffService {
             truncated,
             language: detect_language(path),
             content,
+            image_data_url: None,
         })
     }
 
@@ -563,6 +656,14 @@ pub(crate) mod fakes {
     }
 
     impl DiffGitPort for FakeDiffGit {
+        fn blame(&self, _: &str, _: &str, _: Option<&str>) -> Result<Option<String>, AppError> {
+            Ok(None)
+        }
+
+        fn check_ignore(&self, _: &str, _: &[String]) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+
         fn status(&self, worktree_path: &str) -> Result<String, AppError> {
             Ok(self.status.get(worktree_path).cloned().unwrap_or_default())
         }
@@ -1467,6 +1568,7 @@ mod tests {
             name: name.into(),
             path: name.into(),
             is_dir,
+            is_ignored: false,
             size_bytes: (!is_dir).then_some(1),
         };
         let mut fs = FakeFs::default();
@@ -1497,6 +1599,30 @@ mod tests {
             svc.list_worktree_tree(WT, Some(".git")),
             Err(AppError::PathOutOfBounds(_))
         ));
+    }
+
+    #[test]
+    fn image_preview_limits_and_fallback() {
+        let mut png = vec![0; MAX_IMAGE_BYTES];
+        png[..4].copy_from_slice(b"\x89PNG");
+        let fs = FakeFs::default().file(WT, "limit.png", &png);
+        png.push(0);
+        let fs = fs
+            .file(WT, "big.png", &png)
+            .file(WT, "fake.png", b"plain text");
+        let (svc, _, _, _) = diff_service(FakeDiffGit::default(), fs);
+        let read = svc.read_worktree_file(WT_ID, WT, "limit.png").unwrap();
+        assert!(read.is_binary && !read.truncated);
+        assert!(read
+            .image_data_url
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        let read = svc.read_worktree_file(WT_ID, WT, "big.png").unwrap();
+        assert!(read.is_binary && read.truncated);
+        assert_eq!(read.image_data_url, None);
+        let read = svc.read_worktree_file(WT_ID, WT, "fake.png").unwrap();
+        assert_eq!(read.image_data_url, None);
+        assert_eq!(read.content, "plain text");
     }
 
     #[test]

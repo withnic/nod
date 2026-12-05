@@ -293,3 +293,45 @@ fn assert_pty_workflow(cwd: &Path) {
     ));
     manager.close(&id).unwrap();
 }
+
+#[test]
+fn opening_settings_creates_the_file_and_launches_the_selected_editor() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    let editor = Arc::new(RecordingEditor::default());
+    let service = fixture.service(&repo, editor.clone());
+
+    service
+        .open_settings_in_editor(ExternalEditor::Code)
+        .unwrap();
+    let launches = editor.launches.lock().unwrap();
+    let [(selected, path)] = launches.as_slice() else {
+        panic!("expected one editor launch");
+    };
+    assert_eq!(*selected, ExternalEditor::Code);
+    assert!(path.ends_with("/settings.json"));
+    assert_eq!(*path, normalize_path(Path::new(path)).unwrap());
+    let defaults = service.get_app_settings().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<nod_core::features::settings::model::AppSettings>(
+            &fs::read(path).unwrap()
+        )
+        .unwrap(),
+        defaults
+    );
+    let mut changed = defaults;
+    changed.layout.project_bar.size = 999;
+    assert_eq!(
+        service
+            .save_app_settings(changed)
+            .unwrap()
+            .layout
+            .project_bar
+            .size,
+        320
+    );
+    assert_eq!(
+        service.get_app_settings().unwrap().layout.project_bar.size,
+        320
+    );
+}

@@ -1,0 +1,281 @@
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppSettings {
+    pub version: u32,
+    pub layout: LayoutSettings,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            layout: LayoutSettings::default(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AppSettings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Document {
+            version: u32,
+            layout: LayoutSettings,
+        }
+
+        // Fill missing nested fields with the defaults for their specific dock or panel.
+        fn fill_defaults(input: &mut Map<String, Value>, defaults: Map<String, Value>) {
+            for (key, default) in defaults {
+                match input.entry(key) {
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(default);
+                    }
+                    serde_json::map::Entry::Occupied(mut entry) => {
+                        if let (Some(object), Value::Object(defaults)) =
+                            (entry.get_mut().as_object_mut(), default)
+                        {
+                            fill_defaults(object, defaults);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut input = Map::deserialize(deserializer)?;
+        let defaults = serde_json::to_value(Self::default()).map_err(serde::de::Error::custom)?;
+        if let Value::Object(defaults) = defaults {
+            fill_defaults(&mut input, defaults);
+        }
+        let doc: Document =
+            serde_json::from_value(Value::Object(input)).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            version: doc.version,
+            layout: doc.layout,
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSettings {
+    pub project_bar: ProjectBarLayout,
+    pub docks: DocksSettings,
+    pub panels: PanelsSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocksSettings {
+    pub left: DockSize,
+    pub right: DockSize,
+    pub top: DockSize,
+    pub bottom: DockSize,
+}
+
+impl Default for DocksSettings {
+    fn default() -> Self {
+        Self {
+            left: DockSize { size: 300 },
+            right: DockSize { size: 300 },
+            top: DockSize { size: 240 },
+            bottom: DockSize { size: 260 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockSize {
+    pub size: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelsSettings {
+    pub projects: PanelLayout,
+    pub diff_files: PanelLayout,
+    pub project_files: PanelLayout,
+    pub terminal: PanelLayout,
+}
+
+impl Default for PanelsSettings {
+    fn default() -> Self {
+        use DockPosition::{Bottom, Left};
+        Self {
+            projects: PanelLayout {
+                position: Left,
+                slot: 1,
+                visible: true,
+            },
+            diff_files: PanelLayout {
+                position: Left,
+                slot: 2,
+                visible: true,
+            },
+            project_files: PanelLayout {
+                position: Left,
+                slot: 2,
+                visible: false,
+            },
+            terminal: PanelLayout {
+                position: Bottom,
+                slot: 1,
+                visible: false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelLayout {
+    pub position: DockPosition,
+    #[serde(deserialize_with = "deserialize_slot")]
+    pub slot: u8,
+    pub visible: bool,
+}
+
+fn deserialize_slot<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    Ok(i64::deserialize(deserializer)?.clamp(1, 2) as u8)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockPosition {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectBarPosition {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Hidden,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectBarLayout {
+    pub position: ProjectBarPosition,
+    pub size: i64,
+}
+
+impl Default for ProjectBarLayout {
+    fn default() -> Self {
+        Self {
+            position: ProjectBarPosition::Top,
+            size: 44,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn sanitized(mut self) -> Self {
+        let layout = &mut self.layout;
+        for dock in [&mut layout.docks.left, &mut layout.docks.right] {
+            dock.size = dock.size.clamp(180, 600);
+        }
+        for dock in [&mut layout.docks.top, &mut layout.docks.bottom] {
+            dock.size = dock.size.clamp(120, 700);
+        }
+        layout.project_bar.size = layout.project_bar.size.clamp(28, 320);
+
+        let panels = &mut layout.panels;
+        let mut occupied = std::collections::HashSet::new();
+        for panel in [
+            &mut panels.projects,
+            &mut panels.diff_files,
+            &mut panels.project_files,
+            &mut panels.terminal,
+        ] {
+            panel.slot = panel.slot.clamp(1, 2);
+            panel.visible = panel.visible && occupied.insert((panel.position, panel.slot));
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_nested_missing_fields() {
+        let defaults = AppSettings::default();
+        assert_eq!(serde_json::from_str::<AppSettings>("{}").unwrap(), defaults);
+        assert_eq!(defaults.version, 1);
+        assert_eq!(defaults.layout.docks.top.size, 240);
+        assert_eq!(defaults.layout.docks.bottom.size, 260);
+        assert_eq!(defaults.layout.project_bar.size, 44);
+        let partial: AppSettings = serde_json::from_str(
+            r#"{
+            "layout": {
+                "docks":{"top":{},"bottom":{"size":410}},
+                "panels":{"terminal":{"visible":true},"diff_files":{}},
+                "unknown":"ignored"
+            }
+        }"#,
+        )
+        .unwrap();
+        let mut expected = defaults;
+        expected.layout.docks.bottom.size = 410;
+        expected.layout.panels.terminal.visible = true;
+        assert_eq!(partial, expected);
+        assert_eq!(
+            partial.layout.panels.terminal.position,
+            DockPosition::Bottom
+        );
+        assert_eq!(partial.layout.panels.diff_files.slot, 2);
+    }
+
+    #[test]
+    fn clamps_all_dimensions_and_resolves_visible_collisions_in_priority_order() {
+        let raw: AppSettings = serde_json::from_str(r#"{
+            "layout":{
+                "project_bar":{"size":999},
+                "docks":{"left":{"size":-9},"right":{"size":900},"top":{"size":0},"bottom":{"size":900}},
+                "panels":{
+                    "projects":{"slot":0},
+                    "diff_files":{"slot":-10},
+                    "project_files":{"slot":300,"visible":true},
+                    "terminal":{"position":"left","slot":2,"visible":true}
+                }
+            }
+        }"#).unwrap();
+        let mut raw = raw;
+        raw.layout.panels.projects.slot = 0;
+        raw.layout.panels.terminal.slot = 255;
+        let normalized = raw.sanitized();
+        let layout = &normalized.layout;
+        assert_eq!(layout.project_bar.size, 320);
+        assert_eq!(
+            [
+                layout.docks.left.size,
+                layout.docks.right.size,
+                layout.docks.top.size,
+                layout.docks.bottom.size
+            ],
+            [180, 600, 120, 700]
+        );
+        let p = &layout.panels;
+        assert_eq!(
+            [
+                p.projects.slot,
+                p.diff_files.slot,
+                p.project_files.slot,
+                p.terminal.slot
+            ],
+            [1, 1, 2, 2]
+        );
+        assert_eq!(
+            [
+                p.projects.visible,
+                p.diff_files.visible,
+                p.project_files.visible,
+                p.terminal.visible
+            ],
+            [true, false, true, false]
+        );
+        assert_eq!(normalized.clone().sanitized(), normalized);
+    }
+}

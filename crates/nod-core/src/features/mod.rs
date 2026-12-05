@@ -7,5 +7,6 @@ pub mod editor;
 pub mod lsp;
 pub mod repo;
 pub mod search;
+pub mod settings;
 pub mod terminal;
 pub mod viewed;
