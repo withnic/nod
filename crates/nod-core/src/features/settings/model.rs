@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppSettings {
     pub version: u32,
+    pub shortcuts: ShortcutSettings,
     pub layout: LayoutSettings,
     pub github: GithubSettings,
 }
@@ -12,9 +13,39 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             version: 1,
+            shortcuts: ShortcutSettings::default(),
             layout: LayoutSettings::default(),
             github: GithubSettings::default(),
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SettingsChanges {
+    pub layout: Option<LayoutSettings>,
+    pub github: Option<GithubSettings>,
+    pub shortcuts: Option<ShortcutChanges>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShortcutChanges {
+    pub back: Option<String>,
+    pub forward: Option<String>,
+    pub send_to_terminal: Option<String>,
+}
+
+impl SettingsChanges {
+    pub(super) fn apply(self, mut settings: AppSettings) -> AppSettings {
+        settings.layout = self.layout.unwrap_or(settings.layout);
+        settings.github = self.github.unwrap_or(settings.github);
+        if let Some(shortcuts) = self.shortcuts {
+            settings.shortcuts.back = shortcuts.back.unwrap_or(settings.shortcuts.back);
+            settings.shortcuts.forward = shortcuts.forward.unwrap_or(settings.shortcuts.forward);
+            settings.shortcuts.send_to_terminal = shortcuts
+                .send_to_terminal
+                .unwrap_or(settings.shortcuts.send_to_terminal);
+        }
+        settings
     }
 }
 
@@ -50,14 +81,64 @@ impl<'de> Deserialize<'de> for AppSettings {
         if let Value::Object(defaults) = defaults {
             fill_defaults(&mut input, defaults);
         }
+        let shortcuts = input.remove("shortcuts").unwrap_or_default();
+        let defaults = ShortcutSettings::default();
+        let binding = |name, default| match shortcuts.get(name) {
+            Some(Value::String(value)) => value.clone(),
+            _ => default,
+        };
         let doc: Document =
             serde_json::from_value(Value::Object(input)).map_err(serde::de::Error::custom)?;
         Ok(Self {
             version: doc.version,
             layout: doc.layout,
             github: doc.github,
+            shortcuts: ShortcutSettings {
+                back: binding("back", defaults.back),
+                forward: binding("forward", defaults.forward),
+                send_to_terminal: binding("send_to_terminal", defaults.send_to_terminal),
+            },
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShortcutSettings {
+    pub back: String,
+    pub forward: String,
+    pub send_to_terminal: String,
+}
+
+impl Default for ShortcutSettings {
+    fn default() -> Self {
+        Self {
+            back: "Alt+ArrowLeft".into(),
+            forward: "Alt+ArrowRight".into(),
+            send_to_terminal: "Mod+Shift+KeyL".into(),
+        }
+    }
+}
+
+fn valid_shortcut(value: &str) -> bool {
+    fn modifier(value: &str) -> Option<usize> {
+        ["Ctrl", "Alt", "Shift", "Meta", "Mod"]
+            .iter()
+            .position(|&name| name == value)
+    }
+
+    if value.len() > 64 {
+        return false;
+    }
+    let mut parts = value.rsplit('+');
+    let key = parts.next().unwrap_or_default();
+    if !(1..=32).contains(&key.len())
+        || !key.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || modifier(key).is_some()
+    {
+        return false;
+    }
+    let mut seen = [false; 5];
+    parts.all(|part| modifier(part).is_some_and(|index| !std::mem::replace(&mut seen[index], true)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +273,20 @@ impl Default for ProjectBarLayout {
 
 impl AppSettings {
     pub fn sanitized(mut self) -> Self {
+        let defaults = ShortcutSettings::default();
+        for (binding, default) in [
+            (&mut self.shortcuts.back, defaults.back),
+            (&mut self.shortcuts.forward, defaults.forward),
+            (
+                &mut self.shortcuts.send_to_terminal,
+                defaults.send_to_terminal,
+            ),
+        ] {
+            if !valid_shortcut(binding) {
+                *binding = default;
+            }
+        }
+
         let layout = &mut self.layout;
         for dock in [&mut layout.docks.left, &mut layout.docks.right] {
             dock.size = dock.size.clamp(180, 600);
@@ -220,6 +315,48 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_defaults_and_invalid_bindings_are_independent() {
+        let defaults = AppSettings::default().shortcuts;
+        assert_eq!(defaults.back, "Alt+ArrowLeft");
+        assert_eq!(defaults.forward, "Alt+ArrowRight");
+        assert_eq!(defaults.send_to_terminal, "Mod+Shift+KeyL");
+        for invalid in [
+            "Super+KeyA",
+            "Ctrl+Ctrl+KeyA",
+            "Ctrl+Alt",
+            "Ctrl+/",
+            "Ctrl+;",
+            "Ctrl+Key A",
+            "Ctrl+",
+            "Ctrl++KeyA",
+            "é",
+            &"A".repeat(33),
+            &"A".repeat(65),
+        ] {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "shortcuts": {"back": invalid, "send_to_terminal": "Shift+Minus"}
+            }))
+            .unwrap();
+            let shortcuts = settings.sanitized().shortcuts;
+            assert_eq!(shortcuts.back, defaults.back, "{invalid:?}");
+            assert_eq!(shortcuts.forward, defaults.forward);
+            assert_eq!(shortcuts.send_to_terminal, "Shift+Minus");
+        }
+        let settings: AppSettings = serde_json::from_str(
+            r#"{"shortcuts":{"back":"Meta+Digit1","forward":null,"send_to_terminal":"KeyL"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.sanitized().shortcuts,
+            ShortcutSettings {
+                back: "Meta+Digit1".into(),
+                forward: defaults.forward,
+                send_to_terminal: "KeyL".into(),
+            }
+        );
+    }
 
     #[test]
     fn defaults_and_nested_missing_fields() {

@@ -2,6 +2,7 @@
 //! (Git, file system, persistence, search, PTY, editor launch). No business
 //! decisions belong here.
 
+pub mod app_dirs;
 pub mod atomic_fs;
 pub mod browser_opener;
 pub mod clock;

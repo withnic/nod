@@ -8,7 +8,7 @@ use nod_core::features::repo::port::ProjectsStore;
 use nod_core::features::repo::projects::ProjectsState;
 use nod_core::AppError;
 
-use super::atomic_fs::write_atomic;
+use super::{app_dirs::PROJECTS_FILE, atomic_fs::write_atomic};
 
 pub struct ProjectsRepo {
     file: PathBuf,
@@ -17,7 +17,7 @@ pub struct ProjectsRepo {
 impl ProjectsRepo {
     pub fn with_base_dir(base: &Path) -> Self {
         Self {
-            file: base.join("projects.json"),
+            file: base.join(PROJECTS_FILE),
         }
     }
 }

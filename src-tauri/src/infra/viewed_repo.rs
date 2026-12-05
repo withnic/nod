@@ -1,5 +1,5 @@
 //! `ViewedStore` implementation: one JSON file per repository under the OS
-//! data directory (`<data_local_dir>/nod/state/<repo_root_sha256_16>.json`).
+//! data directory (`<data_dir>/nod/state/<repo_root_sha256_16>.json`).
 //!
 //! Load / save only. GC and update serialisation belong to Core `ViewedService`.
 
@@ -13,20 +13,14 @@ use nod_core::features::viewed::port::ViewedStore;
 use nod_core::shared::hash::short_hash16;
 use nod_core::AppError;
 
-use super::atomic_fs::write_atomic;
+use super::{app_dirs, atomic_fs::write_atomic};
 
 /// OS standard state directory:
 /// macOS `~/Library/Application Support/nod/state`, Windows
-/// `%LOCALAPPDATA%\nod\state`, Linux `$XDG_DATA_HOME/nod/state`
+/// `%APPDATA%\nod\state`, Linux `$XDG_DATA_HOME/nod/state`
 /// (fallback `~/.local/share/nod/state`).
 pub fn default_state_dir() -> Result<PathBuf, AppError> {
-    default_data_dir().map(|dir| dir.join("state"))
-}
-
-pub(crate) fn default_data_dir() -> Result<PathBuf, AppError> {
-    dirs::data_local_dir()
-        .map(|d| d.join("nod"))
-        .ok_or_else(|| AppError::Io("user data directory is not available".to_string()))
+    app_dirs::data_dir().map(|dir| dir.join(app_dirs::STATE_DIR))
 }
 
 #[derive(Debug, Clone)]

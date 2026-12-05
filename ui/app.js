@@ -1809,47 +1809,104 @@ function setupTerminalPane() {
   }
 }
 
-function setupHistoryShortcuts() {
-  const defaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
-  const storageKey = "nod.historyShortcuts";
+const historyShortcutDefaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
+const shortcutModifiers = ["Ctrl", "Alt", "Shift", "Meta", "Mod"];
+
+function validShortcut(binding) {
+  if (typeof binding !== "string" || binding.length > 64) return false;
+  const parts = binding.split("+");
+  const code = parts.pop();
+  return /^[A-Za-z0-9]{1,32}$/.test(code) && !shortcutModifiers.includes(code)
+    && parts.every(part => shortcutModifiers.includes(part))
+    && new Set(parts).size === parts.length;
+}
+
+async function migrateHistoryShortcuts(save) {
+  const key = "nod.historyShortcuts";
+  let stored;
+  try {
+    stored = localStorage.getItem(key);
+  } catch {
+    return;
+  }
+  if (stored === null) return;
+
+  let previous;
+  try {
+    previous = JSON.parse(stored);
+  } catch {
+    return;
+  }
+  const changes = {};
+  for (const action of Object.keys(historyShortcutDefaults)) {
+    const value = previous?.[action];
+    // Older releases recorded Ctrl as "Control".
+    const binding = typeof value === "string" ? value.replace(/(^|\+)Control\+/g, "$1Ctrl+") : value;
+    if (validShortcut(binding)) changes[action] = binding;
+  }
+  if (Object.keys(changes).length) {
+    await save(changes);
+    localStorage.removeItem(key);
+  }
+}
+
+function setupHistoryShortcuts(loadShortcuts, saveShortcuts) {
   const dialog = $("shortcuts");
   const feedback = $("shortcut-status");
   const instructions = "Select a shortcut, then press a new key combination.";
-  let shortcuts = { ...defaults };
+  const actions = Object.keys(historyShortcutDefaults);
+  const mod = /Mac/.test(navigator.platform) ? "Meta" : "Ctrl";
+  let shortcuts = historyShortcutDefaults;
   let recording = null;
+  let busy = false;
 
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
-    if (typeof saved?.back === "string" && typeof saved?.forward === "string") shortcuts = saved;
-  } catch {
-    // Storage may be unavailable. Keep the defaults for this window.
+  function canonicalBinding(binding) {
+    const parts = binding.split("+");
+    const code = parts.pop();
+    const modifiers = new Set(parts.map(part => part === "Mod" ? mod : part));
+    return [...shortcutModifiers.filter(part => modifiers.has(part)), code].join("+");
   }
 
   function render() {
-    for (const direction of ["back", "forward"]) {
-      const label = shortcuts[direction].replace(/Arrow(Left|Right)/, (_, key) => key === "Left" ? "←" : "→")
+    for (const action of actions) {
+      const binding = canonicalBinding(shortcuts[action]);
+      const aria = binding.replace(/(^|\+)Ctrl\+/, "$1Control+").replace(/(Key|Digit)([A-Z0-9])$/, "$2");
+      const label = binding.replace(/Arrow(Left|Right)$/, (_, key) => key === "Left" ? "←" : "→")
         .replace(/(Key|Digit)([A-Z0-9])$/, "$2");
-      const action = direction === "back" ? "Back" : "Forward";
-      const control = $(`history-${direction}`);
-      control.title = `${action} (${label})`;
-      control.setAttribute("aria-keyshortcuts", shortcuts[direction].replace(/(Key|Digit)([A-Z0-9])$/, "$2"));
-      $(`bind-${direction}`).textContent = recording === direction ? "Press keys…" : label;
+      const control = $(`history-${action}`);
+      control.title = `${action === "back" ? "Back" : "Forward"} (${label})`;
+      control.setAttribute("aria-keyshortcuts", aria);
+      $(`bind-${action}`).textContent = recording === action ? "Press keys…" : label;
     }
   }
 
-  function save() {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(shortcuts));
-      status(instructions, false, feedback);
-    } catch {
-      status("Shortcut updated for this window. Settings could not be saved.", true, feedback);
-    }
+  function update(value) {
+    shortcuts = value;
     render();
   }
 
+  async function run(action) {
+    if (busy) return;
+    busy = true;
+    const controls = [...dialog.querySelectorAll("button")];
+    for (const control of controls) control.disabled = true;
+    try {
+      await action();
+      status(instructions, false, feedback);
+    } catch (error) {
+      status(errorMessage(error), true, feedback);
+    } finally {
+      for (const control of controls) control.disabled = false;
+      busy = false;
+      render();
+    }
+  }
+
+  $("open-shortcuts").disabled = true;
   $("open-shortcuts").addEventListener("click", () => {
     dialog.showModal();
     $("open-shortcuts").setAttribute("aria-expanded", "true");
+    void run(loadShortcuts);
   });
   $("close-shortcuts").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
@@ -1858,61 +1915,63 @@ function setupHistoryShortcuts() {
     status(instructions, false, feedback);
     render();
   });
+  dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
   $("reset-shortcuts").addEventListener("click", () => {
-    shortcuts = { ...defaults };
     recording = null;
-    save();
+    void run(() => saveShortcuts(historyShortcutDefaults));
   });
-  for (const [direction, step] of [["back", -1], ["forward", 1]]) {
-    $(`history-${direction}`).addEventListener("click", () => navigateHistory(step));
-    $(`bind-${direction}`).addEventListener("click", () => {
-      recording = direction;
-      status("Press a key with Ctrl, Alt or Meta. Esc cancels.", false, feedback);
+  for (const [action, step] of [["back", -1], ["forward", 1]]) {
+    $(`history-${action}`).addEventListener("click", () => navigateHistory(step));
+    $(`bind-${action}`).addEventListener("click", () => {
+      recording = action;
+      status("Press a key combination. Esc cancels.", false, feedback);
       render();
     });
   }
 
-  render();
-  return event => {
+  function handle(event) {
     if (event.isComposing || event.repeat) return false;
     const { ctrlKey, altKey, metaKey, shiftKey, code } = event;
     const combo = [
-      ctrlKey && "Control", altKey && "Alt", shiftKey && "Shift", metaKey && "Meta", code,
+      ctrlKey && "Ctrl", altKey && "Alt", shiftKey && "Shift", metaKey && "Meta", code,
     ].filter(Boolean).join("+");
     if (dialog.open) {
-      if (!recording || code === "Tab") return true;
+      if (!recording || busy || code === "Tab") return true;
       event.preventDefault();
       if (code === "Escape") {
         recording = null;
         status(instructions, false, feedback);
         render();
-      } else if (/^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|F([1-9]|1[0-2]))$/.test(code)
-        && (ctrlKey || altKey || metaKey)) {
+      } else if (validShortcut(combo) && !/^(Control|Alt|Shift|Meta)(Left|Right)$/.test(code)) {
         const searchConflict = (ctrlKey || metaKey) && !altKey
           && ((!shiftKey && code === "KeyP") || (shiftKey && code === "KeyF"));
         const worktreeConflict = altKey && !ctrlKey && !metaKey && !shiftKey && /^Digit[1-9]$/.test(code);
         const other = recording === "back" ? "forward" : "back";
-        if (searchConflict || worktreeConflict || shortcuts[other] === combo) {
+        if (searchConflict || worktreeConflict || canonicalBinding(shortcuts[other]) === combo) {
           status("That shortcut is already in use. Press a different combination.", true, feedback);
         } else {
-          shortcuts[recording] = combo;
+          const action = recording;
           recording = null;
-          save();
+          void run(() => saveShortcuts({ [action]: combo }));
         }
       }
       return true;
     }
 
     if ($("search").open || event.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
-    const step = combo === shortcuts.back ? -1 : combo === shortcuts.forward ? 1 : 0;
+    const step = combo === canonicalBinding(shortcuts.back) ? -1
+      : combo === canonicalBinding(shortcuts.forward) ? 1 : 0;
     if (!step) return false;
     event.preventDefault();
     navigateHistory(step);
     return true;
-  };
+  }
+
+  render();
+  return { update, handle };
 }
 
-function setupLayout() {
+function setupLayout(updateShortcuts) {
   const sides = ["left", "right", "top", "bottom"];
   const names = {
     projects: "Projects",
@@ -1924,6 +1983,7 @@ function setupLayout() {
   const defaults = {
     version: 1,
     github: { enabled: true },
+    shortcuts: historyShortcutDefaults,
     layout: {
       project_bar: { position: "top", size: 44 },
       docks: { left: { size: 300 }, right: { size: 300 }, top: { size: 240 }, bottom: { size: 260 } },
@@ -1944,6 +2004,7 @@ function setupLayout() {
   const icons = $("panel-icons").content;
   const dockSizes = {};
   let settings;
+  let recoveryBackup;
   let busy = false;
   let activeSlots;
   const panels = Object.entries(names).map(([name, label]) => {
@@ -1966,6 +2027,7 @@ function setupLayout() {
     const wasEnabled = state.githubEnabled;
     const wasOpen = !$("panel-pull-requests").hidden;
     settings = value;
+    syncShortcuts(value);
     state.githubEnabled = githubEnabled;
     activeSlots = new Map();
     for (const { name } of panels) {
@@ -2125,6 +2187,27 @@ function setupLayout() {
     $("github-enabled").checked = settings.github.enabled;
   }
 
+  function syncShortcuts(value) {
+    recoveryBackup = value.recovery_backup;
+    updateShortcuts(value.shortcuts);
+  }
+
+  function settingsStatus(message = "") {
+    status(recoveryBackup
+      ? `settings.jsonc could not be read and was reset. The previous file was saved as ${recoveryBackup}.`
+      : message, Boolean(recoveryBackup), feedback);
+  }
+
+  async function loadShortcuts() {
+    syncShortcuts(await invoke("get_app_settings"));
+  }
+
+  async function saveShortcuts(changes) {
+    syncShortcuts(await invoke("save_app_settings", {
+      changes: { shortcuts: changes },
+    }));
+  }
+
   async function runSettings(action) {
     if (busy) return;
     busy = true;
@@ -2145,7 +2228,7 @@ function setupLayout() {
   const open = $("open-settings");
   open.addEventListener("click", () => {
     populateSettings();
-    status("", false, feedback);
+    settingsStatus();
     dialog.showModal();
     open.setAttribute("aria-expanded", "true");
   });
@@ -2156,11 +2239,11 @@ function setupLayout() {
   $("reload-settings").addEventListener("click", () => runSettings(async () => {
     applySettings(await invoke("get_app_settings"));
     populateSettings();
-    status("Settings reloaded.", false, feedback);
+    settingsStatus("Settings reloaded.");
   }));
   $("open-settings-file").addEventListener("click", () => runSettings(async () => {
-    await invoke("open_settings_in_editor", { editor: $("settings-editor").value });
-    status("Opened settings.json.", false, feedback);
+    recoveryBackup = await invoke("open_settings_in_editor", { editor: $("settings-editor").value });
+    settingsStatus("Opened settings.jsonc.");
   }));
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -2175,23 +2258,31 @@ function setupLayout() {
     };
     const github = { enabled: $("github-enabled").checked };
     void runSettings(async () => {
-      applySettings(await invoke("save_app_settings", { settings: { ...settings, github, layout } }));
-      dialog.close();
+      const previousBackup = recoveryBackup;
+      applySettings(await invoke("save_app_settings", { changes: { github, layout } }));
+      if (recoveryBackup && recoveryBackup !== previousBackup) settingsStatus();
+      else dialog.close();
     });
   });
 
   open.disabled = true;
-  return runSettings(async () => applySettings(await invoke("get_app_settings")))
-    .finally(() => { open.disabled = false; });
+  const ready = runSettings(async () => {
+    applySettings(await invoke("get_app_settings"));
+    await migrateHistoryShortcuts(saveShortcuts);
+  }).finally(() => { open.disabled = false; });
+  return { ready, loadShortcuts, saveShortcuts };
 }
 
 function setup() {
   setupTerminalPane();
-  const settingsReady = setupLayout();
+  const shortcuts = setupHistoryShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
+  const layout = setupLayout(shortcuts.update);
   if (!invoke) {
     status("Tauri runtime not detected.", true);
     return;
   }
+  const settingsReady = layout.ready;
+  void settingsReady.then(() => { $("open-shortcuts").disabled = false; });
   $("add-project").addEventListener("click", () =>
     changeProjects(() => invoke("add_project_via_dialog"), { cancelOnNull: true }));
   $("refresh").addEventListener("click", () => {
@@ -2239,10 +2330,9 @@ function setup() {
     if (!$("search").open) ++state.searchRequest;
   });
 
-  const handleHistoryShortcut = setupHistoryShortcuts();
   window.addEventListener("keydown", event => {
     if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open) return;
-    if (handleHistoryShortcut(event)) return;
+    if (shortcuts.handle(event)) return;
     const key = event.key.toLowerCase();
     const command = (event.ctrlKey || event.metaKey) && !event.altKey;
     if (command && ((!event.shiftKey && key === "p") || (event.shiftKey && key === "f"))) {

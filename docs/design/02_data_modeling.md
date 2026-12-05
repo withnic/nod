@@ -297,6 +297,7 @@ pub struct LspServerConfig {
   * 新規登録は入力順を保って先頭に追加する。起動時は保存した `active` を選び、利用できない場合は開けた先頭のプロジェクトを選ぶ。終了時はその時点の選択を `active` に保存する。
   * 起動時に利用できない登録先は保存一覧に保持して、そのセッションのワークスペースから除外する。
 * **本体設定**: `<config_dir>/nod/settings.jsonc`（`AppSettings`。コメントと末尾のカンマを書ける JSONC。未存在時は説明コメント付きのひな形で生成、欠損フィールドはデフォルト補完、数値は許可範囲へクランプ、構文エラー時は `settings.jsonc.bak-<時刻>` に退避して作り直す。Settings / Shortcuts 画面の保存は変わった値だけを書き換え、コメント・並び・未知の項目を残す）。
+* **ショートカット**: `shortcuts.back`・`shortcuts.forward`・`shortcuts.send_to_terminal` の既定値は `Alt+ArrowLeft`・`Alt+ArrowRight`・`Mod+Shift+KeyL`。不正な値は項目単位で既定値に戻す。旧 WebView の履歴ショートカットでは、`Control` を `Ctrl` に変換してから移行する。
 * **置き場所**: `<config_dir>` は `dirs::config_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_CONFIG_HOME` または `~/.config`）、`<data_dir>` は `dirs::data_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_DATA_HOME` または `~/.local/share`）。Windows のインストーラーが本体を入れる `%LOCALAPPDATA%\nod` とは分ける。古い場所（`dirs::data_local_dir()/nod`）からの移行は `docs/specs/008_settings_jsonc_and_data_location.md` §3.5。
 
 ### 2.5 Tauri IPC コマンド & イベント仕様
@@ -314,9 +315,9 @@ pub struct LspServerConfig {
 * `read_worktree_file(worktree_id: String, path: String) -> Result<FileContentResponse, AppError>`
 * `search_worktrees(query: SearchQuery) -> Result<Vec<SearchMatch>, AppError>`
 * `open_in_external_editor(worktree_id: String, path: Option<String>, editor: ExternalEditor) -> Result<(), AppError>`
-* `get_app_settings() -> Result<AppSettings, AppError>`
-* `save_app_settings(settings: AppSettings) -> Result<AppSettings, AppError>`
-* `open_settings_in_editor(editor: ExternalEditor) -> Result<(), AppError>`
+* `get_app_settings() -> Result<SettingsResponse, AppError>`
+* `save_app_settings(settings: Option<AppSettings>, changes: Option<SettingsChanges>) -> Result<SettingsResponse, AppError>`。`settings` または `changes` のどちらかを指定する。ダイアログは変更対象の `layout`・`github`・`shortcuts` を `changes` で渡し、Core が読み込みから保存までを直列化する。`SettingsResponse` は `AppSettings` の各フィールドと復旧時の `recovery_backup`（退避ファイル名）を持つ。
+* `open_settings_in_editor(editor: ExternalEditor) -> Result<Option<String>, AppError>`（復旧時は退避ファイル名を返す）
 * **GitHub PR IPC**（すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
   * `list_pull_requests(project_id: String) -> Result<PullRequestListResponse, AppError>`（`gh` がない・未ログイン・GitHub のリポジトリでない・worktree がない場合はエラーにせず `status` で返す）
   * `checkout_pull_request(project_id: String, number: u64) -> Result<PullRequestCheckoutResult, AppError>`（対応する worktree があればそれを返し、なければ取り込む）

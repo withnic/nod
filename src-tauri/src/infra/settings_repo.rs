@@ -1,99 +1,372 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use chrono::{DateTime, Utc};
+use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
+use jsonc_parser::{parse_to_serde_value, ParseOptions};
 use nod_core::features::settings::{model::AppSettings, port::SettingsStore};
+use nod_core::shared::clock::Clock;
 use nod_core::AppError;
+use serde_json::{Map, Value};
 
-use super::{atomic_fs::write_atomic, path_guard::normalize_path};
+use super::{atomic_fs::write_atomic, clock::SystemClock, path_guard::normalize_path};
+
+pub(super) const SETTINGS_FILE: &str = "settings.jsonc";
 
 pub struct SettingsRepo {
     file: PathBuf,
-    access: Mutex<()>,
+    recovery_backup: Mutex<Option<String>>,
 }
 
 impl SettingsRepo {
     pub fn with_base_dir(base: &Path) -> Self {
         Self {
-            file: base.join("settings.json"),
-            access: Mutex::new(()),
+            file: base.join(SETTINGS_FILE),
+            recovery_backup: Mutex::new(None),
         }
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, ()>, AppError> {
-        self.access
+    fn lock(&self) -> Result<MutexGuard<'_, Option<String>>, AppError> {
+        self.recovery_backup
             .lock()
             .map_err(|_| AppError::Io("settings lock poisoned".into()))
     }
 
-    fn write_settings(&self, settings: &AppSettings) -> Result<(), AppError> {
-        let bytes = serde_json::to_vec_pretty(settings)
-            .map_err(|err| AppError::Io(format!("could not encode settings.json: {err}")))?;
-        write_atomic(&self.file, &bytes)
+    fn read(&self) -> Result<Option<Vec<u8>>, AppError> {
+        match fs::read(&self.file) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(AppError::Io(format!(
+                "could not read {SETTINGS_FILE}: {err}"
+            ))),
+        }
+    }
+
+    fn reset(
+        &self,
+        settings: &AppSettings,
+        original: &[u8],
+        recovery_backup: &mut Option<String>,
+    ) -> Result<(), AppError> {
+        let backup = back_up(&self.file, original, SystemClock.now_unix())
+            .map_err(|err| AppError::Io(format!("could not back up {SETTINGS_FILE}: {err}")))?;
+        write_template(&self.file, settings)?;
+        *recovery_backup = Some(backup);
+        Ok(())
     }
 }
 
 impl SettingsStore for SettingsRepo {
     fn load(&self) -> Result<AppSettings, AppError> {
-        let _guard = self.lock()?;
-        match fs::read(&self.file) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(settings) => return Ok(settings),
-                Err(_) => write_atomic(&self.file.with_extension("json.bak"), &bytes)?,
-            },
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(AppError::Io(format!("could not read settings.json: {err}"))),
-        }
+        let mut recovery_backup = self.lock()?;
         let defaults = AppSettings::default();
-        self.write_settings(&defaults)?;
+        match self.read()? {
+            Some(bytes) => match parse(&bytes).and_then(|value| serde_json::from_value(value).ok())
+            {
+                Some(settings) => return Ok(settings),
+                None => self.reset(&defaults, &bytes, &mut recovery_backup)?,
+            },
+            None => write_template(&self.file, &defaults)?,
+        }
         Ok(defaults)
     }
 
     fn save(&self, settings: &AppSettings) -> Result<(), AppError> {
-        let _guard = self.lock()?;
-        self.write_settings(settings)
+        let mut recovery_backup = self.lock()?;
+        let Some(bytes) = self.read()? else {
+            return write_template(&self.file, settings);
+        };
+        let Some(updated) = edit(&bytes, settings)? else {
+            return self.reset(settings, &bytes, &mut recovery_backup);
+        };
+        let updated = updated.replace("\r\n", "\n").replace('\r', "\n");
+        if updated.as_bytes() != bytes {
+            write_atomic(&self.file, updated.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn settings_path(&self) -> Result<String, AppError> {
         normalize_path(&self.file)
     }
+
+    fn recovery_backup(&self) -> Result<Option<String>, AppError> {
+        Ok(self.lock()?.clone())
+    }
+}
+
+fn parse_options() -> ParseOptions {
+    ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_non_finite_numbers: false,
+        allow_extended_string_escapes: false,
+    }
+}
+
+fn parse(bytes: &[u8]) -> Option<Value> {
+    parse_to_serde_value(std::str::from_utf8(bytes).ok()?, &parse_options()).ok()
+}
+
+fn edit(bytes: &[u8], settings: &AppSettings) -> Result<Option<String>, AppError> {
+    let Some(Value::Object(old)) = parse(bytes) else {
+        return Ok(None);
+    };
+    let Ok(root) = CstRootNode::parse(
+        std::str::from_utf8(bytes).expect("validated UTF-8"),
+        &parse_options(),
+    ) else {
+        return Ok(None);
+    };
+    let Value::Object(new) = serde_json::to_value(settings).map_err(encode_error)? else {
+        unreachable!("AppSettings serializes as an object");
+    };
+    edit_object(&root.object_value_or_set(), &old, new);
+    Ok(Some(root.to_string()))
+}
+
+fn edit_object(object: &CstObject, old: &Map<String, Value>, new: Map<String, Value>) {
+    for (key, value) in new {
+        let previous = old.get(&key);
+        if previous == Some(&value) {
+            continue;
+        }
+
+        // serde_json uses the last occurrence when a document has duplicate keys.
+        let prop = object.properties().into_iter().rev().find(|prop| {
+            prop.name()
+                .and_then(|name| name.decoded_value().ok())
+                .as_deref()
+                == Some(&key)
+        });
+        match (prop, previous, value) {
+            (Some(prop), Some(Value::Object(old)), Value::Object(new)) => {
+                if let Some(child) = prop.value().and_then(|node| node.as_object()) {
+                    edit_object(&child, old, new);
+                }
+            }
+            (Some(prop), _, value) => prop.set_value(cst_value(value)),
+            (None, _, value) => {
+                object.append(&key, cst_value(value));
+            }
+        }
+    }
+}
+
+fn cst_value(value: Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(value) => CstInputValue::Bool(value),
+        Value::Number(value) => CstInputValue::Number(value.to_string()),
+        Value::String(value) => CstInputValue::String(value),
+        Value::Array(values) => CstInputValue::Array(values.into_iter().map(cst_value).collect()),
+        Value::Object(values) => CstInputValue::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, cst_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn back_up(path: &Path, bytes: &[u8], mut timestamp: i64) -> std::io::Result<String> {
+    let parent = path.parent().expect("settings directory");
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    // A second recovery in the same second also gets its own backup.
+    loop {
+        let date = DateTime::<Utc>::from_timestamp(timestamp, 0)
+            .ok_or_else(|| std::io::Error::other("invalid timestamp for settings backup"))?;
+        let name = format!("{SETTINGS_FILE}.bak-{}", date.format("%Y%m%dT%H%M%SZ"));
+        match temp.persist_noclobber(parent.join(&name)) {
+            Ok(_) => return Ok(name),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+                temp = err.file;
+                timestamp += 1;
+            }
+            Err(err) => return Err(err.error),
+        }
+    }
+}
+
+pub(super) fn write_template(path: &Path, settings: &AppSettings) -> Result<(), AppError> {
+    let json = serde_json::to_string_pretty(settings).map_err(encode_error)?;
+    let mut text = String::from(
+        "// nod settings. Comments and trailing commas are allowed.\n\
+         // Changes made in the Settings and Shortcuts dialogs keep your comments.\n",
+    );
+    for line in json.lines() {
+        let comment = line.trim_start().split_once(':').and_then(|(key, _)| match key {
+            "\"layout\"" => Some("Panel placement: position is left, right, top or bottom; slot is 1 or 2."),
+            "\"github\"" => Some("GitHub pull requests and CI status from the GitHub CLI (gh)."),
+            "\"shortcuts\"" => Some("Keyboard shortcuts: modifiers (Ctrl, Alt, Shift, Meta, Mod = Ctrl or Cmd) + KeyboardEvent.code."),
+            "\"send_to_terminal\"" => Some("Shortcut for sending the selected line location to the terminal."),
+            _ => None,
+        });
+        if let Some(comment) = comment {
+            text.push_str(&line[..line.len() - line.trim_start().len()]);
+            text.push_str("// ");
+            text.push_str(comment);
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    write_atomic(path, text.as_bytes())
+}
+
+fn encode_error(err: serde_json::Error) -> AppError {
+    AppError::Io(format!("could not encode {SETTINGS_FILE}: {err}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
+
+    use nod_core::features::settings::service::SettingsService;
+    use serde_json::json;
+
+    const SETTINGS: &str = r#"// Keep the header
+{
+  "shortcuts": {
+    /* Keep both binding comments */
+    "back" : "Alt+ArrowLeft", // back
+    "forward": "Alt+ArrowRight",
+    "send_to_terminal": "Mod+Shift+KeyL",
+    "custom": [1, 2,],
+  },
+  "unknown": {"answer": 42},
+  "version": 1,
+  "github": {"enabled": true},
+}
+"#;
 
     #[test]
-    fn creates_defaults_saves_and_reloads_at_a_normalized_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("nod");
-        let repo = SettingsRepo::with_base_dir(&base);
+    fn creates_a_commented_default_template_at_a_normalized_path() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let repo = SettingsRepo::with_base_dir(&dir.path().join("nod"));
         assert!(!repo.file.exists());
-        let mut settings = repo.load().unwrap();
-        assert_eq!(settings, AppSettings::default());
-        assert!(repo.file.is_file());
+        assert_eq!(repo.load().unwrap(), AppSettings::default());
+        let text = fs::read_to_string(&repo.file).unwrap();
+        for comment in [
+            "// nod settings.",
+            "// Keyboard shortcuts:",
+            "// Panel placement:",
+            "// GitHub pull requests",
+            "// Shortcut for sending",
+        ] {
+            assert!(text.contains(comment), "missing {comment:?}");
+        }
         let path = repo.settings_path().unwrap();
         assert!(Path::new(&path).is_absolute());
         assert!(!path.starts_with("//?/"));
-        settings.layout.docks.bottom.size = 325;
-        repo.save(&settings).unwrap();
-        assert_eq!(SettingsRepo::with_base_dir(&base).load().unwrap(), settings);
-        assert_eq!(fs::read_dir(base).unwrap().count(), 1);
+        assert!(path.ends_with("/settings.jsonc"));
+        assert_eq!(repo.load().unwrap(), AppSettings::default());
+        assert_eq!(
+            fs::read_dir(repo.file.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]
-    fn backs_up_corrupt_bytes_and_restores_defaults() {
-        let dir = tempfile::tempdir().unwrap();
+    fn changes_only_the_edited_value_and_appends_missing_properties() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let repo = SettingsRepo::with_base_dir(dir.path());
-        fs::write(&repo.file, b"{invalid").unwrap();
-        assert_eq!(repo.load().unwrap(), AppSettings::default());
-        assert_eq!(
-            fs::read(repo.file.with_extension("json.bak")).unwrap(),
-            b"{invalid"
+        // Start with all settings present, but use custom formatting, comments and extra keys.
+        let defaults = serde_json::to_value(AppSettings::default()).unwrap();
+        let layout = serde_json::to_string(&defaults["layout"]).unwrap();
+        let original = SETTINGS.replace(
+            "  \"version\": 1,",
+            &format!("  \"version\": 1,\n  \"layout\": {layout},"),
         );
-        let restored =
-            serde_json::from_slice::<AppSettings>(&fs::read(&repo.file).unwrap()).unwrap();
-        assert_eq!(restored, AppSettings::default());
+        fs::write(&repo.file, &original).unwrap();
+        let mut settings = repo.load().unwrap();
+        assert_eq!(settings, AppSettings::default());
+        settings.shortcuts.back = "Ctrl+Shift+KeyA".into();
+        repo.save(&settings).unwrap();
+        let edited = original.replace("Alt+ArrowLeft", "Ctrl+Shift+KeyA");
+        assert_eq!(fs::read_to_string(&repo.file).unwrap(), edited);
+
+        let partial = edited.replace("    \"forward\": \"Alt+ArrowRight\",\n", "");
+        let partial = partial.replace(&format!("  \"layout\": {layout},\n"), "");
+        fs::write(&repo.file, &partial).unwrap();
+        repo.save(&settings).unwrap();
+        let updated = fs::read_to_string(&repo.file).unwrap();
+        assert!(updated.contains("    \"custom\": [1, 2,],\n    \"forward\": \"Alt+ArrowRight\","));
+        assert!(updated.contains("  \"github\": {\"enabled\": true},\n  \"layout\": {"));
+        assert_eq!(repo.load().unwrap(), settings);
+    }
+
+    #[test]
+    fn backs_up_corruption_byte_for_byte_and_reports_the_recovery() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let repo = SettingsRepo::with_base_dir(dir.path());
+        let mut backups = Vec::new();
+        for corrupt in [
+            b"// keep\n{invalid".as_slice(),
+            b"{\"version\":1 \"github\":{}}",
+        ] {
+            fs::write(&repo.file, corrupt).unwrap();
+            assert_eq!(repo.load().unwrap(), AppSettings::default());
+            let backup = repo.recovery_backup().unwrap().unwrap();
+            let timestamp = backup.strip_prefix("settings.jsonc.bak-").unwrap();
+            assert!(chrono::NaiveDateTime::parse_from_str(timestamp, "%Y%m%dT%H%M%SZ").is_ok());
+            assert_eq!(repo.load().unwrap(), AppSettings::default());
+            backups.push((backup, corrupt));
+        }
+        for (name, original) in backups {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn never_overwrites_a_backup_for_the_same_timestamp() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let first = back_up(&path, b"first", 1_700_000_000).unwrap();
+        let second = back_up(&path, b"second", 1_700_000_000).unwrap();
+        assert_eq!(first, "settings.jsonc.bak-20231114T221320Z");
+        assert_ne!(first, second);
+        assert_eq!(fs::read(dir.path().join(first)).unwrap(), b"first");
+        assert_eq!(fs::read(dir.path().join(second)).unwrap(), b"second");
+    }
+
+    #[test]
+    fn concurrent_settings_and_shortcuts_saves_keep_both_changes() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let store = Arc::new(SettingsRepo::with_base_dir(dir.path()));
+        let service = SettingsService::new(store.clone());
+        let ready = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for changes in [
+                json!({ "github": { "enabled": false } }),
+                json!({ "shortcuts": { "back": "Mod+ArrowLeft" } }),
+            ] {
+                let changes = serde_json::from_value(changes).unwrap();
+                let ready = &ready;
+                let service = &service;
+                scope.spawn(move || {
+                    ready.wait();
+                    service.update(changes).unwrap();
+                });
+            }
+            ready.wait();
+        });
+        let settings = service.load().unwrap();
+        assert!(!settings.github.enabled);
+        assert_eq!(settings.shortcuts.back, "Mod+ArrowLeft");
+        assert!(fs::read_to_string(&store.file)
+            .unwrap()
+            .starts_with("// nod settings."));
     }
 }

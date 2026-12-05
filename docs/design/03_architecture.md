@@ -31,7 +31,7 @@
 * 単一 Git ref 検証（`-` 始まり・`..`・空白・制御文字・NUL 拒否）は利用者である `diff` に置く（`repo` は Git 自身が返したブランチ名しか扱わないため不要）。
 * 単一 worktree の指定は、`NodService` が登録済みプロジェクトを巡り、各 `RepoService::resolve_worktree(id)` で最新の `WorktreeInfo` を解決する。検索スコープが `project:<id>` または `all` のときは、対象プロジェクトの `RepoService::list_worktrees` から一覧を取得し、プロジェクト情報付きの `SearchTarget` として `SearchService` へ渡す。Core がクエリを正規化し、`searcher.rs` が両検索モードで共通のパスフィルタを適用する。
 * `get_repo_context()` は起動時に確定したリポジトリルートのみを固定し、worktree 一覧・`dirty_count`・`viewed_count` は呼び出しごとに再計算する（UI の更新ボタンで新規 worktree が見えるようにするため）。
-* `editor/port.rs` の `EditorPort` は `resolve_target(worktree_path, rel_path: Option<&str>) -> Result<String, AppError>`（Infra で `path_guard` + `dunce::canonicalize`、`\\?\` なし絶対パスを返す）と `launch(editor, abs_path)` の 2 メソッドとし、`editor` が `diff` の `WorktreeFsPort` に依存しないようにする。`open_settings_in_editor` は `SettingsService` が `settings.json` の存在を保証して正規化済み絶対パス（`\\?\` なし）を返し、`EditorService::open_resolved_path` 経由で `build_launch`（許可リスト・`cmd.exe` メタ文字検証）を通して起動する。
+* `editor/port.rs` の `EditorPort` は `resolve_target(worktree_path, rel_path: Option<&str>) -> Result<String, AppError>`（Infra で `path_guard` + `dunce::canonicalize`、`\\?\` なし絶対パスを返す）と `launch(editor, abs_path)` の 2 メソッドとし、`editor` が `diff` の `WorktreeFsPort` に依存しないようにする。`open_settings_in_editor` は `SettingsService` が `settings.jsonc` の存在を保証して正規化済み絶対パス（`\\?\` なし）を返し、`EditorService::open_resolved_path` 経由で `build_launch`（許可リスト・`cmd.exe` メタ文字検証）を通して起動する。
 
 ```text
 [1層目: Presentation]

@@ -314,12 +314,13 @@ fn opening_settings_creates_the_file_and_launches_the_selected_editor() {
         panic!("expected one editor launch");
     };
     assert_eq!(*selected, ExternalEditor::Code);
-    assert!(path.ends_with("/settings.json"));
+    assert!(path.ends_with("/settings.jsonc"));
     assert_eq!(*path, normalize_path(Path::new(path)).unwrap());
     let defaults = service.get_app_settings().unwrap();
     assert_eq!(
-        serde_json::from_slice::<nod_core::features::settings::model::AppSettings>(
-            &fs::read(path).unwrap()
+        jsonc_parser::parse_to_serde_value::<nod_core::features::settings::model::AppSettings>(
+            &fs::read_to_string(path).unwrap(),
+            &jsonc_parser::ParseOptions::default(),
         )
         .unwrap(),
         defaults

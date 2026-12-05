@@ -6,7 +6,7 @@ use nod_core::features::diff::model::{
 use nod_core::features::editor::model::ExternalEditor;
 use nod_core::features::repo::model::{CommitInfo, ProjectContext, RepoContext, WorkspaceContext};
 use nod_core::features::search::model::{SearchMatch, SearchQuery};
-use nod_core::features::settings::model::AppSettings;
+use nod_core::features::settings::model::{AppSettings, SettingsChanges};
 use nod_core::AppError;
 use tauri::{Manager, State};
 
@@ -236,25 +236,57 @@ pub(crate) async fn get_file_blame(
     .await
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct SettingsResponse {
+    #[serde(flatten)]
+    settings: AppSettings,
+    recovery_backup: Option<String>,
+}
+
+impl SettingsResponse {
+    fn new(nod: &NodService, settings: AppSettings) -> Result<Self, AppError> {
+        Ok(Self {
+            settings,
+            recovery_backup: nod.settings_recovery_backup()?,
+        })
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn get_app_settings(
     service: State<'_, Arc<AppState>>,
-) -> Result<AppSettings, AppError> {
-    call_service(service, NodService::get_app_settings).await
+) -> Result<SettingsResponse, AppError> {
+    call_service(service, |nod| {
+        SettingsResponse::new(nod, nod.get_app_settings()?)
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn save_app_settings(
     service: State<'_, Arc<AppState>>,
-    settings: AppSettings,
-) -> Result<AppSettings, AppError> {
-    call_service(service, move |nod| nod.save_app_settings(settings)).await
+    settings: Option<AppSettings>,
+    changes: Option<SettingsChanges>,
+) -> Result<SettingsResponse, AppError> {
+    call_service(service, move |nod| {
+        let saved = match (settings, changes) {
+            (Some(settings), None) => nod.save_app_settings(settings)?,
+            (None, Some(changes)) => nod.update_app_settings(changes)?,
+            _ => return Err(AppError::InvalidInput("provide settings or changes".into())),
+        };
+        SettingsResponse::new(nod, saved)
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn open_settings_in_editor(
     service: State<'_, Arc<AppState>>,
     editor: ExternalEditor,
-) -> Result<(), AppError> {
-    call_service(service, move |nod| nod.open_settings_in_editor(editor)).await
+) -> Result<Option<String>, AppError> {
+    call_service(service, move |nod| {
+        nod.open_settings_in_editor(editor)?;
+        nod.settings_recovery_backup()
+    })
+    .await
 }

@@ -24,11 +24,15 @@ use nod_core::features::search::model::{
     SearchMatch, SearchQuery, SearchTarget, ALL_WORKTREES, PROJECT_SCOPE_PREFIX,
 };
 use nod_core::features::search::service::SearchService;
-use nod_core::features::settings::{model::AppSettings, service::SettingsService};
+use nod_core::features::settings::{
+    model::{AppSettings, SettingsChanges},
+    service::SettingsService,
+};
 use nod_core::features::viewed::service::ViewedService;
 use nod_core::shared::clock::Clock;
 use nod_core::AppError;
 
+use crate::infra::app_dirs;
 use crate::infra::browser_opener::BrowserOpener;
 use crate::infra::clock::SystemClock;
 use crate::infra::editor_launcher::EditorLauncher;
@@ -39,7 +43,7 @@ use crate::infra::path_guard::resolve_in_worktree;
 use crate::infra::projects_repo::ProjectsRepo;
 use crate::infra::searcher::Searcher;
 use crate::infra::settings_repo::SettingsRepo;
-use crate::infra::viewed_repo::{default_data_dir, ViewedRepo};
+use crate::infra::viewed_repo::ViewedRepo;
 use crate::infra::worktree_fs::WorktreeFs;
 
 struct Project {
@@ -185,19 +189,20 @@ fn workspace_lock_error<T>(_: std::sync::PoisonError<T>) -> AppError {
 impl NodService {
     /// Loads saved windows after this process has become the primary instance.
     pub fn restore() -> Result<Self, AppError> {
-        let base_dir = default_data_dir()?;
-        let store = Arc::new(ProjectsRepo::with_base_dir(&base_dir));
-        let mut service = Self::load_workspace(
+        let config_dir = app_dirs::config_dir()?;
+        let data_dir = app_dirs::data_dir()?;
+        let old_dir = app_dirs::legacy_dir().unwrap_or_else(|| data_dir.clone());
+        app_dirs::migrate_legacy(&old_dir, &config_dir, &data_dir);
+        let store = Arc::new(ProjectsRepo::with_base_dir(&data_dir));
+        Self::load_workspace(
             &[],
-            &base_dir.join("state"),
+            (&data_dir.join(app_dirs::STATE_DIR), &config_dir),
             store,
             Arc::new(SystemClock),
             Arc::new(EditorLauncher),
             Arc::new(NativeFolderPicker),
             false,
-        )?;
-        service.settings = SettingsService::new(Arc::new(SettingsRepo::with_base_dir(&base_dir)));
-        Ok(service)
+        )
     }
 
     /// Allows single-repository callers to isolate all persistence.
@@ -228,7 +233,7 @@ impl NodService {
         let locations = detect_repositories(paths)?;
         Self::load_workspace(
             &locations,
-            state_dir,
+            (state_dir, state_dir),
             projects_store,
             clock,
             editor,
@@ -239,7 +244,7 @@ impl NodService {
 
     fn load_workspace(
         initial: &[RepoLocation],
-        state_dir: &Path,
+        (state_dir, config_dir): (&Path, &Path),
         projects_store: Arc<dyn ProjectsStore>,
         clock: Arc<dyn Clock>,
         editor: Arc<dyn EditorPort>,
@@ -276,7 +281,7 @@ impl NodService {
                 Arc::new(GhRunner::default()),
                 Arc::new(BrowserOpener::default()),
             ),
-            settings: SettingsService::new(Arc::new(SettingsRepo::with_base_dir(state_dir))),
+            settings: SettingsService::new(Arc::new(SettingsRepo::with_base_dir(config_dir))),
         };
         let mut workspace = Workspace {
             projects: saved.projects,
@@ -847,8 +852,19 @@ impl NodService {
         self.settings.load()
     }
 
+    pub(crate) fn settings_recovery_backup(&self) -> Result<Option<String>, AppError> {
+        self.settings.recovery_backup()
+    }
+
     pub fn save_app_settings(&self, settings: AppSettings) -> Result<AppSettings, AppError> {
         self.settings.save(settings)
+    }
+
+    pub(crate) fn update_app_settings(
+        &self,
+        changes: SettingsChanges,
+    ) -> Result<AppSettings, AppError> {
+        self.settings.update(changes)
     }
 
     pub fn open_settings_in_editor(&self, editor: ExternalEditor) -> Result<(), AppError> {

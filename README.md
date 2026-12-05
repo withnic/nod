@@ -242,9 +242,9 @@ Use the **Settings** gear to assign Projects, Changed Files, All Files and
 Terminal to either slot on any edge. Set their initial visibility, default dock
 sizes and project path bar position or size. The outer icon bars toggle panels
 for the current window. Drag a dock divider to resize it for the current
-window. **Save** writes the default layout to `settings.json`.
-**Open settings.json** uses the selected Code, Cursor or Zed editor, and
-**Reload settings.json** applies external edits.
+window. **Save** writes the default layout to `settings.jsonc`.
+**Open settings.jsonc** uses the selected Code, Cursor or Zed editor, and
+**Reload settings.jsonc** applies external edits.
 
 **Annotate** shows blame on tracked source lines in file and diff views.
 Markdown files have **Source** and **Preview** modes, supported images open
@@ -263,7 +263,7 @@ filters and an **Include test files** checkbox.
    Files, expand a folder and scroll. Switch via the outer icons and switch
    back. Check that the folder, selected item and scroll position persist.
    Click the active icon again to hide the panel, then reopen it.
-3. Open `settings.json` from Settings. Set `diff_files` to `right` slot `1` and
+3. Open `settings.jsonc` from Settings. Set `diff_files` to `right` slot `1` and
    `project_files` to `right` slot `2`, with both visible, then reload. Check
    vertical stacking and that either remaining panel fills the dock when the
    other is hidden. Hide both and check that only the icon bar remains. Move
@@ -285,6 +285,45 @@ filters and an **Include test files** checkbox.
    `Ctrl+Shift+V`, right-click with no selection, and Hex while the terminal
    has focus. Check that each paste inserts the text once. Right-click a
    selection to verify copy and selection clearing.
+
+### Settings and local data
+
+| OS | `settings.jsonc` directory | `projects.json` and `state/` directory |
+| --- | --- | --- |
+| Windows | `%APPDATA%\nod\` | `%APPDATA%\nod\` |
+| macOS | `~/Library/Application Support/nod/` | `~/Library/Application Support/nod/` |
+| Linux | `$XDG_CONFIG_HOME/nod/` (default `~/.config/nod/`) | `$XDG_DATA_HOME/nod/` (default `~/.local/share/nod/`) |
+
+`settings.jsonc` accepts `//` and `/* … */` comments and trailing commas.
+Settings and Shortcuts preserve comments and field order when saving. Back
+and Forward are stored under `shortcuts`. Use `Mod` for Ctrl on Windows and
+Linux and Cmd on macOS.
+
+On the first launch after upgrading, nod converts the old `settings.json` to
+`settings.jsonc` and keeps the original as `settings.json.bak`. It moves the
+project list and viewed state if their directory changed. The Windows installer
+keeps the application under `%LOCALAPPDATA%\nod`. The first launch also
+imports valid history shortcuts from WebView local storage. nod retains
+settings, projects and viewed state when you uninstall. After migration, an old
+version starts with defaults for the files that were moved or converted.
+
+### Settings and migration manual checks
+
+1. On the old Windows installer version, customize the layout and a history
+   shortcut, add a project and mark a file as viewed. Upgrade and launch nod.
+   Verify that the layout, projects and viewed marks carry over, and that
+   `%APPDATA%\nod\` contains `settings.jsonc`, `projects.json` and `state\`.
+   Check that `%LOCALAPPDATA%\nod\` retains the app files and `settings.json.bak`.
+2. Check that the customized history shortcut from before the upgrade still
+   works and appears under `shortcuts` in `settings.jsonc`.
+3. Add a comment to `settings.jsonc`. Change and save a setting in Settings,
+   then change a binding in Shortcuts. Verify that the comment remains after
+   each save.
+4. Uninstall nod. Verify that `%APPDATA%\nod\` remains, reinstall nod, and
+   check that it uses the retained settings.
+5. In Settings, verify the labels **Open settings.jsonc** and **Reload
+   settings.jsonc**. Open the file in the selected editor, change a value,
+   then reload and verify that nod applies it.
 
 ### GitHub Pull Requests manual checks
 
