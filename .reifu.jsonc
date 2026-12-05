@@ -4,7 +4,7 @@
   "version": 1,
   "project": {"name":"nod","preset":"minimal"},
   "agents": {"targets":["claude","codex","gemini"],"create_missing":false},
-  "links": {"mode":"auto","targets":["CLAUDE.md","GEMINI.md"]},
+  "links": {"mode":"copy","targets":["CLAUDE.md","GEMINI.md"]},
   "permissions": {
     // Add project commands here or import additions with reifu sync --import.
     "allow_commands": ["*"],

@@ -48,7 +48,11 @@
       "Edit(/bin/**)",
       "Edit(/sbin/**)",
       "Edit(/mnt/c/Windows/**)",
-      "Edit(/mnt/c/Program Files/**)"
+      "Edit(/mnt/c/Program Files/**)",
+      "Edit(~/AppData/Local/reifu/**)",
+      "Edit(C:/Windows/**)",
+      "Edit(C:/Program Files/**)",
+      "Edit(C:/Program Files (x86)/**)"
     ]
   },
   "sandbox": {
