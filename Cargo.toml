@@ -4,7 +4,7 @@ resolver = "2"
 exclude = ["vendor/tauri-plugin-single-instance"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # CVE-2024-24576 (Windows .cmd argument escaping) is fixed from 1.77.2.
 rust-version = "1.77.2"
