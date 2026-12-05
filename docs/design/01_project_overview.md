@@ -29,7 +29,7 @@
 | | 差分ビューア & コミット選択 & Annotate | `Uncommitted`（Staged / Unstaged / Untracked 統合）、`merge-base` からのコミット一覧、個別コミット／範囲指定 diff。Unified / Side-by-Side（Split）切替、キーワードハイライト、オンデマンド `git blame`（Annotate）オン／オフ表示、バイナリ安全スキップ、2MB 切り詰め。 |
 | | `viewed` 進捗管理 | worktree・スコープ・パス・`content_hash` に紐づくローカル JSON アトミック永続化。再編集時の Stale Reset、7 日経過エントリの GC。 |
 | | ファイル閲覧・Markdown・画像・高速検索 | 全ファイルツリー閲覧（`.gitignore` 対象の暗色表示）・全文プレビュー・Markdown `Source`（構文色分け）/ `Preview`（DOM 安全レンダリング）切替・画像プレビュー（JPG/PNG/GIF/WebP、5MB 上限）。`ignore` クレートによる並列ファイル名検索・コード全文検索（単一 worktree / プロジェクト / 全プロジェクト横断、大文字小文字区別、正規表現、拡張子フィルタ、テストファイル含める/除外）。 |
-| | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従、クリップボード（Windows `Ctrl+C`/`Ctrl+V`・右クリック・外部貼り付けアプリ対応）。フロントエンドは同梱の xterm.js で端末を描画する。タブ名を変更でき、各タブのタイトル・閉じるボタン・端末背景を同系色で表示する。 |
+| | 統合ターミナル | `portable-pty` によるクロスプラットフォーム対話シェル（macOS Unix PTY / Windows Win32 ConPTY / Linux Unix PTY）。複数タブ、リサイズ同期、worktree 切替時の cwd 追従、クリップボード（Windows `Ctrl+C`/`Ctrl+V`・右クリック・外部貼り付けアプリ対応）。フロントエンドは同梱の xterm.js で端末を描画する。タブ名の既定は Worktrees 一覧と同じ `プロジェクト名: ブランチ名` に連番を付けたもの（例: `nod: main · 1`）で、変更もでき、各タブのタイトル・閉じるボタン・端末背景を同系色で表示する。 |
 | | 本体設定・UI | `settings.json` による 4 つの独立パネル（プロジェクト/Worktree・Diff ファイル一覧・プロジェクトファイル一覧・統合ターミナル）とプロジェクトパス表示バーの上下左右配置・スロット並置（1 つ目/2 つ目、片方非表示時は自動詰め）・既定サイズ変更。外枠アクティビティバーのアイコンボタンで同じ側のパネルを中身維持のまま切替可能（上側のパネルのアイコンは専用の帯を作らず、左側のアイコン列の一番上に置く）。ヘッダーボタン（Terminal / Shortcuts / Settings）と Refresh（Worktrees・Changed Files）のアイコン化。 |
 | | 外部エディタ起動 | 許可リスト制（`code` / `cursor` / `zed` の 3 種のみ）による検証済み絶対パスでの外部エディタ起動。 |
 | | 将来拡張予約 | `LspLocation` / `LspServerConfig` / `LspManager` トレイトの型定義予約のみ（実プロセス起動なし）。 |

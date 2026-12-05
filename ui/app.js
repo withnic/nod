@@ -1307,7 +1307,9 @@ function setupTerminalPane() {
     const worktree = state.worktree;
     if (newTab.disabled || !worktree) return;
     const [accent, background] = palette[nextTab % palette.length];
-    const label = worktree.branch + " · " + ++nextTab;
+    // Same "project: branch" naming as the Worktrees list.
+    const project = projectForWorktree(worktree.id)?.name;
+    const label = (project ? project + ": " : "") + worktree.branch + " · " + ++nextTab;
     const output = element("div", null, "terminal-output");
     output.setAttribute("role", "region");
     const term = new window.Terminal({
