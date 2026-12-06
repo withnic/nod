@@ -9,7 +9,14 @@ try {
     $toolsDir = Join-Path $env:CARGO_TARGET_DIR "windows-tools/$cliVersion"
     $cli = Join-Path $toolsDir 'cargo-tauri.exe'
 
-    Get-Command cargo -ErrorAction Stop | Out-Null
+    $cargo = Get-Command cargo -ErrorAction Stop
+    $cargoDir = Split-Path -Parent $cargo.Source
+    $pathEntries = @($cargoDir) + @(
+        ($env:PATH -split ';') |
+            ForEach-Object { $_.Trim().Trim('"') } |
+            Where-Object { $_ -and $_ -ne $cargoDir }
+    )
+    $env:PATH = $pathEntries -join ';'
     if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) {
         Write-Host "Downloading Tauri CLI $cliVersion..."
         New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null

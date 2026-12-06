@@ -349,7 +349,11 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
   border: 1px solid var(--line);
   border-radius: 5px;
   background: var(--tab-background);
+  user-select: none;
+  touch-action: pan-y;
 }
+.terminal-tab.is-dragging { opacity: 0.65; }
+#terminal-tabs.is-reordering, #terminal-tabs.is-reordering * { cursor: grabbing; }
 .terminal-tab:has([aria-pressed="true"]) { border-color: var(--tab-accent); }
 .terminal-tab > button,
 .terminal-tab > button[aria-pressed="true"] { border: 0; background: transparent; color: var(--tab-accent); }

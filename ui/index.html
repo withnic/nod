@@ -16,7 +16,6 @@
     <div class="toolbar">
       <button id="find-file" type="button">Find file <kbd>⌘/Ctrl P</kbd></button>
       <button id="find-text" type="button">Find in files <kbd>⌘/Ctrl ⇧ F</kbd></button>
-      <button id="terminal-toggle" class="icon-button" type="button" aria-label="Terminal" title="Terminal" aria-expanded="false" aria-controls="panel-terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></button>
       <button id="open-shortcuts" class="icon-button" type="button" aria-label="Shortcuts" title="Shortcuts" aria-expanded="false" aria-controls="shortcuts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h1m4 0h1m4 0h1M6 12h1m4 0h1m4 0h1M7 15h10"/></svg></button>
       <button id="open-settings" class="icon-button" type="button" aria-label="Settings" title="Settings" aria-expanded="false" aria-controls="settings-dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--surface)"/><circle cx="15" cy="12" r="2" fill="var(--surface)"/><circle cx="10" cy="18" r="2" fill="var(--surface)"/></svg></button>
     </div>
@@ -139,7 +138,7 @@
     </section>
     <section id="panel-terminal" class="panel" aria-label="Terminal" hidden>
       <div class="terminal-bar">
-        <button id="terminal-new" type="button" disabled>New tab</button>
+        <button id="terminal-new" class="icon-button" type="button" aria-label="New tab" title="New tab" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
         <div id="terminal-tabs" role="group" aria-label="Terminal sessions"></div>
       </div>
       <div class="terminal-body">

@@ -1774,7 +1774,6 @@ async function search(event) {
 
 function setupTerminalPane() {
   const pane = $("panel-terminal");
-  const toggle = $("terminal-toggle");
   const newTab = $("terminal-new");
   const tabList = $("terminal-tabs");
   const viewport = $("terminal-content");
@@ -1815,7 +1814,6 @@ function setupTerminalPane() {
       if (active?.phase === "starting" || active?.phase === "running") active.term.focus();
       else if (active) active.select.focus({ preventScroll: true });
       else if (!newTab.disabled) newTab.focus({ preventScroll: true });
-      else toggle.focus({ preventScroll: true });
     }
   }
 
@@ -1953,6 +1951,8 @@ function setupTerminalPane() {
     controls.style.setProperty("--tab-accent", accent);
     controls.style.setProperty("--tab-background", background);
     controls.append(tab.select, tab.rename, tab.close);
+    tab.controls = controls;
+    setupTabReorder(tab);
     tabList.append(controls);
     viewport.append(output);
     if (active) active.output.hidden = true;
@@ -1988,12 +1988,97 @@ function setupTerminalPane() {
     }
   }
 
+  const PTY_WRITE_CHUNK_BYTES = 512;
+  const PTY_WRITE_CHUNK_DELAY_MS = 10;
+
+  function nextWriteChunkEnd(data, offset) {
+    const limit = Math.min(offset + PTY_WRITE_CHUNK_BYTES, data.length);
+    if (limit >= data.length) return limit;
+    let end = limit;
+    while (end > offset && (data[end] & 0xC0) === 0x80) end -= 1;
+    return end > offset ? end : limit;
+  }
+
   function sendInput(tab, data) {
     if (tab.phase === "closing" || tab.phase === "ended" || !data.length) return;
     tab.writes = tab.writes.then(async () => {
       await tab.starting;
-      if (tab.phase === "running") await invoke("pty_write", { sessionId: tab.sessionId, data });
+      if (tab.phase !== "running") return;
+      if (data.length <= PTY_WRITE_CHUNK_BYTES) {
+        await invoke("pty_write", { sessionId: tab.sessionId, data });
+        return;
+      }
+      for (let offset = 0; offset < data.length;) {
+        if (tab.phase !== "running") break;
+        const end = nextWriteChunkEnd(data, offset);
+        await invoke("pty_write", { sessionId: tab.sessionId, data: data.slice(offset, end) });
+        offset = end;
+        if (offset < data.length) {
+          await new Promise(resolve => setTimeout(resolve, PTY_WRITE_CHUNK_DELAY_MS));
+        }
+      }
     }).catch(error => reportOperationError(tab, error));
+  }
+
+  function setupTabReorder(tab) {
+    const { controls } = tab;
+    let drag = null;
+    let suppressClick = false;
+
+    controls.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      if (event.target.closest(".terminal-tab-rename, .terminal-tab-close")) return;
+      drag = { pointerId: event.pointerId, startX: event.clientX, active: false };
+    });
+
+    controls.addEventListener("pointermove", event => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      if (!drag.active) {
+        if (Math.abs(event.clientX - drag.startX) < 6) return;
+        drag.active = true;
+        controls.setPointerCapture(event.pointerId);
+        controls.classList.add("is-dragging");
+        tabList.classList.add("is-reordering");
+      }
+      const currentIndex = tabs.indexOf(tab);
+      if (currentIndex === -1) return;
+      let targetIndex = 0;
+      for (const other of tabs) {
+        if (other === tab) continue;
+        const rect = other.controls.getBoundingClientRect();
+        if (event.clientX > rect.left + rect.width / 2) targetIndex += 1;
+      }
+      if (targetIndex !== currentIndex) {
+        tabs.splice(currentIndex, 1);
+        tabs.splice(targetIndex, 0, tab);
+        const nextSibling = tabs[targetIndex + 1]?.controls ?? null;
+        tabList.insertBefore(controls, nextSibling);
+      }
+    });
+
+    function finishDrag(event) {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const wasActive = drag.active;
+      drag = null;
+      if (wasActive) {
+        if (controls.hasPointerCapture(event.pointerId)) {
+          controls.releasePointerCapture(event.pointerId);
+        }
+        controls.classList.remove("is-dragging");
+        tabList.classList.remove("is-reordering");
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 0);
+      }
+    }
+
+    controls.addEventListener("pointerup", finishDrag);
+    controls.addEventListener("pointercancel", finishDrag);
+    controls.addEventListener("click", event => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, { capture: true });
   }
 
   newTab.addEventListener("click", openTab);
@@ -2039,7 +2124,8 @@ function setupTerminalPane() {
 
     async function pasteFromClipboard() {
       try {
-        sendText(tab, await navigator.clipboard.readText());
+        const text = await navigator.clipboard.readText();
+        if (text) term.paste(text);
       } catch (error) {
         report(error);
       }
@@ -2077,7 +2163,8 @@ function setupTerminalPane() {
     output.addEventListener("paste", event => {
       event.preventDefault();
       event.stopPropagation();
-      sendText(tab, event.clipboardData?.getData("text/plain"));
+      const text = event.clipboardData?.getData("text/plain");
+      if (text) term.paste(text);
     }, { capture: true });
     output.addEventListener("contextmenu", event => {
       event.preventDefault();
@@ -2324,7 +2411,6 @@ function setupLayout(updateShortcuts) {
   const dialog = $("settings-dialog");
   const form = $("settings-form");
   const feedback = $("settings-status");
-  const terminalToggle = $("terminal-toggle");
   const icons = $("panel-icons").content;
   const dockSizes = {};
   let settings;
@@ -2405,7 +2491,6 @@ function setupLayout(updateShortcuts) {
       const top = name === "project_tree" ? state.displayedProjectTree?.view.scrollTop : scrollTop;
       if (!node.hidden && scroll && top !== undefined) scroll.scrollTop = top;
     }
-    terminalToggle.setAttribute("aria-expanded", String(!$("panel-terminal").hidden));
   }
 
   function togglePanel(name) {
@@ -2549,7 +2634,6 @@ function setupLayout(updateShortcuts) {
     }
   }
 
-  terminalToggle.addEventListener("click", () => togglePanel("terminal"));
   applySettings(defaults, false);
   if (!invoke) return;
   const open = $("open-settings");

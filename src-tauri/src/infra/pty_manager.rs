@@ -207,10 +207,10 @@ impl PtyManager {
                 .ok_or_else(missing_session)?
                 .writer,
         );
-        writer
-            .lock()
-            .unwrap()
+        let mut guard = writer.lock().unwrap();
+        guard
             .write_all(data)
+            .and_then(|()| guard.flush())
             .map_err(|_| pty_error("failed to write terminal input"))?;
         Ok(())
     }
