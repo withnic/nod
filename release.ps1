@@ -1,19 +1,20 @@
 <#
-Bump the app version, or tag a release.
+Release or bump the app version.
 
-  pwsh ./release.ps1 bump patch   # 0.2.0 -> 0.2.1 (bug fixes)
-  pwsh ./release.ps1 bump minor   # 0.2.0 -> 0.3.0 (new features)
-  pwsh ./release.ps1 bump major   # 0.2.0 -> 1.0.0
-  pwsh ./release.ps1 tag          # on main after the bump is merged: push v<version>
+  pwsh ./release.ps1 patch        # on main: bump, commit, tag, and push v<version>
+  pwsh ./release.ps1 minor        # on main: bump minor, commit, tag, and push
+  pwsh ./release.ps1 major        # on main: bump major, commit, tag, and push
+  pwsh ./release.ps1 bump patch   # on a branch: bump and commit for a pull request
+  pwsh ./release.ps1 tag          # on main after a PR bump: create and push v<version>
 
-bump runs on a branch (main takes changes only through pull requests). It
-updates src-tauri/tauri.conf.json, the workspace Cargo.toml and Cargo.lock,
-and commits them. tag creates v<version> on the latest main and pushes it,
-which starts the Release workflow.
+Running patch|minor|major on main updates src-tauri/tauri.conf.json, the
+workspace Cargo.toml and Cargo.lock, commits, creates v<version>, and pushes
+main and the tag atomically to start the Release workflow. If you prefer a pull
+request workflow, run bump on a branch, merge the PR, and run tag on main.
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('bump', 'tag')]
+    [ValidateSet('patch', 'minor', 'major', 'bump', 'tag')]
     [string]$Command,
 
     [Parameter(Position = 1)]
@@ -93,28 +94,22 @@ function Get-Branch {
     return [string](Get-GitOutput @('rev-parse', '--abbrev-ref', 'HEAD'))
 }
 
-function Invoke-Bump {
-    if (-not $Part) {
-        throw 'Choose what to bump: pwsh ./release.ps1 bump patch|minor|major'
-    }
-    Assert-Clean
-    if ((Get-Branch) -eq 'main') {
-        throw 'Run bump on a branch; main takes changes only through pull requests.'
-    }
-    Invoke-Checked git @('fetch', '--quiet', '--tags', 'origin')
-
+function Invoke-VersionBumpCommit([string]$BumpPart) {
     $current = [version](Get-CurrentVersion)
     $latest = Get-LatestTag
-    if ($null -ne $latest -and $latest -gt $current) {
-        throw "The latest tag v$latest is newer than the app version $current"
+    $base = if ($null -ne $latest -and $latest -gt $current) { $latest } else { $current }
+    if ($base -ne $current) {
+        Write-Host "Latest tag v$latest is newer than app version $current; bumping from $base."
     }
-    $next = switch ($Part) {
-        'patch' { '{0}.{1}.{2}' -f $current.Major, $current.Minor, ($current.Build + 1) }
-        'minor' { '{0}.{1}.0' -f $current.Major, ($current.Minor + 1) }
-        'major' { '{0}.0.0' -f ($current.Major + 1) }
+
+    $next = switch ($BumpPart) {
+        'patch' { '{0}.{1}.{2}' -f $base.Major, $base.Minor, ($base.Build + 1) }
+        'minor' { '{0}.{1}.0' -f $base.Major, ($base.Minor + 1) }
+        'major' { '{0}.0.0' -f ($base.Major + 1) }
     }
-    if (& git tag --list "v$next") {
-        throw "Tag v$next already exists"
+    $tag = "v$next"
+    if ((& git tag --list $tag) -or (Get-GitOutput @('ls-remote', '--tags', 'origin', "refs/tags/$tag"))) {
+        throw "Tag $tag already exists"
     }
 
     Write-Host "Bumping $current -> $next"
@@ -126,6 +121,38 @@ function Invoke-Bump {
 
     Invoke-Checked git @('add', '--', $configPath, $cargoPath, 'Cargo.lock')
     Invoke-Checked git @('commit', '--quiet', '-m', "chore(release): bump version to $next")
+    return $next
+}
+
+function Invoke-Release([string]$BumpPart) {
+    Assert-Clean
+    if ((Get-Branch) -ne 'main') {
+        throw 'Run release on main, or use "bump" on a branch for a pull request.'
+    }
+    Invoke-Checked git @('fetch', '--quiet', '--tags', 'origin', 'main')
+    & git merge-base --is-ancestor origin/main HEAD
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Local main is behind or has diverged from origin/main. Run git pull first.'
+    }
+
+    $next = Invoke-VersionBumpCommit $BumpPart
+    $tag = "v$next"
+    Invoke-Checked git @('tag', $tag)
+    Invoke-Checked git @('push', '--atomic', 'origin', 'main', $tag)
+    Write-Host "Pushed main and $tag. The Release workflow creates a draft GitHub Release."
+}
+
+function Invoke-Bump {
+    if (-not $Part) {
+        throw 'Choose what to bump: pwsh ./release.ps1 bump patch|minor|major'
+    }
+    Assert-Clean
+    if ((Get-Branch) -eq 'main') {
+        throw 'Run bump on a branch for a pull request, or run "pwsh ./release.ps1 patch|minor|major" directly on main.'
+    }
+    Invoke-Checked git @('fetch', '--quiet', '--tags', 'origin')
+
+    $next = Invoke-VersionBumpCommit $Part
     Write-Host "Committed v$next on $(Get-Branch). Push it, open a pull request, and after the merge run: pwsh ./release.ps1 tag"
 }
 
@@ -157,6 +184,9 @@ function Invoke-Tag {
 }
 
 switch ($Command) {
+    'patch' { Invoke-Release 'patch' }
+    'minor' { Invoke-Release 'minor' }
+    'major' { Invoke-Release 'major' }
     'bump' { Invoke-Bump }
     'tag' { Invoke-Tag }
 }

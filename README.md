@@ -69,15 +69,16 @@ you can still pass a repository path or launch from inside a repository.
 
 ### Releases
 
-On a branch, run `pwsh ./release.ps1 bump patch` (bug fixes), `minor` (new
-features) or `major`. It bumps `version` in `src-tauri/tauri.conf.json` and the
-workspace `Cargo.toml`, updates `Cargo.lock`, and commits. Merge it through a
-pull request, update local `main`, and run `pwsh ./release.ps1 tag` to push the
-matching tag such as `v0.2.0`. The `Release` workflow builds
-Windows (installer and standalone exe), macOS (Apple Silicon and Intel dmg),
-and Linux (AppImage and deb), and attaches them to a draft GitHub Release.
-Check the draft and publish it. The builds are not code-signed, so Windows
-SmartScreen and macOS Gatekeeper warn on first launch.
+On `main`, run `pwsh ./release.ps1 patch` (bug fixes), `minor` (new features) or
+`major`. It bumps `version` in `src-tauri/tauri.conf.json` and the workspace
+`Cargo.toml`, updates `Cargo.lock`, commits, creates the matching tag such as
+`v0.2.3`, and pushes `main` and the tag atomically. If you prefer a pull
+request workflow, run `pwsh ./release.ps1 bump patch|minor|major` on a branch,
+merge the pull request, update local `main`, and run `pwsh ./release.ps1 tag`.
+The `Release` workflow builds Windows (installer and standalone exe), macOS
+(Apple Silicon and Intel dmg), and Linux (AppImage and deb), and attaches them
+to a draft GitHub Release. Check the draft and publish it. The builds are not
+code-signed, so Windows SmartScreen and macOS Gatekeeper warn on first launch.
 
 ## Test
 
