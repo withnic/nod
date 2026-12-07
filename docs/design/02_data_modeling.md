@@ -192,7 +192,7 @@ pub struct SearchMatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub version: u32,            // 1
-    pub github: GithubSettings,  // { enabled: bool }。既定 true、欠損時は既定値。UI の表示と gh を呼ぶかだけを決める
+    pub github: GithubSettings,  // { enabled: bool, poll_interval_minutes: u32, project_poll_intervals: BTreeMap<String, u32> }。既定 enabled = true、poll_interval_minutes = 3（0..=60、0 で無効）、project_poll_intervals = {}（root_dir と同規則で \\?\ 除去・'/' 統一・ドライブ文字大文字化した正規化キーごとの 0..=60 上書き）。欠損や型不正・負数時は設定を初期化せず既定値補完・クランプで安全復旧
     pub shortcuts: ShortcutSettings, // { back, forward, send_to_terminal }。既定 Alt+ArrowLeft / Alt+ArrowRight / Mod+Shift+KeyL。修飾キー(Ctrl/Alt/Shift/Meta/Mod)+KeyboardEvent.code、64 文字以下。違反は既定値
     pub terminal: TerminalSettings, // { send_template: String }。既定 "{path}:{lines}{at} "。{path} なし・200 文字超・制御文字を含むときは既定値に戻す
     pub layout: LayoutSettings,  // project_bar(top/bottom/left/right/hidden, 28..=320), docks(left/right 180..=600, top/bottom 120..=700), panels(projects/diff_files/worktree_files/terminal/pull_requests/project_tree 各々の position/slot 1..=2/visible。worktree_files は旧名 project_files を読み替える。pull_requests の既定は (left, 1, false)、project_tree の既定は (left, 2, false)、同じ場所で複数が visible のときはこの順で先のものを残す)
@@ -319,7 +319,7 @@ pub struct LspServerConfig {
 * `search_worktrees(query: SearchQuery) -> Result<Vec<SearchMatch>, AppError>`
 * `open_in_external_editor(worktree_id: String, path: Option<String>, editor: ExternalEditor) -> Result<(), AppError>`
 * `get_app_settings() -> Result<SettingsResponse, AppError>`
-* `save_app_settings(settings: Option<AppSettings>, changes: Option<SettingsChanges>) -> Result<SettingsResponse, AppError>`。`settings` または `changes` のどちらかを指定する。ダイアログは変更対象の `layout`・`github`・`shortcuts` を `changes` で渡し、Core が読み込みから保存までを直列化する。`SettingsResponse` は `AppSettings` の各フィールドと復旧時の `recovery_backup`（退避ファイル名）を持つ。
+* `save_app_settings(settings: Option<AppSettings>, changes: Option<SettingsChanges>) -> Result<SettingsResponse, AppError>`。`settings` または `changes` のどちらかを指定する。ダイアログ・パネルは変更対象の `layout`・`github`（`GithubChanges` による部分更新、プロジェクト別上書きの削除は `null`）・`shortcuts` を `changes` で渡し、Core が読み込みから保存までを直列化する。`SettingsResponse` は `AppSettings` の各フィールドと復旧時の `recovery_backup`（退避ファイル名）を持つ。
 * `open_settings_in_editor(editor: ExternalEditor) -> Result<Option<String>, AppError>`（復旧時は退避ファイル名を返す）
 * **GitHub PR IPC**（すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
   * `list_pull_requests(project_id: String) -> Result<PullRequestListResponse, AppError>`（`gh` がない・未ログイン・GitHub のリポジトリでない・worktree がない場合はエラーにせず `status` で返す）

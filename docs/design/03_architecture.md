@@ -112,7 +112,8 @@ nod/
 │       ├── 006_cli_windows_and_version.md
 │       ├── 007_send_selection_to_terminal.md
 │       ├── 008_settings_jsonc_and_data_location.md
-│       └── 009_project_files_tree.md
+│       ├── 009_project_files_tree.md
+│       └── 010_ci_polling_select_all_and_windows_path.md
 ├── prompts/
 │   └── phases/                       # 実装フェーズ（01a〜04b, 05〜16）
 │       ├── 01a_workspace_and_core_base.md
@@ -133,7 +134,8 @@ nod/
 │       ├── 13_multi_window_and_restore.md
 │       ├── 14_settings_jsonc_and_data_location.md
 │       ├── 15_send_selection_to_terminal.md
-│       └── 16_project_files_tree.md
+│       ├── 16_project_files_tree.md
+│       └── 17_ci_polling_select_all_and_windows_path.md
 ├── ui/                               # Tauri frontendDist（ビルド不要）
 │   ├── index.html                    # 3ペイン構成（Worktree/File一覧・Diff/Fileビューア・統合ターミナル）
 │   ├── app.js                        # Tauri IPC 連携・Diff/検索/軽量ターミナルUI
@@ -164,6 +166,8 @@ nod/
     ├── Cargo.toml                    # [[bin]] name = "nod"
     ├── tauri.conf.json               # identifier・withGlobalTauri: true・CSP・frontendDist: "../ui"
     ├── icons/                        # Tauri ビルド必須アイコン（32x32.png, 128x128.png, icon.png, icon.ico）
+    ├── nsis/
+    │   └── hooks.nsh                 # Windows NSIS インストーラーのユーザー PATH 自動登録・解除フック
     ├── capabilities/
     │   └── default.json              # Tauri v2 最小権限 Capabilities（windows: ["main", "win-*"]、core:window:default と nod:workspace-changed を受けるための core:event:allow-listen / allow-unlisten のみ。シングルインスタンスのプラグインが要る場合はその最小権限）
     ├── build.rs
@@ -308,3 +312,4 @@ nod/
 * `2026-12-03`: **Infra 前半（Phase 2a）の実装で確定した細部** — `GitRunner::new(git_dir)` はリポジトリ全体のコマンド（`worktree list` / `symbolic-ref` / `show-ref` / `for-each-ref`）を `.bare` / `.git` ディレクトリを cwd にして実行し、worktree 単位のコマンドは各呼び出しの `worktree_path` を cwd にする。`worktree list --porcelain` の `worktree <path>` 行は `path_guard::normalize_path`（消えた worktree は文字列正規化のみ）で書き換えてから Core へ返す。設定・環境による出力破壊を防ぐため、仕様の固定引数に加えて `diff` に `--literal-pathspecs`（`*` 等を含むファイル名を glob 扱いしない）と `--src-prefix=a/ --dst-prefix=b/`（`diff.mnemonicPrefix` 対策）、`log` に `--no-show-signature`（`log.showSignature` 対策）を付け、継承した `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_PREFIX` を外す。ref 引数の `-` 始まりは Core の検証に加えて Infra でも `AppError::InvalidInput` で拒否する（多重防御）。`show` の不在判定は失敗時のみ `cat-file -e <rev>:<path>` で確かめる（ロケール依存の stderr 文言に頼らないため）。Git の stderr は内部パスを含み得るため、エラーメッセージにはサブコマンド名と終了コードだけを載せる。`path_guard::resolve_in_worktree` は、解決後に worktree 内の `.git` / `.bare` を指すシンボリックリンクと、検証できない壊れたリンクも `PathOutOfBounds` にする。
 * `2026-12-03`: **Windows のシンボリックリンクテストはジャンクションで代替する** — 開発者モードでない Windows ではシンボリックリンク作成が `ERROR_PRIVILEGE_NOT_HELD`（1314）で失敗するため、`security_guard.rs` はディレクトリリンクを `mklink /J`（ジャンクション。`dunce::canonicalize` で同様に解決される）で作り直す。ファイルへのリンクはジャンクションで作れないので、その 1 件のみ特権がない環境では検査を省き、ディレクトリ経由の脱出で境界を検証する。
 * **シングルインスタンスの転送失敗** — `tauri-plugin-single-instance` 2.5.5 を `vendor/` に置き、Windows のウィンドウメッセージ、Linux の D-Bus、macOS の Unix ソケットで転送を確認できなかった場合に通常起動を継続できるようにした。転送先が残っていれば次の要求もその転送先に届く。macOS は Unix ソケットで双方のユーザー ID を照合する。WebView 向けのプラグイン権限は不要。
+* `2026-12-07`: **CI ポーリングは UI 側で既存 `list_pull_requests` を呼び、Windows ユーザー PATH は NSIS フックから環境変数経由で更新する** — ポーリングのために新しい IPC・バックグラウンド常駐スレッド・CSP 変更を増やさず、UI がプロジェクト単位のタイマーと 60 分上限を管理して既存の `list_pull_requests` を再実行する。`Ctrl+A`（`Cmd+A`）は入力欄・統合ターミナル以外でテキスト／差分表示中（`.code-grid` / `.markdown-preview`）のみ本文を Range 選択し、行番号・blame 列・`.split-heading` は `user-select: none` で除外する。Windows NSIS インストーラーは `ReadRegStr` の 1024 文字切り詰めとコマンドインジェクションと PATH 乗っ取りと `REG_EXPAND_SZ` 破壊を避けるため、`$INSTDIR` を環境変数で渡してフルパス `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"` から `DoNotExpandEnvironmentNames` / `ExpandString` で `HKCU\Environment\Path` を更新・削除し、`WM_SETTINGCHANGE` を送信する。
