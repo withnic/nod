@@ -449,6 +449,15 @@ fn windows_nsis_hooks_safely_manage_user_path() {
                 !line.contains("$INSTDIR"),
                 "NSIS command invocation must pass $INSTDIR via environment variable, not inline: {line}"
             );
+            let expanded = line
+                .trim()
+                .replace("$$", "$")
+                .replace("$SYSDIR", r"C:\Windows\System32");
+            assert!(
+                expanded.len() < 900,
+                "NSIS command line must stay well under NSIS_MAX_STRLEN (1024), got {} bytes: {line}",
+                expanded.len()
+            );
         }
     }
 }

@@ -26,3 +26,7 @@
 * Changed Files の viewed 更新 → パネルの表示状態にかかわらず、現在の一覧に保存後の操作可否と Stale Reset 結果を反映する（非表示中も一覧と worktree の進捗を保持するため）。
 * PR 選択時の範囲差分 → 選択先の `WorktreeInfo` の merge-base と HEAD を使う（GitHub 上の head は未取得の場合があり、手元の履歴とずれるため）。
 * 選択先の worktree の merge-base または HEAD が空 → PR 選択時はスコープ種別を維持し、同じ worktree の再選択時だけ ref を保持する（別の worktree ではそのコミット一覧から ref を選ぶため）。
+
+## インストーラー・パッケージング
+
+* NSIS の `nsExec::ExecToStack` コマンド文字列 → `$SYSDIR` 等を展開した後も 1024 文字（`NSIS_MAX_STRLEN`）未満に収め、アーキテクチャテストで上限を検証する（標準 NSIS ビルドでは超過分がサイレントに切り詰められ、PowerShell が構文エラーになるため）。
