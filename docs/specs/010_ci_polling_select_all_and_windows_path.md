@@ -128,13 +128,13 @@
 ## 5. 受け入れ基準チェックリスト
 
 ### Core・Infra・設定
-- [ ] `[自動テスト]` `GithubSettings` の既定値（`enabled: true`, `poll_interval_minutes: 3`, `project_poll_intervals: {}`）、旧形式 JSON（`enabled` のみ）からの欠損補完、寛容デシリアライズ（負数や非整数の `poll_interval_minutes` / `project_poll_intervals` エントリでもパース失敗で `settings.jsonc` を初期化せず安全にクランプ／フォールバックすること）、`0..=60` クランプ、不正キー破棄・キー正規化（Windows の小文字ドライブ文字 `c:\work\nod\` が `C:/work/nod` に一致し、`\\?\` プレフィックス除去を含む）、`effective_poll_interval_minutes` の解決が単体テストで検証されている。
-- [ ] `[自動テスト]` `SettingsChanges` による `github` の部分更新（`enabled` のみ・`poll_interval_minutes` のみ・特定プロジェクトの上書きと `None` による削除）が他のプロジェクト設定を壊さないことが単体テストで検証されている。
-- [ ] `[自動テスト]` `SettingsRepo`（`settings.jsonc`）で、新規テンプレートに新設定のコメントが出力されること、および `github.project_poll_intervals` のプロジェクトキー削除時にコメント・未知キーを保ったまま対象キー（重複キー含む）だけが JSONC ファイルから消えることが検証されている。
+- [x] `[自動テスト]` `GithubSettings` の既定値（`enabled: true`, `poll_interval_minutes: 3`, `project_poll_intervals: {}`）、旧形式 JSON（`enabled` のみ）からの欠損補完、寛容デシリアライズ（負数や非整数の `poll_interval_minutes` / `project_poll_intervals` エントリでもパース失敗で `settings.jsonc` を初期化せず安全にクランプ／フォールバックすること）、`0..=60` クランプ、不正キー破棄・キー正規化（Windows の小文字ドライブ文字 `c:\work\nod\` が `C:/work/nod` に一致し、`\\?\` プレフィックス除去を含む）、`effective_poll_interval_minutes` の解決が単体テストで検証されている。
+- [x] `[自動テスト]` `SettingsChanges` による `github` の部分更新（`enabled` のみ・`poll_interval_minutes` のみ・特定プロジェクトの上書きと `None` による削除）が他のプロジェクト設定を壊さないことが単体テストで検証されている。
+- [x] `[自動テスト]` `SettingsRepo`（`settings.jsonc`）で、新規テンプレートに新設定のコメントが出力されること、および `github.project_poll_intervals` のプロジェクトキー削除時にコメント・未知キーを保ったまま対象キー（重複キー含む）だけが JSONC ファイルから消えることが検証されている。
 
 ### Presentation・アーキテクチャ・NSIS
-- [ ] `[自動テスト]` `architecture.rs` で `tauri.conf.json` の `bundle.windows.nsis.installerHooks` 指定と `src-tauri/nsis/hooks.nsh` の存在・`NSIS_HOOK_POSTINSTALL` / `NSIS_HOOK_POSTUNINSTALL` 定義・`"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"`・`DoNotExpandEnvironmentNames` 使用・`ReadRegStr` や `$INSTDIR` 直接展開の不使用、生 HTML シンク禁止、IPC 一致が検証されている。
-- [ ] `[自動テスト]` `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべてエラー・警告なしで通過する。
+- [x] `[自動テスト]` `architecture.rs` で `tauri.conf.json` の `bundle.windows.nsis.installerHooks` 指定と `src-tauri/nsis/hooks.nsh` の存在・`NSIS_HOOK_POSTINSTALL` / `NSIS_HOOK_POSTUNINSTALL` 定義・`"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"`・`DoNotExpandEnvironmentNames` 使用・`ReadRegStr` や `$INSTDIR` 直接展開の不使用、生 HTML シンク禁止、IPC 一致が検証されている。
+- [x] `[自動テスト]` `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` がすべてエラー・警告なしで通過する。
 
 ### 手動確認
 - [ ] `[手動確認]` GitHub PR で CI が Running（`pending`）のとき、Pull Requests パネルで設定した X 分ごとに自動更新され、成功または失敗になると自動ポーリングが止まる。60 分経過時も自動停止し、Refresh で再開できる。間隔を `0` にするか `github.enabled` をオフにすると自動ポーリングが止まる。

@@ -101,6 +101,14 @@
         </div>
         <button id="refresh-pull-requests" class="icon-button" type="button" aria-label="Refresh pull requests" title="Refresh pull requests" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
       </header>
+      <div id="pull-requests-polling" class="pr-polling">
+        <label class="pr-polling-control">
+          <span>CI poll (min)</span>
+          <input id="pull-requests-poll-interval" type="number" min="0" max="60" step="1" aria-label="Project CI polling interval in minutes (0 to disable)">
+        </label>
+        <button id="pull-requests-poll-default" type="button" hidden>Default</button>
+        <span id="pull-requests-poll-state" class="pr-polling-state" role="status"></span>
+      </div>
       <div id="pull-requests-status" role="status" hidden></div>
       <div id="pull-requests-list" aria-label="Open pull requests"></div>
     </section>
@@ -174,7 +182,13 @@
         <legend>Project path bar</legend>
         <div id="settings-project-bar"></div>
       </fieldset>
-      <label><input id="github-enabled" type="checkbox"> GitHub integration (gh CLI)</label>
+      <fieldset>
+        <legend>GitHub</legend>
+        <div id="settings-github">
+          <label><input id="github-enabled" type="checkbox"> GitHub integration (gh CLI)</label>
+          <label>CI polling interval (min, 0 = off) <input id="github-poll-interval" type="number" min="0" max="60" step="1" required></label>
+        </div>
+      </fieldset>
       <div class="toolbar settings-actions">
         <select id="settings-editor" aria-label="Settings editor">
           <option value="code">VS Code</option>

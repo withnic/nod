@@ -24,7 +24,7 @@ body {
   grid-template-rows: auto minmax(0, 1fr) auto;
 }
 button, select, input { font: inherit; color: inherit; }
-button, select, input:is([type="search"], [type="text"]) {
+button, select, input:is([type="search"], [type="text"], [type="number"]) {
   border: 1px solid var(--line);
   background: var(--raised);
   border-radius: 5px;
@@ -193,6 +193,19 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
   white-space: nowrap;
 }
 #pull-requests-status { margin: 0 8px 6px; overflow-wrap: anywhere; }
+.pr-polling {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pr-polling-control { display: flex; align-items: center; gap: 5px; }
+.pr-polling input[type="number"] { width: 4.5em; padding: 2px 6px; color: var(--text); }
+.pr-polling button { padding: 2px 7px; font-size: 12px; }
+.pr-polling-state { color: var(--muted); }
 .pr-row {
   margin-bottom: 4px;
   padding: 3px 5px;
@@ -273,7 +286,7 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .code-grid { display: grid; width: max-content; min-width: 100%; font: 12px/1.6 var(--mono); }
 .code-grid.unified { grid-template-columns: 7ch 7ch minmax(0, 1fr); }
 .code-grid.split { width: 100%; grid-template-columns: 7ch minmax(0, 1fr) 7ch minmax(0, 1fr); }
-.split-heading { grid-column: span 2; background: var(--surface); color: var(--muted); padding: 4px 8px; }
+.split-heading { grid-column: span 2; background: var(--surface); color: var(--muted); padding: 4px 8px; user-select: none; }
 .split :is(.code, .code-meta) { white-space: pre-wrap; overflow-wrap: anywhere; }
 .code-grid.file { grid-template-columns: 7ch minmax(0, 1fr); }
 .line-number { text-align: right; padding-inline: 8px; color: var(--muted); background: var(--surface); user-select: none; }
@@ -406,10 +419,11 @@ dialog::backdrop { background: #05080bb8; }
 #settings-form label { display: flex; align-items: center; gap: 6px; }
 #settings-form input[type="number"] { width: 5em; }
 #settings-panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.settings-panel-row, #settings-docks, #settings-project-bar, .settings-actions {
+.settings-panel-row, #settings-docks, #settings-project-bar, #settings-github, .settings-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
+#settings-github { gap: 12px; }
 #settings-status { margin: 0; min-height: 1.25em; }

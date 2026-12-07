@@ -63,9 +63,11 @@ Build Tools listed above before building.
 * Installer — `target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe`
 
 The app embeds its UI and runs with Git on `PATH` and WebView2 Runtime.
-The installer downloads WebView2 if needed. Launch Nod from the Start menu
-or double-click the standalone app to choose a repository. From a terminal,
-you can still pass a repository path or launch from inside a repository.
+The installer downloads WebView2 if needed, adds the install directory to your
+user `PATH` so `nod` is available in newly opened terminals, and removes it on
+uninstall. Launch Nod from the Start menu or double-click the standalone app to
+choose a repository. From a terminal, you can still pass a repository path or
+launch from inside a repository.
 
 ### Releases
 
@@ -169,6 +171,11 @@ A regular repo uses `<parent>/<repo>.pr-<number>`. Use **Update** on an imported
 PR to fast-forward its branch. A dirty or diverged worktree is left untouched.
 GitHub integration is enabled by default and can be turned off in Settings.
 
+While any PR has pending CI checks, nod automatically polls that project on
+an interval (default 3 minutes, configurable in Settings or per project in the
+**Pull Requests** panel, `0` to disable) and stops when checks finish or after
+1 hour (manual Refresh resets the 1-hour limit).
+
 The PR range starts at the worktree's merge-base with your local tracking ref
 for the default branch. The diff can differ from GitHub's when the PR targets
 another branch or your local tracking ref is stale.
@@ -247,6 +254,7 @@ Change the key binding in **Shortcuts** under **Send to terminal**.
 | `Alt+1` through `Alt+9` | Select one of the first nine worktrees. |
 | `Ctrl/Cmd+P` | Open file-name search. |
 | `Ctrl/Cmd+Shift+F` | Open file-content search. |
+| `Ctrl/Cmd+A` | Select the open file or diff body in the viewer (excludes line numbers, sidebar, and terminal). |
 | `Alt+←` / `Alt+→` | Go back / forward in file history. Change these keys in **Shortcuts**. |
 | `Ctrl/Cmd+Shift+L` | Paste the selected line location into the active terminal tab. |
 | `Enter` on the open file in **Changed Files** | Mark the file viewed. |

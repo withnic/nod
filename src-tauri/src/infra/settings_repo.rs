@@ -148,6 +148,14 @@ fn parse(text: &str) -> Option<Value> {
     parse_to_serde_value(text, &parse_options()).ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditScope {
+    Root,
+    Github,
+    ProjectPollIntervals,
+    Other,
+}
+
 fn edit(bytes: &[u8], settings: &AppSettings) -> Result<Option<String>, AppError> {
     let Some(text) = utf8_without_bom(bytes) else {
         return Ok(None);
@@ -162,7 +170,7 @@ fn edit(bytes: &[u8], settings: &AppSettings) -> Result<Option<String>, AppError
         unreachable!("AppSettings serializes as an object");
     };
     let object = root.object_value_or_set();
-    edit_object(&object, &old, new);
+    edit_object(&object, &old, new, EditScope::Root);
     for layout in properties_named(&object, "layout").filter_map(|prop| prop.object_value()) {
         for panels in properties_named(&layout, "panels").filter_map(|prop| prop.object_value()) {
             for legacy in properties_named(&panels, "project_files") {
@@ -173,7 +181,24 @@ fn edit(bytes: &[u8], settings: &AppSettings) -> Result<Option<String>, AppError
     Ok(Some(root.to_string()))
 }
 
-fn edit_object(object: &CstObject, old: &Map<String, Value>, new: Map<String, Value>) {
+fn edit_object(
+    object: &CstObject,
+    old: &Map<String, Value>,
+    new: Map<String, Value>,
+    scope: EditScope,
+) {
+    if scope == EditScope::ProjectPollIntervals {
+        for prop in object.properties() {
+            let remove = prop
+                .name()
+                .and_then(|name| name.decoded_value().ok())
+                .is_some_and(|key| !new.contains_key(&key));
+            if remove {
+                prop.remove();
+            }
+        }
+    }
+
     for (key, value) in new {
         let previous = old.get(&key);
         if previous == Some(&value) {
@@ -185,7 +210,14 @@ fn edit_object(object: &CstObject, old: &Map<String, Value>, new: Map<String, Va
         match (prop, previous, value) {
             (Some(prop), Some(Value::Object(old)), Value::Object(new)) => {
                 if let Some(child) = prop.value().and_then(|node| node.as_object()) {
-                    edit_object(&child, old, new);
+                    let next_scope = match (scope, key.as_str()) {
+                        (EditScope::Root, "github") => EditScope::Github,
+                        (EditScope::Github, "project_poll_intervals") => {
+                            EditScope::ProjectPollIntervals
+                        }
+                        _ => EditScope::Other,
+                    };
+                    edit_object(&child, old, new, next_scope);
                 }
             }
             (Some(prop), _, value) => prop.set_value(cst_value(value)),
@@ -259,6 +291,8 @@ fn render_template(settings: &AppSettings) -> Result<String, AppError> {
         let comment = line.trim_start().split_once(':').and_then(|(key, _)| match key {
             "\"layout\"" => Some("Panel placement: position is left, right, top or bottom; slot is 1 or 2."),
             "\"github\"" => Some("GitHub pull requests and CI status from the GitHub CLI (gh)."),
+            "\"poll_interval_minutes\"" => Some("Auto-polling interval in minutes while CI is pending (default 3, 0 to disable, max 60)."),
+            "\"project_poll_intervals\"" => Some("Per-project CI polling interval overrides in minutes (keyed by normalized root_dir)."),
             "\"shortcuts\"" => Some("Keyboard shortcuts: modifiers (Ctrl, Alt, Shift, Meta, Mod = Ctrl or Cmd) + KeyboardEvent.code."),
             "\"send_to_terminal\"" => Some("Shortcut for sending the selected line location to the terminal."),
             "\"send_template\"" => Some("Terminal paste format: {path} is required; {start}, {end}, {lines} and {at} are optional."),
@@ -359,6 +393,8 @@ mod tests {
             "// Keyboard shortcuts:",
             "// Panel placement:",
             "// GitHub pull requests",
+            "// Auto-polling interval",
+            "// Per-project CI polling",
             "// Shortcut for sending",
             "// Terminal paste format:",
         ] {
@@ -381,12 +417,18 @@ mod tests {
         let repo = SettingsRepo::with_base_dir(dir.path());
         // Start with all settings present, but use custom formatting, comments and extra keys.
         let defaults = serde_json::to_value(AppSettings::default()).unwrap();
+        let github = serde_json::to_string(&defaults["github"]).unwrap();
         let layout = serde_json::to_string(&defaults["layout"]).unwrap();
         let terminal = serde_json::to_string(&defaults["terminal"]).unwrap();
-        let original = SETTINGS.replace(
-            "  \"version\": 1,",
-            &format!("  \"version\": 1,\n  \"layout\": {layout},\n  \"terminal\": {terminal},"),
-        );
+        let original = SETTINGS
+            .replace(
+                "  \"github\": {\"enabled\": true},",
+                &format!("  \"github\": {github},"),
+            )
+            .replace(
+                "  \"version\": 1,",
+                &format!("  \"version\": 1,\n  \"layout\": {layout},\n  \"terminal\": {terminal},"),
+            );
         fs::write(&repo.file, &original).unwrap();
         let mut settings = repo.load().unwrap();
         assert_eq!(settings, AppSettings::default());
@@ -402,7 +444,7 @@ mod tests {
         repo.save(&settings).unwrap();
         let updated = fs::read_to_string(&repo.file).unwrap();
         assert!(updated.contains("    \"custom\": [1, 2,],\n    \"forward\": \"Alt+ArrowRight\","));
-        assert!(updated.contains("  \"github\": {\"enabled\": true},\n  \"layout\": {"));
+        assert!(updated.contains(&format!("  \"github\": {github},\n  \"layout\": {{")));
         assert!(
             updated.contains("  \"terminal\": {\n    \"send_template\": \"{path}:{lines}{at} \",")
         );
@@ -525,5 +567,63 @@ mod tests {
         assert!(fs::read_to_string(&store.file)
             .unwrap()
             .starts_with("// nod settings."));
+    }
+
+    #[test]
+    fn deleting_project_poll_interval_removes_duplicate_keys_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsRepo::with_base_dir(dir.path()));
+        let service = SettingsService::new(store.clone());
+        fs::write(
+            &store.file,
+            r#"// Keep top comment
+{
+  "version": 1,
+  "github": {
+    // Keep github comment
+    "enabled": true,
+    "poll_interval_minutes": 4,
+    "unknown_github_key": "keep",
+    "project_poll_intervals": {
+      "/srv/alpha": 1,
+      // Keep interval comment
+      "/srv/beta": 10,
+      "/srv/alpha": 5
+    }
+  },
+  "unknown_top": 99
+}
+"#,
+        )
+        .unwrap();
+
+        let changes: nod_core::features::settings::model::SettingsChanges =
+            serde_json::from_value(json!({
+                "github": {
+                    "project_poll_intervals": {
+                        "/srv/alpha": null
+                    }
+                }
+            }))
+            .unwrap();
+        let updated = service.update(changes).unwrap();
+        assert_eq!(
+            updated.github.project_poll_intervals,
+            std::collections::BTreeMap::from([("/srv/beta".into(), 10)])
+        );
+
+        let saved = fs::read_to_string(&store.file).unwrap();
+        assert!(saved.contains("// Keep top comment"));
+        assert!(saved.contains("// Keep github comment"));
+        assert!(saved.contains("// Keep interval comment"));
+        assert!(!saved.contains("/srv/alpha"));
+        let doc = parse(&saved).unwrap();
+        assert_eq!(doc["github"]["unknown_github_key"], "keep");
+        assert_eq!(doc["unknown_top"], 99);
+        assert_eq!(
+            doc["github"]["project_poll_intervals"],
+            json!({"/srv/beta": 10})
+        );
+        assert_eq!(service.load().unwrap(), updated);
     }
 }

@@ -411,3 +411,44 @@ fn frontend_uses_no_raw_html_sinks() {
         }
     }
 }
+
+#[test]
+fn windows_nsis_hooks_safely_manage_user_path() {
+    let conf = read_json(&tauri_dir().join("tauri.conf.json"));
+    let hooks_rel = conf["bundle"]["windows"]["nsis"]["installerHooks"]
+        .as_str()
+        .expect("bundle.windows.nsis.installerHooks must be configured");
+    assert_eq!(hooks_rel, "nsis/hooks.nsh");
+
+    let hooks_path = tauri_dir().join(hooks_rel);
+    let hooks = read(&hooks_path);
+    for required in [
+        "!macro NSIS_HOOK_POSTINSTALL",
+        "!macro NSIS_HOOK_POSTUNINSTALL",
+        r#""$SYSDIR\WindowsPowerShell\v1.0\powershell.exe""#,
+        "DoNotExpandEnvironmentNames",
+        "ExpandString",
+        "WM_SETTINGCHANGE",
+        "SetEnvironmentVariableW",
+        "NOD_INSTALL_DIR",
+    ] {
+        assert!(
+            hooks.contains(required),
+            "{} must contain {required}",
+            hooks_path.display()
+        );
+    }
+    assert!(
+        !hooks.contains("ReadRegStr"),
+        "{} must not use ReadRegStr (1024-byte truncation risk)",
+        hooks_path.display()
+    );
+    for line in hooks.lines() {
+        if line.contains("powershell.exe") || line.contains("nsExec") {
+            assert!(
+                !line.contains("$INSTDIR"),
+                "NSIS command invocation must pass $INSTDIR via environment variable, not inline: {line}"
+            );
+        }
+    }
+}

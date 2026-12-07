@@ -3,6 +3,8 @@
 const $ = id => document.getElementById(id);
 const invoke = window.__TAURI__?.core.invoke;
 const defaultSendTemplate = "{path}:{lines}{at} ";
+const CI_POLL_MAX_DURATION_MS = 3_600_000;
+const DEFAULT_CI_POLL_MINUTES = 3;
 const state = {
   projects: [],
   project: null,
@@ -33,6 +35,9 @@ const state = {
   savingViewed: false,
   viewedWrite: Promise.resolve(),
   githubEnabled: false,
+  githubPollInterval: DEFAULT_CI_POLL_MINUTES,
+  githubProjectPollIntervals: {},
+  savingProjectPoll: false,
   pullRequests: new Map(),
   pullRequestRange: null,
   worktreeNavigation: 0,
@@ -150,16 +155,141 @@ const ciStates = {
   pending: { icon: "◷", label: "CI running" },
 };
 
+function normalizeProjectKey(raw) {
+  if (typeof raw !== "string") return "";
+  let s = raw.replaceAll("\\", "/");
+  if (s.startsWith("//?/")) s = s.slice(4);
+  if (/^[a-z]:/.test(s)) s = s[0].toUpperCase() + s.slice(1);
+  while (s.length > 1 && s.endsWith("/") && !/^[A-Za-z]:\/$/.test(s)) {
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+function projectPollOverride(project) {
+  const key = normalizeProjectKey(project?.repo?.root_dir);
+  if (!key) return null;
+  const overrides = state.githubProjectPollIntervals;
+  if (overrides && Object.hasOwn(overrides, key) && Number.isInteger(overrides[key])) {
+    return overrides[key];
+  }
+  return null;
+}
+
+function effectivePollInterval(project) {
+  return projectPollOverride(project) ?? state.githubPollInterval;
+}
+
 function pullRequestState(projectId) {
   if (!state.pullRequests.has(projectId)) {
-    state.pullRequests.set(projectId, { byWorktree: new Map(), operations: new Map() });
+    state.pullRequests.set(projectId, {
+      byWorktree: new Map(),
+      operations: new Map(),
+      pollTimer: null,
+      pollStartedAt: null,
+      pollExpired: false,
+    });
   }
   return state.pullRequests.get(projectId);
 }
 
-function refreshPullRequests(projectId = state.project?.id) {
+function clearPollTimer(cache) {
+  if (cache?.pollTimer != null) {
+    clearTimeout(cache.pollTimer);
+    cache.pollTimer = null;
+  }
+}
+
+function stopPullRequestPolling(projectId, { expired = false } = {}) {
+  const cache = state.pullRequests.get(projectId);
+  if (!cache) return;
+  clearPollTimer(cache);
+  cache.pollStartedAt = expired ? cache.pollStartedAt : null;
+  cache.pollExpired = expired;
+}
+
+function stopAllPullRequestPolling() {
+  for (const projectId of state.pullRequests.keys()) {
+    stopPullRequestPolling(projectId);
+  }
+}
+
+function pruneRemovedProjectPolling() {
+  const active = new Set(state.projects.map(project => project.id));
+  for (const projectId of state.pullRequests.keys()) {
+    if (!active.has(projectId)) {
+      stopPullRequestPolling(projectId);
+      state.pullRequests.delete(projectId);
+    }
+  }
+}
+
+function schedulePullRequestPolling(projectId, { isError = false } = {}) {
+  const cache = state.pullRequests.get(projectId);
+  const project = state.projects.find(item => item.id === projectId);
+  if (!cache || !project) {
+    stopPullRequestPolling(projectId);
+    return;
+  }
+  const intervalMinutes = effectivePollInterval(project);
+  if (!state.githubEnabled || intervalMinutes <= 0) {
+    stopPullRequestPolling(projectId);
+    return;
+  }
+  if (isError) {
+    if (cache.pollStartedAt == null || cache.pollExpired) return;
+  } else {
+    const hasPending = cache.response?.status === "ok"
+      && cache.response.items.some(pr => pr.ci_state === "pending");
+    if (!hasPending) {
+      stopPullRequestPolling(projectId);
+      return;
+    }
+    if (cache.pollExpired) {
+      clearPollTimer(cache);
+      return;
+    }
+    if (cache.pollStartedAt == null) cache.pollStartedAt = Date.now();
+  }
+  const remaining = CI_POLL_MAX_DURATION_MS - (Date.now() - cache.pollStartedAt);
+  if (remaining <= 0) {
+    stopPullRequestPolling(projectId, { expired: true });
+    return;
+  }
+  clearPollTimer(cache);
+  const delay = Math.min(intervalMinutes * 60_000, remaining);
+  cache.pollTimer = setTimeout(() => {
+    cache.pollTimer = null;
+    const currentProject = state.projects.find(item => item.id === projectId);
+    if (!state.githubEnabled || !currentProject || effectivePollInterval(currentProject) <= 0) {
+      stopPullRequestPolling(projectId);
+      if (state.project?.id === projectId) renderPullRequests();
+      return;
+    }
+    if (cache.pollStartedAt != null && Date.now() - cache.pollStartedAt >= CI_POLL_MAX_DURATION_MS) {
+      stopPullRequestPolling(projectId, { expired: true });
+      if (state.project?.id === projectId) renderPullRequests();
+      return;
+    }
+    void refreshPullRequests(projectId, { fromPoll: true });
+  }, delay);
+}
+
+function rescheduleAllPullRequests() {
+  pruneRemovedProjectPolling();
+  for (const project of state.projects) {
+    schedulePullRequestPolling(project.id);
+  }
+}
+
+function refreshPullRequests(projectId = state.project?.id, { fromPoll = false } = {}) {
   if (!invoke || !state.githubEnabled || !projectId) return;
   const cache = pullRequestState(projectId);
+  if (!fromPoll) {
+    clearPollTimer(cache);
+    cache.pollStartedAt = null;
+    cache.pollExpired = false;
+  }
   if (cache.pending) return cache.pending;
   cache.listError = "";
   cache.pending = invoke("list_pull_requests", { projectId }).then(response => {
@@ -171,8 +301,10 @@ function refreshPullRequests(projectId = state.project?.id) {
       }
     }
     if (state.githubEnabled) renderWorktrees();
+    schedulePullRequestPolling(projectId);
   }).catch(error => {
     cache.listError = `Could not refresh pull requests. ${errorMessage(error)}`;
+    schedulePullRequestPolling(projectId, { isError: true });
   }).finally(() => {
     cache.pending = null;
     if (state.project?.id === projectId) renderPullRequests();
@@ -248,6 +380,32 @@ function renderPullRequests() {
   const refresh = $("refresh-pull-requests");
   refresh.disabled = !state.githubEnabled || !project;
   refresh.setAttribute("aria-disabled", String(Boolean(cache?.pending)));
+  const pollingBar = $("pull-requests-polling");
+  const pollInput = $("pull-requests-poll-interval");
+  const pollDefault = $("pull-requests-poll-default");
+  const pollState = $("pull-requests-poll-state");
+  if (!state.githubEnabled || !project) {
+    pollingBar.hidden = true;
+  } else {
+    pollingBar.hidden = false;
+    const override = projectPollOverride(project);
+    const effective = override ?? state.githubPollInterval;
+    pollInput.placeholder = String(state.githubPollInterval);
+    if (document.activeElement !== pollInput) {
+      pollInput.value = override !== null ? String(override) : "";
+    }
+    pollInput.disabled = state.savingProjectPoll;
+    pollDefault.hidden = override === null;
+    pollDefault.disabled = state.savingProjectPoll;
+    pollDefault.title = `Use default (${state.githubPollInterval}m)`;
+    pollState.textContent = cache?.pollExpired
+      ? "Polling stopped (1h limit)"
+      : cache?.pollTimer != null
+        ? `Polling every ${effective}m`
+        : effective === 0
+          ? "Auto-poll off"
+          : "";
+  }
   list.setAttribute("aria-busy", String(Boolean(cache?.pending)));
   const unavailable = githubUnavailable[cache?.response?.status];
   const activity = $("activity-pull-requests");
@@ -465,6 +623,7 @@ async function refreshRepository(reload = false, preferredProjectId = null,
     const workspace = await readAfterViewedWrite(() => invoke("get_workspace_context"));
     if (request !== state.repoRequest) return false;
     state.projects = workspace.projects;
+    pruneRemovedProjectPolling();
     const project = state.projects.find(item => item.id === (preferredProjectId ?? state.project?.id))
       ?? state.projects.find(item => item.id === workspace.active_project_id)
       ?? state.projects[0];
@@ -2391,7 +2550,7 @@ function setupLayout(updateShortcuts) {
   };
   const defaults = {
     version: 1,
-    github: { enabled: true },
+    github: { enabled: true, poll_interval_minutes: DEFAULT_CI_POLL_MINUTES, project_poll_intervals: {} },
     shortcuts: shortcutDefaults,
     terminal: { send_template: defaultSendTemplate },
     layout: {
@@ -2439,6 +2598,8 @@ function setupLayout(updateShortcuts) {
     settings = value;
     syncShortcuts(value);
     state.githubEnabled = githubEnabled;
+    state.githubPollInterval = value.github.poll_interval_minutes ?? DEFAULT_CI_POLL_MINUTES;
+    state.githubProjectPollIntervals = value.github.project_poll_intervals ?? {};
     activeSlots = new Map();
     for (const { name } of panels) {
       if (name === "pull_requests" && !state.githubEnabled) continue;
@@ -2452,6 +2613,8 @@ function setupLayout(updateShortcuts) {
     $("project-bar").hidden = bar.position === "hidden";
     for (const side of sides) setDockSize(side, settings.layout.docks[side].size);
     renderLayout();
+    if (state.githubEnabled) rescheduleAllPullRequests();
+    else stopAllPullRequestPolling();
     renderPullRequests();
     if (wasEnabled !== state.githubEnabled) {
       renderWorktrees();
@@ -2596,6 +2759,7 @@ function setupLayout(updateShortcuts) {
     field("bar-position").value = project_bar.position;
     field("bar-size").value = project_bar.size;
     $("github-enabled").checked = settings.github.enabled;
+    $("github-poll-interval").value = settings.github.poll_interval_minutes ?? DEFAULT_CI_POLL_MINUTES;
   }
 
   function syncShortcuts(value) {
@@ -2618,6 +2782,20 @@ function setupLayout(updateShortcuts) {
     syncShortcuts(await invoke("save_app_settings", {
       changes: { shortcuts: changes },
     }));
+  }
+
+  async function saveGithub(changes) {
+    const saved = await invoke("save_app_settings", {
+      changes: { github: changes },
+    });
+    settings = saved;
+    recoveryBackup = saved.recovery_backup;
+    state.githubPollInterval = saved.github.poll_interval_minutes ?? DEFAULT_CI_POLL_MINUTES;
+    state.githubProjectPollIntervals = saved.github.project_poll_intervals ?? {};
+    if (state.githubEnabled) rescheduleAllPullRequests();
+    else stopAllPullRequestPolling();
+    renderPullRequests();
+    return saved;
   }
 
   async function runSettings(action) {
@@ -2667,7 +2845,13 @@ function setupLayout(updateShortcuts) {
         visible: field(name + "-visible").checked,
       }])),
     };
-    const github = { enabled: $("github-enabled").checked };
+    const pollMinutes = Number.isFinite($("github-poll-interval").valueAsNumber)
+      ? Math.min(60, Math.max(0, Math.round($("github-poll-interval").valueAsNumber)))
+      : DEFAULT_CI_POLL_MINUTES;
+    const github = {
+      enabled: $("github-enabled").checked,
+      poll_interval_minutes: pollMinutes,
+    };
     void runSettings(async () => {
       const previousBackup = recoveryBackup;
       applySettings(await invoke("save_app_settings", { changes: { github, layout } }));
@@ -2681,7 +2865,7 @@ function setupLayout(updateShortcuts) {
     applySettings(await invoke("get_app_settings"));
     await migrateHistoryShortcuts(saveShortcuts);
   }).finally(() => { open.disabled = false; });
-  return { ready, loadShortcuts, saveShortcuts, showTerminal: () => togglePanel("terminal") };
+  return { ready, loadShortcuts, saveShortcuts, saveGithub, showTerminal: () => togglePanel("terminal") };
 }
 
 function setup() {
@@ -2702,6 +2886,41 @@ function setup() {
     void refreshRepository(true);
   });
   $("refresh-pull-requests").addEventListener("click", () => refreshPullRequests());
+  async function updateProjectPollInterval(valueOrNull) {
+    const project = state.project;
+    if (!state.githubEnabled || !project || state.savingProjectPoll) return;
+    const key = normalizeProjectKey(project.repo.root_dir);
+    if (!key) return;
+    state.savingProjectPoll = true;
+    renderPullRequests();
+    try {
+      await layout.saveGithub({ project_poll_intervals: { [key]: valueOrNull } });
+    } catch (error) {
+      reportPullRequestError(project.id, errorMessage(error));
+    } finally {
+      state.savingProjectPoll = false;
+      renderPullRequests();
+    }
+  }
+  $("pull-requests-poll-interval").addEventListener("change", event => {
+    const raw = event.target.value.trim();
+    if (raw === "") {
+      void updateProjectPollInterval(null);
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      renderPullRequests();
+      return;
+    }
+    const clamped = Math.min(60, Math.max(0, Math.round(parsed)));
+    event.target.value = String(clamped);
+    void updateProjectPollInterval(clamped);
+  });
+  $("pull-requests-poll-default").addEventListener("click", () => {
+    void updateProjectPollInterval(null);
+  });
+  window.addEventListener("beforeunload", stopAllPullRequestPolling);
   $("refresh-changes").addEventListener("click", refreshChangedFiles);
   $("refresh-project-tree").addEventListener("click", async () => {
     const projectId = state.project?.id;
@@ -2750,6 +2969,28 @@ function setup() {
   window.addEventListener("keydown", event => {
     if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open) return;
     if (shortcuts.handle(event)) return;
+    const mac = /Mac/.test(navigator.platform);
+    if (!event.isComposing && !document.querySelector("dialog[open]")
+      && ((!mac && event.ctrlKey && !event.metaKey) || (mac && event.metaKey && !event.ctrlKey))
+      && !event.altKey && !event.shiftKey && event.code === "KeyA") {
+      const isExcluded = node => Boolean(
+        node?.closest?.("input, textarea, select, [contenteditable], #panel-terminal"),
+      );
+      if (!isExcluded(event.target) && !isExcluded(document.activeElement)) {
+        const target = $("viewer-content").querySelector(".code-grid, .markdown-preview");
+        if (target) {
+          event.preventDefault();
+          const selection = window.getSelection();
+          if (selection) {
+            const range = document.createRange();
+            range.selectNodeContents(target);
+            selection.removeAllRanges();
+            selection.addRange(range);
+          }
+          return;
+        }
+      }
+    }
     const key = event.key.toLowerCase();
     const command = (event.ctrlKey || event.metaKey) && !event.altKey;
     if (command && ((!event.shiftKey && key === "p") || (event.shiftKey && key === "f"))) {

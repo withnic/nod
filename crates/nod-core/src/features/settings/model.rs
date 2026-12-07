@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -25,8 +27,15 @@ impl Default for AppSettings {
 #[derive(Debug, Deserialize)]
 pub struct SettingsChanges {
     pub layout: Option<LayoutSettings>,
-    pub github: Option<GithubSettings>,
+    pub github: Option<GithubChanges>,
     pub shortcuts: Option<ShortcutChanges>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GithubChanges {
+    pub enabled: Option<bool>,
+    pub poll_interval_minutes: Option<u32>,
+    pub project_poll_intervals: Option<BTreeMap<String, Option<u32>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,7 +48,37 @@ pub struct ShortcutChanges {
 impl SettingsChanges {
     pub(super) fn apply(self, mut settings: AppSettings) -> AppSettings {
         settings.layout = self.layout.unwrap_or(settings.layout);
-        settings.github = self.github.unwrap_or(settings.github);
+        if let Some(github) = self.github {
+            if let Some(enabled) = github.enabled {
+                settings.github.enabled = enabled;
+            }
+            if let Some(minutes) = github.poll_interval_minutes {
+                settings.github.poll_interval_minutes = minutes.min(MAX_POLL_INTERVAL_MINUTES);
+            }
+            if let Some(overrides) = github.project_poll_intervals {
+                let mut intervals = BTreeMap::new();
+                for (raw_key, minutes) in
+                    std::mem::take(&mut settings.github.project_poll_intervals)
+                {
+                    if let Some(key) = normalize_project_key(&raw_key) {
+                        intervals.insert(key, minutes.min(MAX_POLL_INTERVAL_MINUTES));
+                    }
+                }
+                for (raw_key, change) in overrides {
+                    if let Some(key) = normalize_project_key(&raw_key) {
+                        match change {
+                            Some(minutes) => {
+                                intervals.insert(key, minutes.min(MAX_POLL_INTERVAL_MINUTES));
+                            }
+                            None => {
+                                intervals.remove(&key);
+                            }
+                        }
+                    }
+                }
+                settings.github.project_poll_intervals = intervals;
+            }
+        }
         if let Some(shortcuts) = self.shortcuts {
             settings.shortcuts.back = shortcuts.back.unwrap_or(settings.shortcuts.back);
             settings.shortcuts.forward = shortcuts.forward.unwrap_or(settings.shortcuts.forward);
@@ -57,7 +96,6 @@ impl<'de> Deserialize<'de> for AppSettings {
         struct Document {
             version: u32,
             layout: LayoutSettings,
-            github: GithubSettings,
         }
 
         // Fill missing nested fields with the defaults for their specific dock or panel.
@@ -94,6 +132,7 @@ impl<'de> Deserialize<'de> for AppSettings {
         }
         let shortcuts = input.remove("shortcuts").unwrap_or_default();
         let terminal = input.remove("terminal").unwrap_or_default();
+        let github = input.remove("github").unwrap_or_default();
         let defaults = ShortcutSettings::default();
         let binding = |name, default| match shortcuts.get(name) {
             Some(Value::String(value)) => value.clone(),
@@ -104,7 +143,7 @@ impl<'de> Deserialize<'de> for AppSettings {
         Ok(Self {
             version: doc.version,
             layout: doc.layout,
-            github: doc.github,
+            github: parse_github_settings(github),
             terminal: TerminalSettings {
                 send_template: terminal
                     .get("send_template")
@@ -175,15 +214,125 @@ fn valid_shortcut(value: &str) -> bool {
     parts.all(|part| modifier(part).is_some_and(|index| !std::mem::replace(&mut seen[index], true)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+const DEFAULT_POLL_INTERVAL_MINUTES: u32 = 3;
+const MAX_POLL_INTERVAL_MINUTES: u32 = 60;
+const MAX_PROJECT_KEY_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GithubSettings {
     pub enabled: bool,
+    pub poll_interval_minutes: u32,
+    pub project_poll_intervals: BTreeMap<String, u32>,
 }
 
 impl Default for GithubSettings {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            poll_interval_minutes: DEFAULT_POLL_INTERVAL_MINUTES,
+            project_poll_intervals: BTreeMap::new(),
+        }
     }
+}
+
+impl GithubSettings {
+    pub fn effective_poll_interval_minutes(&self, root_dir: &str) -> u32 {
+        let default_minutes = self.poll_interval_minutes.min(MAX_POLL_INTERVAL_MINUTES);
+        let Some(normalized) = normalize_project_key(root_dir) else {
+            return default_minutes;
+        };
+        if let Some(&minutes) = self.project_poll_intervals.get(&normalized) {
+            return minutes.min(MAX_POLL_INTERVAL_MINUTES);
+        }
+        self.project_poll_intervals
+            .iter()
+            .find(|(key, _)| normalize_project_key(key).as_deref() == Some(normalized.as_str()))
+            .map_or(default_minutes, |(_, &minutes)| {
+                minutes.min(MAX_POLL_INTERVAL_MINUTES)
+            })
+    }
+}
+
+impl<'de> Deserialize<'de> for GithubSettings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(parse_github_settings(value))
+    }
+}
+
+fn parse_poll_interval(value: &Value) -> Option<u32> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    if let Some(v) = number.as_i64() {
+        Some(v.clamp(0, MAX_POLL_INTERVAL_MINUTES as i64) as u32)
+    } else {
+        number
+            .as_u64()
+            .map(|v| v.min(MAX_POLL_INTERVAL_MINUTES as u64) as u32)
+    }
+}
+
+fn parse_github_settings(value: Value) -> GithubSettings {
+    let defaults = GithubSettings::default();
+    let Value::Object(obj) = value else {
+        return defaults;
+    };
+    let enabled = obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(defaults.enabled);
+    let poll_interval_minutes = obj
+        .get("poll_interval_minutes")
+        .and_then(parse_poll_interval)
+        .unwrap_or(defaults.poll_interval_minutes);
+    let mut project_poll_intervals = BTreeMap::new();
+    if let Some(Value::Object(entries)) = obj.get("project_poll_intervals") {
+        for (raw_key, raw_value) in entries {
+            if let (Some(key), Some(minutes)) = (
+                normalize_project_key(raw_key),
+                parse_poll_interval(raw_value),
+            ) {
+                project_poll_intervals.insert(key, minutes);
+            }
+        }
+    }
+    GithubSettings {
+        enabled,
+        poll_interval_minutes,
+        project_poll_intervals,
+    }
+}
+
+fn normalize_project_key(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_PROJECT_KEY_BYTES || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut s = raw.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
+        let mut upper = s[..1].to_ascii_uppercase();
+        upper.push_str(&s[1..]);
+        s = upper;
+    }
+    while s.len() > 1 && s.ends_with('/') && !is_drive_root(&s) {
+        s.pop();
+    }
+    if s.is_empty() || s.len() > MAX_PROJECT_KEY_BYTES {
+        return None;
+    }
+    Some(s)
+}
+
+fn is_drive_root(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +483,18 @@ impl AppSettings {
                 *binding = default;
             }
         }
+
+        self.github.poll_interval_minutes = self
+            .github
+            .poll_interval_minutes
+            .min(MAX_POLL_INTERVAL_MINUTES);
+        let mut normalized_intervals = BTreeMap::new();
+        for (raw_key, minutes) in std::mem::take(&mut self.github.project_poll_intervals) {
+            if let Some(key) = normalize_project_key(&raw_key) {
+                normalized_intervals.insert(key, minutes.min(MAX_POLL_INTERVAL_MINUTES));
+            }
+        }
+        self.github.project_poll_intervals = normalized_intervals;
 
         let layout = &mut self.layout;
         for dock in [&mut layout.docks.left, &mut layout.docks.right] {
@@ -633,5 +794,174 @@ mod tests {
             [true, false, true, false]
         );
         assert_eq!(normalized.clone().sanitized(), normalized);
+    }
+
+    #[test]
+    fn github_polling_defaults_and_lenient_deserialize() {
+        let defaults = GithubSettings::default();
+        assert!(defaults.enabled);
+        assert_eq!(defaults.poll_interval_minutes, 3);
+        assert!(defaults.project_poll_intervals.is_empty());
+
+        let old: AppSettings = serde_json::from_str(r#"{"github":{"enabled":false}}"#).unwrap();
+        assert!(!old.github.enabled);
+        assert_eq!(old.github.poll_interval_minutes, 3);
+        assert!(old.github.project_poll_intervals.is_empty());
+
+        let lenient: AppSettings = serde_json::from_str(
+            r#"{
+                "github": {
+                    "enabled": "yes",
+                    "poll_interval_minutes": -5,
+                    "project_poll_intervals": {
+                        "c:\\work\\nod\\": 12,
+                        "\\\\?\\d:\\repo\\": 999,
+                        "/tmp/neg": -3,
+                        "/tmp/bad": "fast",
+                        "/tmp/float": 2.5,
+                        "": 5,
+                        "bad\nkey": 5
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(lenient.github.enabled);
+        assert_eq!(lenient.github.poll_interval_minutes, 0);
+        assert_eq!(
+            lenient.github.project_poll_intervals,
+            BTreeMap::from([
+                ("C:/work/nod".into(), 12),
+                ("D:/repo".into(), 60),
+                ("/tmp/neg".into(), 0),
+            ])
+        );
+
+        let fallback_default: AppSettings = serde_json::from_str(
+            r#"{"github":{"poll_interval_minutes":"bad","project_poll_intervals":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(fallback_default.github.poll_interval_minutes, 3);
+        assert!(fallback_default.github.project_poll_intervals.is_empty());
+
+        let huge_or_float: AppSettings =
+            serde_json::from_str(r#"{"github":{"poll_interval_minutes":1.5}}"#).unwrap();
+        assert_eq!(huge_or_float.github.poll_interval_minutes, 3);
+
+        let huge: AppSettings =
+            serde_json::from_str(r#"{"github":{"poll_interval_minutes":9999999999999999999}}"#)
+                .unwrap();
+        assert_eq!(huge.github.poll_interval_minutes, 60);
+
+        let non_object: AppSettings = serde_json::from_str(r#"{"github":null}"#).unwrap();
+        assert_eq!(non_object.github, GithubSettings::default());
+    }
+
+    #[test]
+    fn github_key_normalization_sanitization_and_effective_interval() {
+        let mut settings = AppSettings::default();
+        settings.github.poll_interval_minutes = 120;
+        settings
+            .github
+            .project_poll_intervals
+            .insert(r"c:\work\nod\".into(), 90);
+        settings
+            .github
+            .project_poll_intervals
+            .insert(r"\\?\e:\root\".into(), 0);
+        settings
+            .github
+            .project_poll_intervals
+            .insert("/".into(), 10);
+        settings
+            .github
+            .project_poll_intervals
+            .insert(r"c:\".into(), 15);
+        settings
+            .github
+            .project_poll_intervals
+            .insert(String::new(), 5);
+        settings
+            .github
+            .project_poll_intervals
+            .insert("a".repeat(1025), 5);
+        settings
+            .github
+            .project_poll_intervals
+            .insert("bad\0key".into(), 5);
+
+        let sanitized = settings.sanitized();
+        assert_eq!(sanitized.github.poll_interval_minutes, 60);
+        assert_eq!(
+            sanitized.github.project_poll_intervals,
+            BTreeMap::from([
+                ("/".into(), 10),
+                ("C:/".into(), 15),
+                ("C:/work/nod".into(), 60),
+                ("E:/root".into(), 0),
+            ])
+        );
+        assert_eq!(
+            sanitized
+                .github
+                .effective_poll_interval_minutes(r"\\?\c:\work\nod\"),
+            60
+        );
+        assert_eq!(
+            sanitized
+                .github
+                .effective_poll_interval_minutes(r"\\?\e:\root"),
+            0
+        );
+        assert_eq!(sanitized.github.effective_poll_interval_minutes("C:/"), 15);
+        assert_eq!(
+            sanitized
+                .github
+                .effective_poll_interval_minutes("/other/repo"),
+            60
+        );
+    }
+
+    #[test]
+    fn github_changes_apply_partial_updates_without_clobbering_other_projects() {
+        let mut initial = AppSettings::default();
+        initial
+            .github
+            .project_poll_intervals
+            .insert("C:/work/alpha".into(), 5);
+        initial
+            .github
+            .project_poll_intervals
+            .insert("/srv/beta".into(), 10);
+
+        let toggle_only: SettingsChanges =
+            serde_json::from_str(r#"{"github":{"enabled":false}}"#).unwrap();
+        let after_toggle = toggle_only.apply(initial.clone()).sanitized();
+        assert!(!after_toggle.github.enabled);
+        assert_eq!(after_toggle.github.poll_interval_minutes, 3);
+        assert_eq!(
+            after_toggle.github.project_poll_intervals,
+            initial.github.project_poll_intervals
+        );
+
+        let poll_only: SettingsChanges =
+            serde_json::from_str(r#"{"github":{"poll_interval_minutes":7}}"#).unwrap();
+        let after_poll = poll_only.apply(after_toggle).sanitized();
+        assert!(!after_poll.github.enabled);
+        assert_eq!(after_poll.github.poll_interval_minutes, 7);
+        assert_eq!(
+            after_poll.github.project_poll_intervals,
+            initial.github.project_poll_intervals
+        );
+
+        let project_update: SettingsChanges = serde_json::from_str(
+            r#"{"github":{"project_poll_intervals":{"\\\\?\\c:\\work\\alpha\\":null,"/srv/gamma/":15,"":9}}}"#,
+        )
+        .unwrap();
+        let after_project = project_update.apply(after_poll).sanitized();
+        assert_eq!(
+            after_project.github.project_poll_intervals,
+            BTreeMap::from([("/srv/beta".into(), 10), ("/srv/gamma".into(), 15)])
+        );
     }
 }
