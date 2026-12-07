@@ -375,8 +375,10 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 .terminal-tab-close { min-width: 30px; font-size: 16px; line-height: 1; }
 .terminal-body { min-height: 0; padding: 4px 8px; background: var(--canvas); }
 .terminal-body:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
-#terminal-content, .terminal-output, .terminal-output > .xterm { height: 100%; }
-.terminal-output { overflow: hidden; }
+#terminal-content { position: relative; height: 100%; }
+.terminal-output { position: absolute; inset: 0; overflow: hidden; }
+.terminal-output.is-inactive { visibility: hidden; pointer-events: none; }
+.terminal-output > .xterm { height: 100%; }
 #terminal-rename { width: min(360px, calc(100% - 40px)); }
 #terminal-rename-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
 #terminal-rename-form h2 { width: 100%; }

@@ -1957,12 +1957,20 @@ function setupTerminalPane() {
   let nextTab = 0;
   let sentMessageTimer;
 
+  const isWindows = /Win/.test(navigator.platform) || /Windows/.test(navigator.userAgent);
+
+  function setTabVisibility(tab, isActive) {
+    tab.output.classList.toggle("is-inactive", !isActive);
+    tab.output.inert = !isActive;
+    tab.output.setAttribute("aria-hidden", String(!isActive));
+  }
+
   function updateControls(focus = false) {
     newTab.disabled = !invoke || !state.worktree;
     body.style.backgroundColor = active?.background ?? "";
     for (const tab of tabs) {
       tab.select.setAttribute("aria-pressed", String(tab === active));
-      tab.output.hidden = tab !== active;
+      setTabVisibility(tab, tab === active);
       tab.close.disabled = tab.phase === "closing";
     }
     const message = active?.message || (!active
@@ -1979,7 +1987,10 @@ function setupTerminalPane() {
   function selectTab(tab) {
     active = tab;
     updateControls(true);
-    if (tab) void resizeTab(tab);
+    if (tab) {
+      void resizeTab(tab);
+      if (!pane.hidden) tab.term.refresh(0, tab.term.rows - 1);
+    }
   }
 
   function setTitle(tab, title) {
@@ -2087,6 +2098,7 @@ function setupTerminalPane() {
       cursorBlink: true,
       scrollback: 3000,
       theme: { foreground: "#e5ebf4", background, cursor: accent },
+      ...(isWindows ? { windowsPty: { backend: "conpty", buildNumber: 22000 } } : {}),
     });
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
@@ -2114,7 +2126,7 @@ function setupTerminalPane() {
     setupTabReorder(tab);
     tabList.append(controls);
     viewport.append(output);
-    if (active) active.output.hidden = true;
+    if (active) setTabVisibility(active, false);
     term.open(output);
     term.onData(text => sendText(tab, text));
     setupClipboard(tab);
@@ -2136,9 +2148,9 @@ function setupTerminalPane() {
       while (tab === active && tab.phase === "running" && !pane.hidden) {
         const size = dimensions(tab);
         if (size.cols === tab.size.cols && size.rows === tab.size.rows) break;
-        await invoke("pty_resize", { sessionId: tab.sessionId, ...size });
         tab.size = size;
         tab.term.resize(size.cols, size.rows);
+        await invoke("pty_resize", { sessionId: tab.sessionId, ...size });
       }
     } catch (error) {
       reportOperationError(tab, error);
