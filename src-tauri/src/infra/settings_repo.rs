@@ -289,6 +289,7 @@ fn render_template(settings: &AppSettings) -> Result<String, AppError> {
     );
     for line in json.lines() {
         let comment = line.trim_start().split_once(':').and_then(|(key, _)| match key {
+            "\"protected_branches\"" => Some("Branch patterns protected from Clean up. * matches any text, including /. The default branch, main, master and develop are always protected."),
             "\"layout\"" => Some("Panel placement: position is left, right, top or bottom; slot is 1 or 2."),
             "\"github\"" => Some("GitHub pull requests and CI status from the GitHub CLI (gh)."),
             "\"poll_interval_minutes\"" => Some("Auto-polling interval in minutes while CI is pending (default 3, 0 to disable, max 60)."),
@@ -321,6 +322,108 @@ mod tests {
 
     use nod_core::features::settings::service::SettingsService;
     use serde_json::json;
+
+    #[test]
+    fn cleanup_patterns_are_read_leniently_and_sanitized_without_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(SettingsRepo::with_base_dir(dir.path()));
+        let service = SettingsService::new(repo.clone());
+        for document in [
+            "{}",
+            r#"{"worktree_cleanup":{"protected_branches":"release/*"}}"#,
+            r#"{"worktree_cleanup":false}"#,
+        ] {
+            fs::write(&repo.file, document).unwrap();
+            assert!(service
+                .load()
+                .unwrap()
+                .worktree_cleanup
+                .protected_branches
+                .is_empty());
+            assert_eq!(fs::read_to_string(&repo.file).unwrap(), document);
+            assert_eq!(service.recovery_backup().unwrap(), None);
+        }
+
+        let max_bytes = "é".repeat(128);
+        let mut patterns = vec![
+            json!(""),
+            json!("é".repeat(129)),
+            json!("invalid\npattern"),
+            json!(false),
+            json!(null),
+            json!({"not": "a string"}),
+            json!(max_bytes),
+            json!("release/*"),
+            json!("release/*"),
+        ];
+        patterns.extend((0..70).map(|i| json!(format!("topic/{i}"))));
+        let document = json!({"worktree_cleanup": {"protected_branches": patterns}}).to_string();
+        fs::write(&repo.file, &document).unwrap();
+        let mut expected = vec![max_bytes, "release/*".into()];
+        expected.extend((0..62).map(|i| format!("topic/{i}")));
+        assert_eq!(
+            service.load().unwrap().worktree_cleanup.protected_branches,
+            expected
+        );
+        assert_eq!(fs::read_to_string(&repo.file).unwrap(), document);
+        assert_eq!(service.recovery_backup().unwrap(), None);
+    }
+
+    #[test]
+    fn default_template_documents_cleanup_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SettingsRepo::with_base_dir(dir.path());
+        repo.load().unwrap();
+        let template = fs::read_to_string(&repo.file).unwrap();
+        assert!(template
+            .contains("\"worktree_cleanup\": {\n    // Branch patterns protected from Clean up."));
+        assert!(template.contains("* matches any text, including /."));
+        assert!(
+            template.contains("The default branch, main, master and develop are always protected.")
+        );
+        assert_eq!(
+            parse(&template).unwrap()["worktree_cleanup"]["protected_branches"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn saving_layout_preserves_cleanup_patterns_and_their_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(SettingsRepo::with_base_dir(dir.path()));
+        let service = SettingsService::new(repo.clone());
+        fs::write(
+            &repo.file,
+            r#"{
+  "worktree_cleanup": {
+    // Keep release branches.
+    "protected_branches": ["release/*", "hotfix-*"],
+  },
+}
+"#,
+        )
+        .unwrap();
+        let mut layout = AppSettings::default().layout;
+        layout.docks.left.size = 271;
+        let changes = serde_json::from_value(json!({"layout": layout})).unwrap();
+        let saved = service.update(changes).unwrap();
+        assert_eq!(saved.layout.docks.left.size, 271);
+        assert_eq!(
+            saved.worktree_cleanup.protected_branches,
+            ["release/*", "hotfix-*"]
+        );
+
+        let mut full = service.load().unwrap();
+        full.layout.docks.left.size = 278;
+        let full = serde_json::from_value(serde_json::to_value(full).unwrap()).unwrap();
+        service.save(full).unwrap();
+        let loaded = service.load().unwrap();
+        assert_eq!(loaded.layout.docks.left.size, 278);
+        assert_eq!(loaded.worktree_cleanup, saved.worktree_cleanup);
+        assert!(fs::read_to_string(&repo.file)
+            .unwrap()
+            .contains("// Keep release branches."));
+    }
 
     const SETTINGS: &str = r#"// Keep the header
 {
@@ -420,10 +523,11 @@ mod tests {
         let github = serde_json::to_string(&defaults["github"]).unwrap();
         let layout = serde_json::to_string(&defaults["layout"]).unwrap();
         let terminal = serde_json::to_string(&defaults["terminal"]).unwrap();
+        let cleanup = serde_json::to_string(&defaults["worktree_cleanup"]).unwrap();
         let original = SETTINGS
             .replace(
                 "  \"github\": {\"enabled\": true},",
-                &format!("  \"github\": {github},"),
+                &format!("  \"worktree_cleanup\": {cleanup},\n  \"github\": {github},"),
             )
             .replace(
                 "  \"version\": 1,",

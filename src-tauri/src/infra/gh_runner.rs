@@ -187,6 +187,22 @@ impl GhPort for GhRunner {
         )
     }
 
+    fn list_all_prs(&self, cwd: &str) -> Result<GhOutcome<String>, AppError> {
+        self.read_prs(
+            cwd,
+            &[
+                "pr",
+                "list",
+                "--state",
+                "all",
+                "--limit",
+                "200",
+                "--json",
+                "number,state,headRefName,headRefOid,isCrossRepository",
+            ],
+        )
+    }
+
     fn view_pr(&self, cwd: &str, number: u64) -> Result<GhOutcome<String>, AppError> {
         validate_pr_number(number)?;
         let fields = format!("{PR_FIELDS},state");

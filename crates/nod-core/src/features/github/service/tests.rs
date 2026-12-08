@@ -55,6 +55,10 @@ impl FakeGh {
 }
 
 impl GhPort for FakeGh {
+    fn list_all_prs(&self, _cwd: &str) -> Result<GhOutcome<String>, AppError> {
+        unreachable!("open PR tests do not request all PR states")
+    }
+
     fn list_open_prs(&self, cwd: &str) -> Result<GhOutcome<String>, AppError> {
         self.record(format!("list {cwd}"));
         Ok(self.list.clone())

@@ -3,6 +3,7 @@ use crate::AppError;
 
 pub trait GhPort: Send + Sync {
     fn list_open_prs(&self, cwd: &str) -> Result<GhOutcome<String>, AppError>;
+    fn list_all_prs(&self, cwd: &str) -> Result<GhOutcome<String>, AppError>;
     fn view_pr(&self, cwd: &str, number: u64) -> Result<GhOutcome<String>, AppError>;
     fn path_exists(&self, path: &str) -> Result<bool, AppError>;
     fn checkout_into_worktree(

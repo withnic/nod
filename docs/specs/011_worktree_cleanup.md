@@ -336,33 +336,33 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
 ## 5. 受け入れ基準
 
 ### Core（`cleanup/model.rs`・`service.rs`）
-- [ ] [自動テスト] 既定ブランチ・`main`・`master`・`develop`・`protected_branches` に一致するブランチが `Protected` になり、`selected_by_default == false` になる。
-- [ ] [自動テスト] `*` のパターン（`release/*` が `release/1.0` と `release/a/b` に一致し `releases/1` に一致しない、`*` だけで全部に一致）の一致を確かめる。
-- [ ] [自動テスト] 通常リポジトリの本体の worktree が `Protected` になる。
-- [ ] [自動テスト] `dirty_count > 0`・`is_locked`・`unpushed` のそれぞれで `Blocked` になり、`blocked_by` に理由が入り、ほかの基準に当たっても `selected_by_default == false` になる。
-- [ ] [自動テスト] `unpushed` の数が 0 でも 1 以上でも、PR が `MERGED` / `CLOSED` で `headRefOid == tip` なら `unpushed` にならない。
-- [ ] [自動テスト] `merged`・`pr_merged`・`pr_closed`・`upstream_gone`・`prunable` のそれぞれで `selected_by_default == true` になる。
-- [ ] [自動テスト] 先頭が比較用 ref と同じブランチと、`first_parent_boundary` が先頭と同じ（first-parent の履歴の上にある）ブランチは `merged` にならず、マージコミットの第 2 親側にある先頭は `merged` になる。
-- [ ] [自動テスト] 先頭がない worktree は `unpushed` にならず、`default_branch == ""` のときは `merged` の判定（`is_ancestor`）を呼ばない。
-- [ ] [自動テスト] `PR open` のブランチは、`upstream_gone` に当たっても `selected_by_default == false` になる。
-- [ ] [自動テスト] PR が `MERGED` / `CLOSED` でも `headRefOid` がブランチの先頭と違えば `pr_merged` / `pr_closed` にならず（ほかの基準がなければ `selected_by_default == false`）、`pr` には PR が入る。
-- [ ] [自動テスト] `pr/<番号>` は番号で、ほかは `headRefName` と `isCrossRepository == false` で PR と結び付き、複数あれば番号が一番大きいものを使う。
-- [ ] [自動テスト] `gh` が使えないとき（`GhNotFound` 等）・worktree がないとき・`list_all_prs` が `Err`（タイムアウト）や壊れた JSON を返したとき・`github.enabled == false` のとき、エラーにせず PR なしで分類され `CleanupPlan.github` に状態（`gh_not_found` / `no_worktree` / `failed` / `disabled` 等）が入る。
-- [ ] [自動テスト] `fetch: true` で `fetch_prune` が失敗しても候補が返り、`fetch == Some(Failed)` になる。
-- [ ] [自動テスト] `delete` が新しい分類と突き合わせ、`Protected` / `Blocked` / 見つからない対象を `Skipped` にし、`Selectable` だけを消す（モックの `CleanupGitPort` で呼ばれたコマンドを確かめる）。重なった対象は 1 回だけ扱う。
-- [ ] [自動テスト] `Worktree` の対象のブランチ名が新しい分類と違えば `Skipped("changed")` になり、何も消さない。
-- [ ] [自動テスト] prunable の記録が checkout しているブランチは `branch` の候補に出て、`targets` に `StaleWorktrees` がなければ `Skipped("stale_worktree_record")`、あれば prune の後に消される。
-- [ ] [自動テスト] worktree の削除に失敗（タイムアウトを含む）したらブランチを消さず、次の対象へ進む。worktree を消せてブランチの `-d` が断られたときは、その対象が `Failed("branch_not_fully_merged")` になる。
-- [ ] [自動テスト] `-d` が `NotFullyMerged` のとき、PR が `MERGED` で `headRefOid == tip` で、かつ `rev_parse` の先頭が分類と同じときだけ `-D` を呼ぶ。先頭が変わっていれば `Skipped("changed")`。`count_unreachable == 0` だけ・PR が `CLOSED` のときは `-D` を呼ばず `Failed("branch_not_fully_merged")` にする。
-- [ ] [自動テスト] `base_branches` に、既定ブランチ・`main`・`master`・`develop` のうち遅れているものだけが入り、`ahead > 0` は `Diverged`、checkout している worktree が dirty・lock は `Dirty`、それ以外は `Updatable`（`selected_by_default == true`）になる。追跡先がない・消えたもの、`protected_branches` に一致するだけのものは入らない。
-- [ ] [自動テスト] `update_base_branches` が一覧を取り直し、`not_found` / `up_to_date` / `diverged` / `dirty` / `changed` を `Skipped` にし、`Updatable` だけを、worktree があれば `fast_forward_worktree`、なければ `update_branch_ref(branch, upstream_tip, tip)` で動かす（モックで呼ばれたコマンドを確かめる）。
-- [ ] [自動テスト] 処理順が `StaleWorktrees` → `Worktree` → `Branch` になる。
-- [ ] [自動テスト] `parse_pr_states` が `MERGED` / `CLOSED` / `OPEN` と欠けた欄を扱える。
+- [x] [自動テスト] 既定ブランチ・`main`・`master`・`develop`・`protected_branches` に一致するブランチが `Protected` になり、`selected_by_default == false` になる。
+- [x] [自動テスト] `*` のパターン（`release/*` が `release/1.0` と `release/a/b` に一致し `releases/1` に一致しない、`*` だけで全部に一致）の一致を確かめる。
+- [x] [自動テスト] 通常リポジトリの本体の worktree が `Protected` になる。
+- [x] [自動テスト] `dirty_count > 0`・`is_locked`・`unpushed` のそれぞれで `Blocked` になり、`blocked_by` に理由が入り、ほかの基準に当たっても `selected_by_default == false` になる。
+- [x] [自動テスト] `unpushed` の数が 0 でも 1 以上でも、PR が `MERGED` / `CLOSED` で `headRefOid == tip` なら `unpushed` にならない。
+- [x] [自動テスト] `merged`・`pr_merged`・`pr_closed`・`upstream_gone`・`prunable` のそれぞれで `selected_by_default == true` になる。
+- [x] [自動テスト] 先頭が比較用 ref と同じブランチと、`first_parent_boundary` が先頭と同じ（first-parent の履歴の上にある）ブランチは `merged` にならず、マージコミットの第 2 親側にある先頭は `merged` になる。
+- [x] [自動テスト] 先頭がない worktree は `unpushed` にならず、`default_branch == ""` のときは `merged` の判定（`is_ancestor`）を呼ばない。
+- [x] [自動テスト] `PR open` のブランチは、`upstream_gone` に当たっても `selected_by_default == false` になる。
+- [x] [自動テスト] PR が `MERGED` / `CLOSED` でも `headRefOid` がブランチの先頭と違えば `pr_merged` / `pr_closed` にならず（ほかの基準がなければ `selected_by_default == false`）、`pr` には PR が入る。
+- [x] [自動テスト] `pr/<番号>` は番号で、ほかは `headRefName` と `isCrossRepository == false` で PR と結び付き、複数あれば番号が一番大きいものを使う。
+- [x] [自動テスト] `gh` が使えないとき（`GhNotFound` 等）・worktree がないとき・`list_all_prs` が `Err`（タイムアウト）や壊れた JSON を返したとき・`github.enabled == false` のとき、エラーにせず PR なしで分類され `CleanupPlan.github` に状態（`gh_not_found` / `no_worktree` / `failed` / `disabled` 等）が入る。
+- [x] [自動テスト] `fetch: true` で `fetch_prune` が失敗しても候補が返り、`fetch == Some(Failed)` になる。
+- [x] [自動テスト] `delete` が新しい分類と突き合わせ、`Protected` / `Blocked` / 見つからない対象を `Skipped` にし、`Selectable` だけを消す（モックの `CleanupGitPort` で呼ばれたコマンドを確かめる）。重なった対象は 1 回だけ扱う。
+- [x] [自動テスト] `Worktree` の対象のブランチ名が新しい分類と違えば `Skipped("changed")` になり、何も消さない。
+- [x] [自動テスト] prunable の記録が checkout しているブランチは `branch` の候補に出て、`targets` に `StaleWorktrees` がなければ `Skipped("stale_worktree_record")`、あれば prune の後に消される。
+- [x] [自動テスト] worktree の削除に失敗（タイムアウトを含む）したらブランチを消さず、次の対象へ進む。worktree を消せてブランチの `-d` が断られたときは、その対象が `Failed("branch_not_fully_merged")` になる。
+- [x] [自動テスト] `-d` が `NotFullyMerged` のとき、PR が `MERGED` で `headRefOid == tip` で、かつ `rev_parse` の先頭が分類と同じときだけ `-D` を呼ぶ。先頭が変わっていれば `Skipped("changed")`。`count_unreachable == 0` だけ・PR が `CLOSED` のときは `-D` を呼ばず `Failed("branch_not_fully_merged")` にする。
+- [x] [自動テスト] `base_branches` に、既定ブランチ・`main`・`master`・`develop` のうち遅れているものだけが入り、`ahead > 0` は `Diverged`、checkout している worktree が dirty・lock は `Dirty`、それ以外は `Updatable`（`selected_by_default == true`）になる。追跡先がない・消えたもの、`protected_branches` に一致するだけのものは入らない。
+- [x] [自動テスト] `update_base_branches` が一覧を取り直し、`not_found` / `up_to_date` / `diverged` / `dirty` / `changed` を `Skipped` にし、`Updatable` だけを、worktree があれば `fast_forward_worktree`、なければ `update_branch_ref(branch, upstream_tip, tip)` で動かす（モックで呼ばれたコマンドを確かめる）。
+- [x] [自動テスト] 処理順が `StaleWorktrees` → `Worktree` → `Branch` になる。
+- [x] [自動テスト] `parse_pr_states` が `MERGED` / `CLOSED` / `OPEN` と欠けた欄を扱える。
 
 ### Settings
-- [ ] [自動テスト] `worktree_cleanup` がない設定を既定（空）で読み、空・256 バイト超・制御文字・重複・文字列でない要素を捨て、64 件までにする。
-- [ ] [自動テスト] ひな形に `worktree_cleanup.protected_branches` の説明コメントが入る。
-- [ ] [自動テスト] `protected_branches` を書いた `settings.jsonc` に `save_app_settings` の `changes`（`layout` など）を保存しても、`protected_branches` が残る。
+- [x] [自動テスト] `worktree_cleanup` がない設定を既定（空）で読み、空・256 バイト超・制御文字・重複・文字列でない要素を捨て、64 件までにする。
+- [x] [自動テスト] ひな形に `worktree_cleanup.protected_branches` の説明コメントが入る。
+- [x] [自動テスト] `protected_branches` を書いた `settings.jsonc` に `save_app_settings` の `changes`（`layout` など）を保存しても、`protected_branches` が残る。
 
 ### Infra（実 Git の結合テスト `src-tauri/tests/integration_git.rs`）
 - [ ] [自動テスト] 一時ディレクトリの `.bare` + worktree のフィクスチャで、マージ済み（`--no-ff` のマージコミット）ブランチの worktree・`.bare` から `git worktree add -b` で作ったばかりのブランチの worktree（既定ブランチがその後に進んでいる）・未コミットの変更がある worktree・push していないコミットがあるブランチ・フォルダを消した worktree・保護ブランチを作り、`list_cleanup_candidates` 相当の結果が §3.1 のとおりに分かれる（作ったばかりのブランチは `merged` にならない）。

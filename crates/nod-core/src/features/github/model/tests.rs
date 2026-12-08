@@ -218,3 +218,31 @@ fn derives_checkout_paths_and_recognizes_only_canonical_pr_branches() {
         Some(u64::from(u32::MAX))
     );
 }
+
+#[test]
+fn parses_all_pr_states_and_handles_missing_fields_without_assuming_same_repository() {
+    let prs = parse_pr_states(r#"[
+        {"number":1,"state":"MERGED","headRefName":"feat","headRefOid":"tip","isCrossRepository":false},
+        {"number":2,"state":"CLOSED","headRefName":"fork","isCrossRepository":true},
+        {"number":3,"state":"OPEN","headRefName":"unknown-origin","headRefOid":null},
+        {"number":4},{"state":"MERGED"},{}
+    ]"#).unwrap();
+    assert_eq!(
+        prs.iter().map(|pr| pr.state.as_str()).collect::<Vec<_>>(),
+        ["MERGED", "CLOSED", "OPEN"]
+    );
+    assert_eq!(
+        (
+            prs[0].number,
+            prs[0].head_ref.as_str(),
+            prs[0].head_sha.as_str(),
+            prs[0].is_cross_repository
+        ),
+        (1, "feat", "tip", false)
+    );
+    assert!(prs[1].is_cross_repository);
+    assert!(prs[1].head_sha.is_empty());
+    assert!(prs[2].is_cross_repository);
+    assert!(prs[2].head_sha.is_empty());
+    assert!(parse_pr_states("{}").is_err());
+}
