@@ -365,17 +365,17 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
 - [x] [自動テスト] `protected_branches` を書いた `settings.jsonc` に `save_app_settings` の `changes`（`layout` など）を保存しても、`protected_branches` が残る。
 
 ### Infra（実 Git の結合テスト `src-tauri/tests/integration_git.rs`）
-- [ ] [自動テスト] 一時ディレクトリの `.bare` + worktree のフィクスチャで、マージ済み（`--no-ff` のマージコミット）ブランチの worktree・`.bare` から `git worktree add -b` で作ったばかりのブランチの worktree（既定ブランチがその後に進んでいる）・未コミットの変更がある worktree・push していないコミットがあるブランチ・フォルダを消した worktree・保護ブランチを作り、`list_cleanup_candidates` 相当の結果が §3.1 のとおりに分かれる（作ったばかりのブランチは `merged` にならない）。
-- [ ] [自動テスト] 消すと worktree のフォルダ・ブランチ・stale の記録が消え、`Blocked` / `Protected` のものと未選択のものは残る。
-- [ ] [自動テスト] `upstream_gone` を、ローカルの bare をリモートにしたフィクスチャでリモートのブランチを消して `fetch_prune` した後に確かめる。同じフィクスチャで、リモートの `main` にだけマージされ（ローカルの `main` は古いまま）追跡先が消えたブランチが、`-d` で断られて `-D` は使われずに残り（`branch_not_fully_merged`）、ローカルの `main` を `update_base_branches` で更新した後には `-d` で消える。
-- [ ] [自動テスト] `branch -d` の「not fully merged」が `NotFullyMerged` に分類される。
-- [ ] [自動テスト] `first_parent_boundary` が、first-parent の履歴の上の先頭では先頭そのものを、マージコミットの第 2 親側の先頭ではそれ以外を返す。
-- [ ] [自動テスト] `update_base_branches` で、checkout されていないベースブランチは `update-ref` で、worktree で checkout されているベースブランチは `merge --ff-only` で追跡先に合い、その worktree の作業ツリーも新しい内容になる。追跡先より進んだブランチは動かない。
-- [ ] [自動テスト] 書き込みのコマンドで、リポジトリに置いた `reference-transaction` / `post-checkout` / `post-merge` フックが動かない。
+- [x] [自動テスト] 一時ディレクトリの `.bare` + worktree のフィクスチャで、マージ済み（`--no-ff` のマージコミット）ブランチの worktree・`.bare` から `git worktree add -b` で作ったばかりのブランチの worktree（既定ブランチがその後に進んでいる）・未コミットの変更がある worktree・push していないコミットがあるブランチ・フォルダを消した worktree・保護ブランチを作り、`list_cleanup_candidates` 相当の結果が §3.1 のとおりに分かれる（作ったばかりのブランチは `merged` にならない）。
+- [x] [自動テスト] 消すと worktree のフォルダ・ブランチ・stale の記録が消え、`Blocked` / `Protected` のものと未選択のものは残る。
+- [x] [自動テスト] `upstream_gone` を、ローカルの bare をリモートにしたフィクスチャでリモートのブランチを消して `fetch_prune` した後に確かめる。同じフィクスチャで、リモートの `main` にだけマージされ（ローカルの `main` は古いまま）追跡先が消えたブランチが、`-d` で断られて `-D` は使われずに残り（`branch_not_fully_merged`）、ローカルの `main` を `update_base_branches` で更新した後には `-d` で消える。
+- [x] [自動テスト] `branch -d` の「not fully merged」が `NotFullyMerged` に分類される。
+- [x] [自動テスト] `first_parent_boundary` が、first-parent の履歴の上の先頭では先頭そのものを、マージコミットの第 2 親側の先頭ではそれ以外を返す。
+- [x] [自動テスト] `update_base_branches` で、checkout されていないベースブランチは `update-ref` で、worktree で checkout されているベースブランチは `merge --ff-only` で追跡先に合い、その worktree の作業ツリーも新しい内容になる。追跡先より進んだブランチは動かない。
+- [x] [自動テスト] 書き込みのコマンドで、リポジトリに置いた `reference-transaction` / `post-checkout` / `post-merge` フックが動かない。
 
 ### Presentation / 構成
-- [ ] [自動テスト] `targets` の件数（0 件・201 件）・欄の組み合わせ・16 桁 hex でない `worktree_id`・`-` で始まるブランチ名・制御文字を `InvalidInput` にする。`update_base_branches` の件数（0 件・9 件）と 40 桁 hex でない `tip` / `upstream_tip` も `InvalidInput` にする。
-- [ ] [自動テスト] `architecture.rs` の `generate_handler!` 登録コマンド数の期待値が 29 になり、`ui/app.js` の `invoke` 名がすべて登録されている。
+- [x] [自動テスト] `targets` の件数（0 件・201 件）・欄の組み合わせ・16 桁 hex でない `worktree_id`・`-` で始まるブランチ名・制御文字を `InvalidInput` にする。`update_base_branches` の件数（0 件・9 件）と 40 桁 hex でない `tip` / `upstream_tip` も `InvalidInput` にする。
+- [x] [自動テスト] `architecture.rs` の `generate_handler!` 登録コマンド数の期待値が 29 になり、`ui/app.js` の `invoke` 名がすべて登録されている。
 
 ### 手動確認
 - [ ] [手動確認] Clean up を押すと、マージ済み・PR マージ済み・リモートのブランチが消えたものに最初からチェックが入り、`main`・`develop` は鍵の印で、作業中のブランチはチェックなしで出る。

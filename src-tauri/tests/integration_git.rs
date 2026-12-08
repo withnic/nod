@@ -1,9 +1,15 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nod_core::features::cleanup::model::{
+    BaseBranchState, BaseBranchUpdateOutcome, BaseBranchUpdateTarget, CleanupBlock,
+    CleanupFetchOutcome, CleanupGithubStatus, CleanupItem, CleanupKind, CleanupOutcome,
+    CleanupPlan, CleanupReason, CleanupStatus, CleanupTarget, DeleteBranchOutcome,
+};
+use nod_core::features::cleanup::port::CleanupGitPort;
 use nod_core::features::diff::model::{
     DiffFileSummary, DiffScopeType, FileStatus, MAX_FILE_TEXT_BYTES, WORKTREE_TARGET_REF,
 };
@@ -12,12 +18,458 @@ use nod_core::shared::hash::sha256_hex;
 use nod_core::AppError;
 use nod_lib::app::NodService;
 use nod_lib::infra::editor_launcher::EditorLauncher;
+use nod_lib::infra::git_runner::GitRunner;
 use nod_lib::infra::path_guard::normalize_path;
 use nod_lib::infra::viewed_repo::ViewedRepo;
 use support::GitFixture;
 
 fn start(fixture: &GitFixture, path: &Path) -> NodService {
     fixture.service(path, Arc::new(EditorLauncher))
+}
+
+struct CleanupFixture {
+    git: GitFixture,
+    bare: PathBuf,
+    main: PathBuf,
+    remote: PathBuf,
+    initial: String,
+}
+
+fn cleanup_fixture() -> CleanupFixture {
+    let git = GitFixture::new();
+    let bare = git.init(true);
+    git.git(&bare, &["config", "--local", "core.autocrlf", "false"]);
+    let tree = git.git(
+        &bare,
+        &[
+            "hash-object",
+            "-w",
+            "-t",
+            "tree",
+            "--",
+            git.path().join("gitconfig").to_str().unwrap(),
+        ],
+    );
+    let empty = git.git(&bare, &["commit-tree", &tree, "-m", "Empty"]);
+    git.git(&bare, &["update-ref", "refs/heads/main", &empty]);
+    git.git(&bare, &["worktree", "add", "--", "../main", "main"]);
+    let main = git.path().join("main");
+    fs::write(main.join(".gitignore"), "build/\n").unwrap();
+    fs::write(main.join("shared.txt"), "initial\n").unwrap();
+    git.git(&main, &["add", "--", "."]);
+    git.git(&main, &["commit", "-m", "Initial files"]);
+    let initial = git.git(&main, &["rev-parse", "HEAD"]);
+    let remote = git.path().join("remote.git");
+    git.git(
+        git.path(),
+        &[
+            "init",
+            "--bare",
+            "-b",
+            "main",
+            "--object-format=sha1",
+            "remote.git",
+        ],
+    );
+    CleanupFixture {
+        git,
+        bare,
+        main,
+        remote,
+        initial,
+    }
+}
+
+impl CleanupFixture {
+    fn add_worktree(&self, branch: &str, relative_path: &str) -> PathBuf {
+        self.git.git(
+            &self.bare,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                "--",
+                &format!("../{relative_path}"),
+                "refs/heads/main",
+            ],
+        );
+        self.git.path().join(relative_path)
+    }
+
+    fn start(&self) -> (NodService, String) {
+        let service = start(&self.git, self.git.path());
+        let mut settings = service.get_app_settings().unwrap();
+        settings.github.enabled = false;
+        settings.worktree_cleanup.protected_branches = vec!["release/*".into()];
+        service.save_app_settings(settings).unwrap();
+        let project_id = service.get_workspace_context("main").unwrap().projects[0]
+            .id
+            .clone();
+        (service, project_id)
+    }
+}
+
+const CLEANUP_HOOKS: [&str; 3] = ["reference-transaction", "post-checkout", "post-merge"];
+
+fn install_cleanup_hooks(fixture: &CleanupFixture) -> PathBuf {
+    let hooks = fixture.git.path().join("cleanup hooks");
+    fs::create_dir(&hooks).unwrap();
+    for name in CLEANUP_HOOKS {
+        let hook = hooks.join(name);
+        fs::write(&hook, b"#!/bin/sh\necho invoked >> \"$0-ran\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    fixture.git.git(
+        &fixture.bare,
+        &[
+            "config",
+            "--local",
+            "core.hooksPath",
+            hooks.to_str().unwrap(),
+        ],
+    );
+    hooks
+}
+
+fn assert_cleanup_hooks_never_ran(hooks: &Path) {
+    for name in CLEANUP_HOOKS {
+        assert!(!hooks.join(format!("{name}-ran")).exists(), "{name} ran");
+    }
+}
+
+fn cleanup_branch<'a>(plan: &'a CleanupPlan, branch: &str) -> &'a CleanupItem {
+    plan.items
+        .iter()
+        .find(|item| item.branch.as_deref() == Some(branch))
+        .unwrap()
+}
+
+fn cleanup_target(item: &CleanupItem) -> CleanupTarget {
+    CleanupTarget {
+        kind: item.kind,
+        worktree_id: item.worktree_id.clone(),
+        branch: item.branch.clone(),
+    }
+}
+
+#[test]
+fn cleanup_classifies_and_removes_only_selected_safe_items() {
+    let fixture = cleanup_fixture();
+    let CleanupFixture {
+        git,
+        bare,
+        main,
+        initial,
+        ..
+    } = &fixture;
+    let merged = fixture.add_worktree("merged", "merged worktree");
+    let fresh = fixture.add_worktree("fresh", "fresh");
+    let dirty = fixture.add_worktree("dirty", "dirty");
+    let stale = fixture.add_worktree("stale", "stale");
+    git.git(bare, &["branch", "release/one", initial]);
+    fs::write(dirty.join("untracked.txt"), "dirty\n").unwrap();
+    for name in [".git", ".gitignore", "shared.txt"] {
+        fs::remove_file(stale.join(name)).unwrap();
+    }
+    fs::remove_dir(&stale).unwrap();
+    git.git(&merged, &["commit", "--allow-empty", "-m", "Topic"]);
+    let merged_tip = git.git(&merged, &["rev-parse", "HEAD"]);
+    git.git(
+        main,
+        &["merge", "--no-ff", "--no-edit", "refs/heads/merged"],
+    );
+    git.git(main, &["commit", "--allow-empty", "-m", "Advance main"]);
+    let tree = git.git(bare, &["rev-parse", "refs/heads/main^{tree}"]);
+    let unpushed = git.git(
+        bare,
+        &["commit-tree", &tree, "-p", initial, "-m", "Unpushed"],
+    );
+    git.git(bare, &["update-ref", "refs/heads/unpushed", &unpushed]);
+    fs::create_dir(merged.join("build")).unwrap();
+    fs::write(merged.join("build/artifact"), "ignored\n").unwrap();
+
+    let runner = GitRunner::new(bare);
+    assert_eq!(
+        runner
+            .first_parent_boundary(initial, "refs/heads/main")
+            .unwrap(),
+        Some(initial.clone())
+    );
+    assert!(runner
+        .first_parent_boundary(&merged_tip, "refs/heads/main")
+        .unwrap()
+        .is_some_and(|boundary| boundary != merged_tip));
+    assert_eq!(
+        runner
+            .first_parent_boundary("refs/heads/main", "refs/heads/main")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        runner.delete_branch("unpushed", false).unwrap(),
+        DeleteBranchOutcome::NotFullyMerged
+    );
+
+    let hooks = install_cleanup_hooks(&fixture);
+    // Positive control: Git can actually run all three hooks in this fixture.
+    let hooks_config = format!("core.hooksPath={}", hooks.display());
+    git.git(
+        bare,
+        &[
+            "-c",
+            &hooks_config,
+            "worktree",
+            "add",
+            "--detach",
+            "--",
+            "../hook-probe",
+            initial,
+        ],
+    );
+    let probe = git.path().join("hook-probe");
+    git.git(
+        &probe,
+        &["-c", &hooks_config, "merge", "--ff-only", "refs/heads/main"],
+    );
+    for name in CLEANUP_HOOKS {
+        let marker = hooks.join(format!("{name}-ran"));
+        assert!(
+            marker.is_file(),
+            "{name} did not run in the positive control"
+        );
+        fs::remove_file(marker).unwrap();
+    }
+    git.git(bare, &["worktree", "remove", "--", probe.to_str().unwrap()]);
+
+    let (service, project) = fixture.start();
+    let plan = service
+        .list_cleanup_candidates("main", &project, false)
+        .unwrap();
+    assert_eq!(plan.github, CleanupGithubStatus::Disabled);
+    let branch = |name| cleanup_branch(&plan, name);
+    assert_eq!(branch("merged").kind, CleanupKind::Worktree);
+    assert_eq!(branch("merged").reasons, [CleanupReason::Merged]);
+    assert!(branch("merged").selected_by_default);
+    assert_eq!(branch("fresh").status, CleanupStatus::Selectable);
+    assert!(!branch("fresh").reasons.contains(&CleanupReason::Merged));
+    assert!(!branch("fresh").selected_by_default);
+    for (name, reason) in [
+        ("dirty", CleanupBlock::Dirty),
+        ("unpushed", CleanupBlock::Unpushed),
+    ] {
+        assert_eq!(branch(name).status, CleanupStatus::Blocked);
+        assert_eq!(branch(name).blocked_by, [reason]);
+    }
+    for name in ["main", "release/one"] {
+        assert_eq!(branch(name).status, CleanupStatus::Protected);
+        assert!(!branch(name).selected_by_default);
+    }
+    assert_eq!(branch("stale").kind, CleanupKind::Branch);
+    let stale_item = plan
+        .items
+        .iter()
+        .find(|item| item.kind == CleanupKind::StaleWorktrees)
+        .unwrap();
+    assert_eq!(stale_item.stale_count, 1);
+    assert_eq!(stale_item.reasons, [CleanupReason::Prunable]);
+    assert!(stale_item.selected_by_default);
+
+    let mut targets: Vec<_> = ["merged", "dirty", "unpushed", "release/one", "stale"]
+        .into_iter()
+        .map(|name| cleanup_target(branch(name)))
+        .collect();
+    targets.push(cleanup_target(stale_item));
+    let result = service
+        .delete_cleanup_items("main", &project, &targets)
+        .unwrap();
+    assert_eq!(result.items[0].target.kind, CleanupKind::StaleWorktrees);
+    assert_eq!(result.items[0].outcome, CleanupOutcome::Deleted);
+    for item in &result.items[1..] {
+        let (outcome, detail) = match item.target.branch.as_deref().unwrap() {
+            "merged" | "stale" => (CleanupOutcome::Deleted, None),
+            "dirty" => (CleanupOutcome::Skipped, Some("dirty")),
+            "unpushed" => (CleanupOutcome::Skipped, Some("unpushed")),
+            "release/one" => (CleanupOutcome::Skipped, Some("protected")),
+            branch => panic!("unexpected branch {branch}"),
+        };
+        assert_eq!((item.outcome, item.detail.as_deref()), (outcome, detail));
+    }
+    assert!(!merged.exists());
+    assert!(fresh.is_dir());
+    assert!(dirty.join("untracked.txt").is_file());
+    let branches = runner.local_branch_refs().unwrap();
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect::<Vec<_>>(),
+        ["dirty", "fresh", "main", "release/one", "unpushed"]
+    );
+    let records = git.git(bare, &["worktree", "list", "--porcelain"]);
+    assert!(!records.contains("/stale"), "{records}");
+    assert_cleanup_hooks_never_ran(&hooks);
+}
+
+#[test]
+fn cleanup_fetches_prunes_and_updates_base_branches_before_deleting() {
+    let fixture = cleanup_fixture();
+    let CleanupFixture {
+        git,
+        bare,
+        main,
+        remote,
+        initial,
+    } = &fixture;
+    git.git(bare, &["branch", "master", initial]);
+    let tree = git.git(bare, &["rev-parse", "refs/heads/main^{tree}"]);
+    let ahead = git.git(bare, &["commit-tree", &tree, "-p", initial, "-m", "Ahead"]);
+    git.git(bare, &["branch", "develop", &ahead]);
+
+    let feature = fixture.add_worktree("feature", "feature");
+    fs::write(feature.join("shared.txt"), "remote change\n").unwrap();
+    git.git(&feature, &["commit", "-am", "Feature"]);
+    git.git(
+        bare,
+        &["worktree", "remove", "--", feature.to_str().unwrap()],
+    );
+    git.git(
+        remote,
+        &[
+            "fetch",
+            "--",
+            bare.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+            "refs/heads/feature:refs/heads/feature",
+        ],
+    );
+    git.git(bare, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git.git(bare, &["fetch", "--", "origin"]);
+    for (branch, upstream) in [
+        ("main", "main"),
+        ("master", "main"),
+        ("develop", "main"),
+        ("feature", "feature"),
+    ] {
+        git.git(
+            bare,
+            &[
+                "branch",
+                &format!("--set-upstream-to=origin/{upstream}"),
+                "--",
+                branch,
+            ],
+        );
+    }
+    git.git(
+        bare,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    let publisher = git.path().join("publisher");
+    git.git(remote, &["worktree", "add", "--", "../publisher", "main"]);
+    git.git(
+        &publisher,
+        &["merge", "--no-ff", "--no-edit", "refs/heads/feature"],
+    );
+    let updated = git.git(&publisher, &["rev-parse", "HEAD"]);
+    git.git(remote, &["update-ref", "-d", "refs/heads/feature"]);
+
+    let hooks = install_cleanup_hooks(&fixture);
+    let (service, project) = fixture.start();
+    let plan = service
+        .list_cleanup_candidates("main", &project, true)
+        .unwrap();
+    assert_eq!(plan.fetch, Some(CleanupFetchOutcome::Ok));
+    let feature = cleanup_branch(&plan, "feature");
+    assert_eq!(feature.status, CleanupStatus::Selectable);
+    assert!(feature.reasons.contains(&CleanupReason::UpstreamGone));
+    assert!(feature.reasons.contains(&CleanupReason::Merged));
+    assert!(feature.selected_by_default);
+    let runner = GitRunner::new(bare);
+    assert_eq!(
+        runner.rev_parse("refs/remotes/origin/feature").unwrap(),
+        None
+    );
+    assert_eq!(
+        runner.rev_parse("refs/heads/main").unwrap().as_ref(),
+        Some(initial)
+    );
+
+    let target = cleanup_target(feature);
+    let result = service
+        .delete_cleanup_items("main", &project, std::slice::from_ref(&target))
+        .unwrap();
+    assert_eq!(result.items[0].outcome, CleanupOutcome::Failed);
+    assert_eq!(
+        result.items[0].detail.as_deref(),
+        Some("branch_not_fully_merged")
+    );
+    assert_eq!(
+        runner.rev_parse("refs/heads/feature").unwrap().as_deref(),
+        Some(feature.head_sha.as_str())
+    );
+
+    let targets: Vec<_> = ["main", "master", "develop"]
+        .into_iter()
+        .map(|branch| {
+            let status = plan
+                .base_branches
+                .iter()
+                .find(|base| base.branch == branch)
+                .unwrap();
+            assert_eq!(status.worktree_id.is_some(), branch == "main");
+            assert_eq!(
+                status.state,
+                if branch == "develop" {
+                    BaseBranchState::Diverged
+                } else {
+                    BaseBranchState::Updatable
+                }
+            );
+            BaseBranchUpdateTarget {
+                branch: branch.into(),
+                tip: status.tip.clone(),
+                upstream_tip: status.upstream_tip.clone(),
+            }
+        })
+        .collect();
+    let result = service
+        .update_base_branches("main", &project, &targets)
+        .unwrap();
+    assert_eq!(result.items[0].outcome, BaseBranchUpdateOutcome::Updated);
+    assert_eq!(result.items[1].outcome, BaseBranchUpdateOutcome::Updated);
+    assert_eq!(result.items[2].outcome, BaseBranchUpdateOutcome::Skipped);
+    assert_eq!(result.items[2].detail.as_deref(), Some("diverged"));
+    for branch in ["main", "master"] {
+        assert_eq!(
+            runner
+                .rev_parse(&format!("refs/heads/{branch}"))
+                .unwrap()
+                .as_ref(),
+            Some(&updated)
+        );
+    }
+    assert_eq!(git.git(main, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read(main.join("shared.txt")).unwrap(),
+        b"remote change\n"
+    );
+    assert_eq!(runner.rev_parse("refs/heads/develop").unwrap(), Some(ahead));
+    let result = service
+        .delete_cleanup_items("main", &project, &[target])
+        .unwrap();
+    assert_eq!(result.items[0].outcome, CleanupOutcome::Deleted);
+    assert_eq!(runner.rev_parse("refs/heads/feature").unwrap(), None);
+    assert_cleanup_hooks_never_ran(&hooks);
 }
 
 fn changes(service: &NodService, id: &str) -> Vec<DiffFileSummary> {
@@ -956,6 +1408,18 @@ fn window_labels_scope_projects_search_worktrees_and_pull_requests() {
         ));
         assert!(matches!(
             service.list_pull_requests(label, &hidden.id),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.list_cleanup_candidates(label, &hidden.id, false),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.delete_cleanup_items(label, &hidden.id, &[]),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.update_base_branches(label, &hidden.id, &[]),
             Err(AppError::NotFound(_))
         ));
         assert!(matches!(

@@ -49,7 +49,7 @@
   * すべての読み取り系 Git サブプロセスに `GIT_OPTIONAL_LOCKS=0` と `-c core.quotepath=false` を付与し、裏で動作する AI エージェントの Git 操作と `index.lock` 競合を起こさない。
 * **安全性・セキュリティ**:
   * Tauri v2 の Capabilities と CSP で不要なシステム API・外部ネットワーク通信を遮断する。外部と通信するのは、GitHub PR 連携のために Rust 側から起動する `gh` CLI だけとする（WebView からは通信しない）。
-  * nod が Git に書き込むのは、PR の取り込み（`pr/<番号>` ブランチの worktree 作成）と、取り込んだ PR の fast-forward 更新だけとする。その間はフックと fsmonitor を無効にし、PR の中身のスクリプトを動かさない。
+  * nod が Git に書き込むのは、PR の取り込み（`pr/<番号>` ブランチの worktree 作成）、取り込んだ PR の fast-forward 更新、仕様 011 の片付け操作に限る。Git の書き込み時はフックと fsmonitor を無効にする。
   * すべてのファイル・ディレクトリ操作で `path_guard` により対象 `worktree.path` 配下（シンボリックリンク解決後）であることを厳密検証し、パストラバーサルを拒否する。
   * 外部エディタ起動は許可リスト制とし、任意コマンド実行（コマンドインジェクション）を防止する。
   * 統合ターミナルは起動時の `cwd` を検証済み `worktree.path` に固定し、セッション終了時およびアプリ終了時（`RunEvent::Exit`）に全子プロセスを確実に終了・回収する。
