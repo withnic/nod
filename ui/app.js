@@ -29,6 +29,7 @@ const state = {
   projectTrees: new Map(),
   displayedProjectTree: null,
   worktreeButtons: new Map(),
+  cleanup: null,
   viewRequest: 0,
   repoRequest: 0,
   searchRequest: 0,
@@ -73,6 +74,8 @@ function status(message, isError = false, node = $("status")) {
 }
 
 function renderWorktrees() {
+  if (state.cleanup) return;
+  $("toggle-cleanup").disabled = !state.projects.length || changingProjects;
   const list = $("worktrees");
   const focused = document.activeElement;
   const focusedTree = focused?.closest(".worktree-row")?.dataset.worktreeId;
@@ -136,6 +139,337 @@ function renderWorktrees() {
   const item = state.worktreeButtons.get(focusedTree);
   const control = focusedControl && item?.parentElement.querySelector(`[data-pr-control="${focusedControl}"]`);
   (control || item)?.focus({ preventScroll: true });
+}
+
+const cleanupReasons = {
+  merged: "merged",
+  upstream_gone: "upstream gone",
+  prunable: "prunable",
+};
+const cleanupDetails = {
+  protected: "protected",
+  dirty: "uncommitted changes",
+  unpushed: "unpushed commits",
+  locked: "locked",
+  not_found: "no longer found",
+  changed: "changed since listed",
+  stale_worktree_record: "select stale worktree records too",
+  branch_not_fully_merged: "not merged into local main — update it and retry",
+  worktree_remove_failed: "could not remove the worktree — check whether another app is using the folder",
+  worktree_remove_timeout: "worktree removal timed out — Fetch to reload candidates",
+  branch_delete_failed: "could not delete the local branch",
+  prune_failed: "could not prune stale worktree records",
+  up_to_date: "already up to date",
+  diverged: "has local commits",
+  update_failed: "could not fast-forward the branch",
+};
+
+function cleanupItemKey({ kind, worktree_id, branch }) {
+  return JSON.stringify([kind, worktree_id, branch]);
+}
+
+function cleanupItemName(item) {
+  if (item.kind === "stale_worktrees") return `Stale worktree records (${item.stale_count})`;
+  return item.branch ?? `HEAD@${item.head_sha.slice(0, 7) || "(unborn)"}`;
+}
+
+function cleanupResultText({ outcome, detail }) {
+  const label = outcome[0].toUpperCase() + outcome.slice(1);
+  return detail ? `${label} — ${cleanupDetails[detail]}` : label;
+}
+
+function cleanupRow(row, title, availability) {
+  const node = element(availability === "protected" ? "div" : "label", null, "cleanup-row");
+  const content = element("span");
+  if (availability !== "selectable") node.classList.add("is-unavailable");
+  if (availability === "protected") {
+    const lock = element("span", "🔒", "cleanup-lock");
+    lock.setAttribute("role", "img");
+    lock.setAttribute("aria-label", "Protected");
+    lock.title = "Protected";
+    node.append(lock);
+    content.append(element("span", title));
+  } else {
+    const check = element("input");
+    check.type = "checkbox";
+    check.checked = row.selected;
+    check.disabled = Boolean(state.cleanup.busy) || availability !== "selectable";
+    check.setAttribute("aria-label", title);
+    check.addEventListener("change", () => {
+      row.selected = check.checked;
+      updateCleanupControls();
+    });
+    node.append(check);
+    content.append(element("span", title));
+  }
+  node.append(content);
+  return { node, content };
+}
+
+function renderCleanupItem(project, row) {
+  const { item } = row;
+  const { node, content } = cleanupRow(row, `${project.name}: ${cleanupItemName(item)}`, item.status);
+  if (item.worktree_name) node.title = item.worktree_name;
+  const tags = element("span", null, "cleanup-tags");
+  if (item.kind !== "stale_worktrees") tags.append(element("span", item.kind, "cleanup-kind"));
+  const pr = item.pr;
+  for (const reason of item.reasons) {
+    const label = cleanupReasons[reason] ?? `PR #${pr.number} ${pr.state}`;
+    tags.append(element("span", label, "cleanup-tag"));
+  }
+  if (pr && !item.reasons.includes(`pr_${pr.state}`)) {
+    const suffix = pr.state === "open" ? "" : " · local commits differ";
+    tags.append(element("span", `PR #${pr.number} ${pr.state}${suffix}`, "cleanup-tag"));
+  }
+  if (tags.childNodes.length) content.append(tags);
+  if (item.blocked_by.length) {
+    content.append(element("span", item.blocked_by.map(block => cleanupDetails[block]).join(" · "), "cleanup-note"));
+  }
+  if (row.result) content.append(element("span", row.result, "cleanup-note error"));
+  return node;
+}
+
+function renderCleanup() {
+  const { groups } = state.cleanup;
+  const list = $("worktrees");
+  list.replaceChildren();
+  for (const group of groups.values()) {
+    const { project, plan } = group;
+    const section = element("section", null, "project-group cleanup-group");
+    section.setAttribute("aria-label", project.name);
+    if (group.bases.length) {
+      const bases = element("div", null, "cleanup-base");
+      for (const row of group.bases) {
+        const { branch, behind, upstream, state: availability } = row.item;
+        const title = `${project.name}: ${branch} — ${behind} behind ${upstream}`;
+        const { node, content } = cleanupRow(row, title, availability === "updatable" ? "selectable" : "blocked");
+        if (availability !== "updatable") {
+          content.append(element("span", cleanupDetails[availability], "cleanup-note"));
+        }
+        bases.append(node);
+      }
+      const update = button("Update", () => void updateCleanupBases(group));
+      update.dataset.cleanupUpdate = project.id;
+      update.setAttribute("aria-label", `Update (${project.name})`);
+      bases.append(update);
+      section.append(bases);
+    }
+    for (const result of group.baseResults) {
+      const style = result.outcome === "updated" ? "cleanup-result" : "error";
+      section.append(element("div", `${project.name}: ${result.branch} — ${cleanupResultText(result)}`,
+        `cleanup-note ${style}`));
+    }
+    if (group.error) section.append(element("div", group.error, "cleanup-note error"));
+    if (plan?.fetch === "failed") {
+      section.append(element("div", `${project.name}: Fetch failed. Showing candidates using existing refs.`, "cleanup-note error"));
+    }
+    if (plan && plan.github !== "ok" && plan.github !== "disabled") {
+      section.append(element("div", `${project.name}: PR status unavailable (gh could not be used).`, "cleanup-note"));
+    }
+    section.append(...group.items.map(row => renderCleanupItem(project, row)));
+    if (plan && !group.items.length) section.append(element("div", project.name + ": no cleanup items.", "project-empty"));
+    list.append(section);
+  }
+  if (!groups.size && !state.cleanup.busy) note(list, "No projects to clean up.");
+  updateCleanupControls();
+}
+
+function updateCleanupControls() {
+  const { busy, groups } = state.cleanup;
+  const rows = [...groups.values()].flatMap(group => group.items);
+  const count = rows.filter(row => row.selected).length;
+  $("toggle-cleanup").disabled = Boolean(busy);
+  $("refresh").disabled = Boolean(busy);
+  $("cleanup-fetch").disabled = Boolean(busy);
+  $("cleanup-cancel").disabled = Boolean(busy);
+  $("cleanup-default").disabled = Boolean(busy) || !rows.some(row => row.item.status === "selectable");
+  $("cleanup-clear").disabled = Boolean(busy) || !count;
+  $("cleanup-delete").disabled = Boolean(busy) || !count;
+  $("cleanup-delete").textContent = `Delete (${count})`;
+  for (const update of $("worktrees").querySelectorAll("[data-cleanup-update]")) {
+    const { bases } = groups.get(update.dataset.cleanupUpdate);
+    update.disabled = Boolean(busy) || !bases.some(row => row.selected);
+  }
+}
+
+async function runCleanupOperation(message, operation) {
+  const cleanup = state.cleanup;
+  if (!cleanup || cleanup.busy) return;
+  cleanup.busy = true;
+  const feedback = $("cleanup-status");
+  status(message, false, feedback);
+  renderCleanup();
+  try {
+    status(await operation() ?? "", false, feedback);
+  } catch (error) {
+    status(errorMessage(error), true, feedback);
+  } finally {
+    cleanup.deletingWorktreeIds = null;
+    cleanup.busy = false;
+    renderCleanup();
+  }
+}
+
+function cleanupRows(items, previous, key, selectable) {
+  const selections = new Map(previous.filter(row => selectable(row.item)).map(row => [key(row.item), row.selected]));
+  return items.map(item => ({
+    item,
+    selected: selectable(item) && (selections.get(key(item)) ?? item.selected_by_default),
+  }));
+}
+
+async function loadCleanupPlans(fetch, projects = state.projects) {
+  const { groups } = state.cleanup;
+  if (projects === state.projects) {
+    const ids = new Set(projects.map(project => project.id));
+    for (const id of groups.keys()) if (!ids.has(id)) groups.delete(id);
+  }
+  await Promise.all(projects.map(async project => {
+    const group = groups.get(project.id) ?? { items: [], bases: [], baseResults: [] };
+    groups.set(project.id, group);
+    group.project = project;
+    try {
+      const plan = await invoke("list_cleanup_candidates", { projectId: project.id, fetch });
+      group.items = cleanupRows(plan.items, group.items, cleanupItemKey, item => item.status === "selectable");
+      group.bases = cleanupRows(plan.base_branches, group.bases, item => item.branch, item => item.state === "updatable");
+      group.plan = plan;
+      group.error = "";
+    } catch (error) {
+      group.error = `${project.name}: Could not list cleanup candidates — ${errorMessage(error)}`;
+    }
+  }));
+}
+
+function updateCleanupBases(group) {
+  return runCleanupOperation("Updating base branches…", async () => {
+    const targets = group.bases.filter(row => row.selected).map(({ item: { branch, tip, upstream_tip } }) =>
+      ({ branch, tip, upstream_tip }));
+    const { items } = await invoke("update_base_branches", { projectId: group.project.id, targets });
+    group.baseResults = items;
+    renderCleanup();
+    await loadCleanupPlans(false, [group.project]);
+    await refreshRepository(true);
+  });
+}
+
+function cleanupSelection() {
+  return [...state.cleanup.groups.values()]
+    .map(group => ({ group, rows: group.items.filter(row => row.selected) }))
+    .filter(({ rows }) => rows.length);
+}
+
+function confirmCleanup() {
+  const selection = cleanupSelection();
+  if (!selection.length || state.cleanup.busy) return;
+  $("cleanup-confirm-items").replaceChildren(...selection.flatMap(({ group, rows }) =>
+    rows.map(({ item }) => {
+      let kind = "";
+      if (item.kind === "branch") kind = " (local branch)";
+      if (item.kind === "worktree") kind = item.branch ? " (worktree and local branch)" : " (worktree)";
+      return element("li", `${group.project.name}: ${cleanupItemName(item)}${kind}`);
+    })));
+  const bases = selection.flatMap(({ group }) =>
+    group.bases.filter(({ item }) => item.state === "updatable").map(({ item }) =>
+      element("li", `${group.project.name}: Local ${item.branch} is behind ${item.upstream}. Some branches may fail to delete. Use Update first.`)));
+  $("cleanup-confirm-bases").replaceChildren(...bases);
+  $("cleanup-confirm-bases").hidden = !bases.length;
+  $("cleanup-confirm").showModal();
+}
+
+function deleteCleanupSelection(closeWorktreeTabs) {
+  return runCleanupOperation("Deleting selected items…", async () => {
+    const selection = cleanupSelection();
+    const worktreeIds = new Set(selection.flatMap(({ rows }) =>
+      rows.filter(({ item }) => item.kind === "worktree").map(({ item }) => item.worktree_id)));
+    state.cleanup.deletingWorktreeIds = worktreeIds;
+    const tabsStillOpen = await closeWorktreeTabs(worktreeIds);
+    let deleted = 0;
+    let remaining = 0;
+    for (const { group, rows } of selection) {
+      const pending = rows.filter(row => {
+        if (!tabsStillOpen.has(row.item.worktree_id)) return true;
+        row.result = "Skipped — could not close all nod terminal tabs for this worktree";
+        remaining++;
+        return false;
+      });
+      // Prune first so branches with stale checkout records can be deleted in any batch.
+      pending.sort((a, b) => Number(b.item.kind === "stale_worktrees") - Number(a.item.kind === "stale_worktrees"));
+      for (let start = 0; start < pending.length; start += 200) {
+        const batch = pending.slice(start, start + 200);
+        const targets = batch.map(({ item: { kind, worktree_id, branch } }) => ({ kind, worktree_id, branch }));
+        try {
+          const { items } = await invoke("delete_cleanup_items", { projectId: group.project.id, targets });
+          const results = new Map(items.map(result => [cleanupItemKey(result.target), result]));
+          const removed = new Set();
+          for (const row of batch) {
+            const result = results.get(cleanupItemKey(row.item));
+            if (result?.outcome === "deleted") {
+              removed.add(row);
+              deleted++;
+            } else {
+              row.result = result ? cleanupResultText(result) : "Failed — no result returned";
+              remaining++;
+            }
+          }
+          group.items = group.items.filter(row => !removed.has(row));
+        } catch (error) {
+          for (const row of batch) row.result = `Failed — ${errorMessage(error)}`;
+          remaining += batch.length;
+        }
+      }
+    }
+    let refreshed;
+    do {
+      refreshed = await refreshRepository(true, null, { afterCleanupDelete: true });
+    } while (refreshed === false);
+    const summary = `Deleted ${deleted} · ${remaining} skipped or failed.`;
+    return refreshed ? summary : summary + " Could not refresh worktrees.";
+  });
+}
+
+function setupCleanup(closeWorktreeTabs) {
+  const dialog = $("cleanup-confirm");
+  const toggle = $("toggle-cleanup");
+  function toggleCleanup() {
+    if (state.cleanup?.busy || changingProjects) return;
+    const opening = !state.cleanup;
+    const deferredProjectId = state.cleanup?.deferredProjectId;
+    state.cleanup = opening ? { groups: new Map(), busy: false } : null;
+    toggle.setAttribute("aria-pressed", String(opening));
+    for (const id of ["cleanup-actions", "cleanup-status"]) $(id).hidden = !opening;
+    $("add-project").hidden = opening;
+    if (opening) {
+      ++state.worktreeNavigation;
+      state.worktreeButtons.clear();
+      void runCleanupOperation("Loading cleanup candidates…", () => loadCleanupPlans(false));
+    } else {
+      renderWorktrees();
+      toggle.focus({ preventScroll: true });
+      void refreshRepository(true, deferredProjectId);
+    }
+  }
+  toggle.addEventListener("click", toggleCleanup);
+  $("cleanup-cancel").addEventListener("click", toggleCleanup);
+  $("cleanup-fetch").addEventListener("click", () => {
+    void runCleanupOperation("Fetching cleanup candidates…", () => loadCleanupPlans(true));
+  });
+  for (const [id, useDefault] of [["cleanup-default", true], ["cleanup-clear", false]]) {
+    $(id).addEventListener("click", () => {
+      for (const group of state.cleanup.groups.values()) {
+        for (const row of group.items) {
+          row.selected = useDefault && row.item.status === "selectable" && row.item.selected_by_default;
+        }
+      }
+      renderCleanup();
+    });
+  }
+  $("cleanup-delete").addEventListener("click", confirmCleanup);
+  $("cleanup-confirm-cancel").addEventListener("click", () => dialog.close());
+  $("cleanup-confirm-form").addEventListener("submit", event => {
+    event.preventDefault();
+    dialog.close();
+    void deleteCleanupSelection(closeWorktreeTabs);
+  });
 }
 
 const githubUnavailable = {
@@ -526,6 +860,7 @@ async function refreshAfterPullRequestChange(projectId, updatedWorktreeId = null
 
 function selectPullRequest(projectId, pr) {
   const cache = pullRequestState(projectId);
+  if (state.cleanup) return;
   if (!state.githubEnabled || projectId !== state.project?.id || cache.operations.has(String(pr.number))) return;
   const select = id => {
     const worktree = state.worktrees.find(tree => tree.id === id);
@@ -571,10 +906,11 @@ function updatePullRequest(projectId, number, worktreeId, fromWorktrees) {
 let changingProjects = false;
 
 async function changeProjects(change, { cancelOnNull = false } = {}) {
-  if (changingProjects) return;
+  if (changingProjects || state.cleanup) return;
   changingProjects = true;
   $("add-project").disabled = true;
   $("refresh").disabled = true;
+  $("toggle-cleanup").disabled = true;
   try {
     const result = await change();
     if (cancelOnNull && result === null) return;
@@ -585,6 +921,7 @@ async function changeProjects(change, { cancelOnNull = false } = {}) {
     changingProjects = false;
     $("add-project").disabled = false;
     $("refresh").disabled = false;
+    $("toggle-cleanup").disabled = !state.projects.length;
   }
 }
 
@@ -616,7 +953,7 @@ async function readAfterViewedWrite(read) {
 }
 
 async function refreshRepository(reload = false, preferredProjectId = null,
-  { allPullRequests = false, updatedWorktreeId = null } = {}) {
+  { allPullRequests = false, updatedWorktreeId = null, afterCleanupDelete = false } = {}) {
   const request = ++state.repoRequest;
   if (reload) status("Refreshing repository…");
   try {
@@ -624,16 +961,41 @@ async function refreshRepository(reload = false, preferredProjectId = null,
     if (request !== state.repoRequest) return false;
     state.projects = workspace.projects;
     pruneRemovedProjectPolling();
-    const project = state.projects.find(item => item.id === (preferredProjectId ?? state.project?.id))
+    const cleanup = state.cleanup;
+    if (cleanup && preferredProjectId) cleanup.deferredProjectId = preferredProjectId;
+    const keepSelection = cleanup && !afterCleanupDelete;
+    const currentProject = state.projects.find(item => item.id === state.project?.id);
+    if (keepSelection && state.project && !currentProject) {
+      updateHistoryButtons();
+      if (reload) status("");
+      return true;
+    }
+    const targetProjectId = (cleanup ? null : preferredProjectId) ?? state.project?.id;
+    const project = state.projects.find(item => item.id === targetProjectId)
       ?? state.projects.find(item => item.id === workspace.active_project_id)
       ?? state.projects[0];
+    if (afterCleanupDelete && !project?.repo.worktrees.length) {
+      const other = state.projects.find(item => item.repo.worktrees.length);
+      if (other) {
+        const tree = other.repo.worktrees.find(tree => tree.branch === other.repo.default_branch) ?? other.repo.worktrees[0];
+        const selected = selectWorktree(tree.id, null, other.id, false, true);
+        updateHistoryButtons();
+        if (reload && selected) status("");
+        return selected;
+      }
+    }
     const sameProject = project?.id === state.project?.id;
     showProject(project, !allPullRequests);
     if (reload && sameProject) void loadProjectTree();
     updateHistoryButtons();
     const selected = state.worktrees.find(tree => tree.id === state.worktree?.id);
     if (!selected) {
-      selectWorktree(state.worktrees[0]?.id);
+      if (!keepSelection) {
+        const fallback = afterCleanupDelete
+          ? state.worktrees.find(tree => tree.branch === project?.repo.default_branch)
+          : null;
+        selectWorktree((fallback ?? state.worktrees[0])?.id, null, project?.id, false, afterCleanupDelete);
+      }
     } else {
       const scope = diffArgs();
       const pr = state.pullRequestRange;
@@ -682,7 +1044,8 @@ function projectForWorktree(id) {
   return state.projects.find(project => project.repo.worktrees.some(tree => tree.id === id));
 }
 
-function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest = false) {
+function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest = false, afterCleanupDelete = false) {
+  if (state.cleanup && !afterCleanupDelete) return false;
   const project = projectId
     ? state.projects.find(item => item.id === projectId)
     : projectForWorktree(id);
@@ -1167,6 +1530,7 @@ function navigateHistory(direction) {
     const location = state.history[index];
     const { worktreeId } = location.args;
     if (!locationAvailable(location)) continue;
+    if (state.cleanup && !location.source && state.worktree?.id !== worktreeId) return;
     state.historyIndex = index;
     updateHistoryButtons();
     if (!location.source && state.worktree?.id !== worktreeId) {
@@ -1902,6 +2266,10 @@ async function search(event) {
       const hit = button(null, () => {
         const alreadySelected = state.worktree?.id === match.worktree_id
           && (!match.project_id || state.project?.id === match.project_id);
+        if (!alreadySelected && state.cleanup) {
+          status("Close Clean up to switch worktrees.", true, feedback);
+          return;
+        }
         if (!alreadySelected && !selectWorktree(match.worktree_id, null, match.project_id)) {
           status("The worktree is unavailable. Refresh the workspace and try again.", true, feedback);
           return;
@@ -2059,8 +2427,12 @@ function setupTerminalPane() {
     }
   }
 
-  async function closeTab(tab) {
-    if (tab.phase === "closing") return;
+  function closeTab(tab) {
+    tab.closing ??= finishClosingTab(tab);
+    return tab.closing;
+  }
+
+  async function finishClosingTab(tab) {
     tab.phase = "closing";
     tab.term.options.disableStdin = true;
     tabStatus(tab, "Closing shell…");
@@ -2069,8 +2441,9 @@ function setupTerminalPane() {
       if (tab.sessionId) await invoke("pty_close", { sessionId: tab.sessionId });
     } catch (error) {
       tab.phase = "ended";
+      tab.closing = null;
       tabStatus(tab, errorMessage(error), true);
-      return;
+      return false;
     }
     const index = tabs.indexOf(tab);
     tabs.splice(index, 1);
@@ -2080,11 +2453,12 @@ function setupTerminalPane() {
     tab.output.remove();
     if (active === tab) selectTab(tabs[index] ?? tabs.at(-1) ?? null);
     else updateControls();
+    return true;
   }
 
   function openTab() {
     const worktree = state.worktree;
-    if (newTab.disabled || !worktree) return;
+    if (newTab.disabled || !worktree || state.cleanup?.deletingWorktreeIds?.has(worktree.id)) return;
     const [accent, background] = palette[nextTab % palette.length];
     // Same "project: branch" naming as the Worktrees list.
     const project = projectForWorktree(worktree.id)?.name;
@@ -2103,7 +2477,7 @@ function setupTerminalPane() {
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     const tab = {
-      output, term, fit, background, worktreePath: worktree.path, worktreeLabel,
+      output, term, fit, background, worktreeId: worktree.id, worktreePath: worktree.path, worktreeLabel,
       phase: "starting",
       message: "Starting shell…",
       writes: Promise.resolve(),
@@ -2350,7 +2724,7 @@ function setupTerminalPane() {
     }, { capture: true });
   }
 
-  return (location, worktreePath, showTerminal) => {
+  function sendToTerminal(location, worktreePath, showTerminal) {
     const tab = active;
     clearTimeout(sentMessageTimer);
     if (tab?.phase !== "running") {
@@ -2372,7 +2746,14 @@ function setupTerminalPane() {
         if ($("status").textContent === message) status("");
       }, 4000);
     }
-  };
+  }
+
+  async function closeWorktreeTabs(ids) {
+    const matching = tabs.filter(tab => ids.has(tab.worktreeId));
+    const closed = await Promise.all(matching.map(closeTab));
+    return new Set(matching.filter((_, index) => !closed[index]).map(tab => tab.worktreeId));
+  }
+  return { sendToTerminal, closeWorktreeTabs };
 }
 
 const historyShortcutDefaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
@@ -2881,7 +3262,7 @@ function setupLayout(updateShortcuts) {
 }
 
 function setup() {
-  const sendToTerminal = setupTerminalPane();
+  const { sendToTerminal, closeWorktreeTabs } = setupTerminalPane();
   const shortcuts = setupShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
   const layout = setupLayout(shortcuts.update);
   if (!invoke) {
@@ -2889,6 +3270,7 @@ function setup() {
     return;
   }
   const settingsReady = layout.ready;
+  setupCleanup(closeWorktreeTabs);
   setupViewerSelection((location, path) => sendToTerminal(location, path, layout.showTerminal));
   void settingsReady.then(() => { $("open-shortcuts").disabled = false; });
   $("add-project").addEventListener("click", () =>
@@ -2979,7 +3361,7 @@ function setup() {
   });
 
   window.addEventListener("keydown", event => {
-    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open) return;
+    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open) return;
     if (shortcuts.handle(event)) return;
     const mac = /Mac/.test(navigator.platform);
     if (!event.isComposing && !document.querySelector("dialog[open]")
@@ -3008,7 +3390,7 @@ function setup() {
     if (command && ((!event.shiftKey && key === "p") || (event.shiftKey && key === "f"))) {
       event.preventDefault();
       openSearch(key === "p" ? "file" : "grep");
-    } else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !$("search").open) {
+    } else if (!state.cleanup && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !$("search").open) {
       // Alt+digit can produce a different character on macOS keyboard layouts.
       const digit = /^Digit([1-9])$/.exec(event.code)?.[1];
       const worktree = state.worktrees[Number(digit) - 1];

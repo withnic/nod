@@ -180,6 +180,21 @@ The PR range starts at the worktree's merge-base with your local tracking ref
 for the default branch. The diff can differ from GitHub's when the PR targets
 another branch or your local tracking ref is stale.
 
+## Clean up worktrees and local branches
+
+Use the broom button in **Worktrees** to list cleanup candidates in every open project.
+The initial selection includes eligible branches merged into the default branch,
+merged or closed PRs that match the local commit, branches whose upstream is gone,
+and stale worktree records. Open PRs and branches still in progress start unchecked.
+The default branch, `main`, `master`, `develop`, the repository's primary worktree,
+and branch names matching `worktree_cleanup.protected_branches` in `settings.jsonc`
+(for example, `release/*`) are protected.
+
+Use **Fetch** to refresh remote-tracking refs and **Update** to fast-forward any
+selected base branches that are behind. Review the checkboxes, then choose
+**Delete** and confirm. nod closes terminal tabs for selected worktrees and
+deletes local items only. Remote branches remain untouched.
+
 ## Send selected lines to the terminal
 
 Click a line number to select one line, Shift-click a second number to select a

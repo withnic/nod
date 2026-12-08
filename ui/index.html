@@ -89,8 +89,17 @@
         <div class="toolbar">
           <button id="add-project" type="button" aria-label="Add project" title="Add project">+</button>
           <button id="refresh" class="icon-button" type="button" aria-label="Refresh worktrees" title="Refresh worktrees"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
+          <button id="toggle-cleanup" class="icon-button" type="button" aria-label="Clean up" title="Clean up" aria-pressed="false" aria-controls="cleanup-actions worktrees" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 3-8 8m-1 0 3 3m-3-3c-2 0-3 1-4 3l-3 4 4 3c3-1 5-4 6-7m-5 1-3 4m5-2-3 4"/></svg></button>
         </div>
       </header>
+      <div id="cleanup-actions" class="toolbar" role="group" aria-label="Clean up actions" hidden>
+        <button id="cleanup-fetch" type="button">Fetch</button>
+        <button id="cleanup-default" type="button">Select default</button>
+        <button id="cleanup-clear" type="button">Clear</button>
+        <button id="cleanup-delete" type="button">Delete (0)</button>
+        <button id="cleanup-cancel" type="button">Cancel</button>
+      </div>
+      <p id="cleanup-status" role="status" hidden></p>
       <div id="worktrees"></div>
     </section>
     <section id="panel-pull-requests" class="panel" aria-labelledby="pull-requests-title" hidden>
@@ -238,6 +247,18 @@
     </div>
     <p id="shortcut-status" role="status">Select a shortcut, then press a new key combination.</p>
     <button id="reset-shortcuts" type="button">Reset defaults</button>
+  </dialog>
+  <dialog id="cleanup-confirm" aria-labelledby="cleanup-confirm-title" aria-describedby="cleanup-confirm-effects">
+    <form id="cleanup-confirm-form">
+      <h2 id="cleanup-confirm-title">Delete selected items?</h2>
+      <ul id="cleanup-confirm-items"></ul>
+      <p id="cleanup-confirm-effects">nod will close terminal tabs for these worktrees. Remote branches will remain untouched.</p>
+      <ul id="cleanup-confirm-bases" hidden></ul>
+      <div class="toolbar">
+        <button id="cleanup-confirm-cancel" type="button" autofocus>Cancel</button>
+        <button id="cleanup-confirm-delete" type="submit">Delete</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="terminal-rename" aria-labelledby="terminal-rename-title">
     <form id="terminal-rename-form">
