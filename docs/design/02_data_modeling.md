@@ -329,6 +329,7 @@ pub struct LspServerConfig {
 * **片付け IPC**（仕様 011。すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
   * `list_cleanup_candidates(project_id: String, fetch: bool) -> Result<CleanupPlan, AppError>`（`fetch` が真なら先に `git fetch --all --prune`。fetch・`gh` の失敗はエラーにせず `CleanupPlan.fetch` / `github` で返す）
   * `delete_cleanup_items(project_id: String, targets: Vec<CleanupTarget>) -> Result<CleanupResult, AppError>`（`targets` は 1〜200 件。Core が分類を取り直し、`Selectable` のものだけを消す。対象ごとの結果は `Deleted` / `Skipped` / `Failed` と分類済みの理由で返す）
+  * `update_base_branches(project_id: String, targets: Vec<BaseBranchUpdateTarget>) -> Result<BaseBranchUpdateResult, AppError>`（`targets` は 1〜8 件。Core が遅れているベースブランチを取り直し、`Updatable` で先頭が一覧と同じものだけを fast-forward する）
   * 型と分類の規則は `docs/specs/011_worktree_cleanup.md` §3.1〜§3.2。
 * **Project Files IPC**（仕様 009）:
   * `list_project_tree(project_id: String, dir: Option<String>) -> Result<Vec<ProjectTreeEntry>, AppError>`（`root_dir` からの相対パス。worktree のフォルダには `worktree: { worktree_id, branch }` を付ける。worktree の中のパスは `InvalidInput`、`.git` / `.bare` は出さない）

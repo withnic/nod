@@ -19,14 +19,14 @@
 ## 今回の実装タスク
 
 1. **`src-tauri/src/infra/git_runner.rs`**: `GitRunner` に `CleanupGitPort` を実装する（仕様 §3.4）。
-   * 読み取り（`for-each-ref`・`merge-base --is-ancestor`・`rev-parse --verify --quiet`・`rev-list --first-parent --parents`（`first_parent_boundary`）・`rev-list --count`）は既存の共通設定とメタデータ出力の LF 正規化を使う。ブランチは `refs/heads/<branch>` の完全な名前で渡す。
-   * 書き込み（`fetch --all --prune`・`worktree remove`（`--force` なし）・`worktree prune`・`branch -d` / `-D`）には `-c core.hooksPath=<空の一時ディレクトリ>` を足し、一時ディレクトリは呼び出し後に消す。`fetch` には `-c gc.auto=0 -c maintenance.auto=false` も足す。ブランチ名・パスは `--` の後ろに置く。
+   * 読み取り（`for-each-ref`・`merge-base --is-ancestor`・`rev-parse --verify --quiet`・`rev-list --first-parent --parents`（`first_parent_boundary`）・`rev-list --count`・`rev-list --left-right --count`（`ahead_behind`））は既存の共通設定とメタデータ出力の LF 正規化を使う。ブランチは `refs/heads/<branch>` の完全な名前で渡す。
+   * 書き込み（`fetch --all --prune`・`worktree remove`（`--force` なし）・`worktree prune`・`branch -d` / `-D`・`update-ref refs/heads/<branch> <新> <旧>`・対象の worktree を cwd にした `merge --ff-only --no-edit <sha>`）には `-c core.hooksPath=<空の一時ディレクトリ>` を足し、一時ディレクトリは呼び出し後に消す。`fetch` には `-c gc.auto=0 -c maintenance.auto=false` も足す。ブランチ名・パスは `--` の後ろに置く。
    * タイムアウトは仕様 §3.4 のとおり（`fetch` 60 秒・`worktree remove` 120 秒・`first_parent_boundary` / `count_unreachable` は既存の長い方・ほかは既存の単発 5 秒）。
    * `branch -d` の「not fully merged」を既存の `LC_ALL=C` のもとで見分けて `NotFullyMerged` にし、ほかの失敗は stderr を載せない `GitCommandFailed` にする。
 2. **`src-tauri/src/infra/gh_runner.rs`**: `list_all_prs` を仕様 §3.4 のとおりにする（18a で最小実装を足していれば仕上げる）。
-3. **`src-tauri/src/app.rs`**: `Project` に `CleanupService`（`RepoService` と同じ `GitRunner` を渡す）を持たせ、`NodService` に `list_cleanup_candidates(label, project_id, fetch)` / `delete_cleanup_items(label, project_id, targets)` を足す（`resolve_project(label, project_id)` で引き、`GithubService`（`github.enabled` が偽なら `None`）・`protected_branches` を渡すだけ）。
-4. **`src-tauri/src/commands/git_cmds.rs`・`lib.rs`**: IPC `list_cleanup_candidates(project_id, fetch)` と `delete_cleanup_items(project_id, targets)` を足し（ウィンドウのラベルを取り、`spawn_blocking`）、仕様 §3.6 の入力検証を行う。`generate_handler!` に登録する（計 28 個）。
-5. **`src-tauri/tests/architecture.rs`**: 登録コマンド数の期待値を 28 にする。
+3. **`src-tauri/src/app.rs`**: `Project` に `CleanupService`（`RepoService` と同じ `GitRunner` を渡す）を持たせ、`NodService` に `list_cleanup_candidates(label, project_id, fetch)` / `delete_cleanup_items(label, project_id, targets)` / `update_base_branches(label, project_id, targets)` を足す（`resolve_project(label, project_id)` で引き、`GithubService`（`github.enabled` が偽なら `None`）・`protected_branches` を渡すだけ）。
+4. **`src-tauri/src/commands/git_cmds.rs`・`lib.rs`**: IPC `list_cleanup_candidates(project_id, fetch)`・`delete_cleanup_items(project_id, targets)`・`update_base_branches(project_id, targets)` を足し（ウィンドウのラベルを取り、`spawn_blocking`）、仕様 §3.6 の入力検証を行う。`generate_handler!` に登録する（計 29 個）。
+5. **`src-tauri/tests/architecture.rs`**: 登録コマンド数の期待値を 29 にする。
 
 ## テスト要件
 

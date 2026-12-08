@@ -19,6 +19,7 @@ Worktrees パネルに **Clean up** モードを足し、よくある基準（�
   * **branch**: worktree を持たないローカルブランチ。
   * **stale worktree records**: フォルダが消えた worktree の記録（`git worktree list` の `prunable`）。プロジェクトごとに 1 行にまとめ、消すと `git worktree prune` する。
 * 各候補を **保護（Protected）**・**消せない（Blocked）**・**選べる（Selectable）** のどれかに分け、選べるもののうち基準に当たるものに最初からチェックを入れる。
+* **ローカルのベースブランチの更新**: 片付けモードの一番上に、ローカルの `main`・`master`・`develop`（と既定ブランチ）のうち追跡先（例: `origin/main`）より遅れているものを出す。ユーザーが更新するものを選んで **Update** を押すと、fast-forward だけで追跡先に合わせる。`git branch -d` はローカルの `main`（追跡先か `.bare` の `HEAD`）と比べるため、先に合わせておくと `origin/main` にマージ済みのブランチを `-d` で消せる（§3.1.6）。
 * 片付けモードの **Fetch** ボタンで `git fetch --all --prune` を走らせ、リモートのブランチが消えたかを最新にしてから候補を出し直す（自動では fetch しない）。
 * **Delete** で確認ダイアログを出し、OK で選んだものを消す。結果（消せた・飛ばした・失敗）を候補ごとに表示する。
 * `settings.jsonc` に `worktree_cleanup.protected_branches`（保護するブランチ名のパターン）を足す。
@@ -26,7 +27,8 @@ Worktrees パネルに **Clean up** モードを足し、よくある基準（�
 ### Out-of-Scope
 * リモートのブランチ（`git push --delete`）・GitHub の PR への書き込み。
 * 未コミットの変更がある worktree・push していないコミットがあるブランチの削除（`git worktree remove --force` / 根拠のない `git branch -D`）。
-* 自動での片付け（起動時・定期実行）と自動の `fetch`。
+* 自動での片付け（起動時・定期実行）と自動の `fetch`・自動のベースブランチ更新。
+* ベースブランチの fast-forward でない更新（`reset`・`rebase`・`branch -f`・追跡先より進んだブランチを合わせること）。
 * Settings ダイアログでの `protected_branches` の編集 UI（`settings.jsonc` を直接編集する）。
 * CLI からの片付け（操作の入口は nod のウィンドウだけ、という 03 の方針を守る）。
 
@@ -82,6 +84,15 @@ detached HEAD の worktree はブランチを持たないので `merged` / PR / 
 #### 3.1.5 並び順
 プロジェクトの中で、worktree（Worktrees 一覧と同じ順）→ branch（名前順）→ stale worktree records の順。
 
+#### 3.1.6 遅れているローカルのベースブランチ
+* 対象はローカルブランチのうち、名前が既定ブランチ・`main`・`master`・`develop` のどれかで、追跡先が設定されていて消えていない（`upstream_gone` でない）もの。`protected_branches` のパターンに一致するだけのブランチは対象にしない。
+* `git rev-list --left-right --count refs/heads/<branch>...<upstream>` で、追跡先にないコミット数（`ahead`）と追跡先より遅れているコミット数（`behind`）を取る。`behind == 0` のものは出さない。
+* 状態（`BaseBranchState`）は次の順に決める。
+  * `diverged`: `ahead > 0`（ローカルにだけあるコミットがある。fast-forward できないので更新しない）。
+  * `dirty`: そのブランチを checkout している worktree の `dirty_count > 0`、または lock されている。
+  * `updatable`: それ以外。`selected_by_default = true`。
+* 更新するかはユーザーが決める（自動では更新しない）。片付けの候補の分類（`merged` など）は比較用 ref（`origin/main` 等）で判定するので、ベースブランチを更新してもしなくても変わらない。変わるのは `git branch -d` が通るかどうかだけ。
+
 ### 3.2 データ構造（Core）
 
 ```rust
@@ -133,8 +144,48 @@ pub struct CleanupPlan {
     pub default_branch: String,
     pub github: CleanupGithubStatus,
     pub fetch: Option<CleanupFetchOutcome>, // fetch しなかったら None（失敗しても候補は出す）
+    pub base_branches: Vec<BaseBranchStatus>, // §3.1.6。遅れているものだけ
     pub items: Vec<CleanupItem>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseBranchState { Updatable, Diverged, Dirty }
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct BaseBranchStatus {
+    pub branch: String,                  // 例: "main"
+    pub upstream: String,                // 短い名前。例: "origin/main"
+    pub tip: String,                     // ローカルの先頭（40 桁）
+    pub upstream_tip: String,            // 追跡先の先頭（40 桁）
+    pub ahead: usize,
+    pub behind: usize,
+    pub worktree_id: Option<String>,     // checkout している worktree（なければ None）
+    pub state: BaseBranchState,
+    pub selected_by_default: bool,       // state == Updatable
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct BaseBranchUpdateTarget {
+    pub branch: String,
+    pub tip: String,                     // 一覧で見たローカルの先頭
+    pub upstream_tip: String,            // 一覧で見た追跡先の先頭
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseBranchUpdateOutcome { Updated, Skipped, Failed }
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct BaseBranchUpdateItem {
+    pub branch: String,
+    pub outcome: BaseBranchUpdateOutcome,
+    /// "not_found", "up_to_date", "diverged", "dirty", "changed", "update_failed" のどれか。
+    pub detail: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct BaseBranchUpdateResult { pub project_id: String, pub items: Vec<BaseBranchUpdateItem> }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct CleanupTarget {
@@ -177,6 +228,9 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
   * `remove_worktree(&self, path) -> Result<(), AppError>`: `git worktree remove -- <path>`（`--force` なし）。タイムアウトは `AppError::Timeout`。
   * `delete_branch(&self, branch, force: bool) -> Result<DeleteBranchOutcome, AppError>`: `git branch -d -- <branch>`（`force` のとき `-D`）。`DeleteBranchOutcome { Deleted, NotFullyMerged }`。`-d` が「完全にはマージされていない」で断ったら `NotFullyMerged` を返す。
   * `prune_worktrees(&self) -> Result<(), AppError>`: `git worktree prune`。
+  * `ahead_behind(&self, branch, upstream) -> Result<(usize, usize), AppError>`: §3.1.6 の `rev-list --left-right --count`。
+  * `update_branch_ref(&self, branch, new_sha, old_sha) -> Result<(), AppError>`: checkout されていないブランチを `git update-ref refs/heads/<branch> <new_sha> <old_sha>` で動かす（`old_sha` と違えば Git が断る）。fast-forward であることは Core が `is_ancestor(old_sha, new_sha)` で確かめてから呼ぶ。
+  * `fast_forward_worktree(&self, worktree_path, new_sha) -> Result<(), AppError>`: checkout されているブランチを、その worktree で `git merge --ff-only --no-edit <new_sha>` で進める（作業ツリーとインデックスも合わせるため `update-ref` は使わない）。
 * `RepoService` に `worktree_entries(&self) -> Result<Vec<WorktreeEntry>, AppError>`（新しい `git worktree list` を `parse_worktree_list` した生の一覧。bare・prunable を含む）を pub で足す。`cleanup` は worktree の一覧・ブランチの有無・`is_bare` をここから取り、`dirty_count` は `RepoService::list_worktrees` の結果を正規化済みパス（`worktree_id`）で結び付けて使う。既定ブランチは `RepoService::resolve_default_branch`（`merge_base_ref` を含む）を使う。
 * `cleanup/service.rs` の `CleanupService`:
   * `CleanupService::new(git: Arc<dyn CleanupGitPort>)`。`GitRunner` はリポジトリごとに作られるので、`CleanupService` もプロジェクトごとに作り（`app.rs` の `Project` に `RepoService` と同じ `GitRunner` を渡して持たせる）、`delete` は `CleanupService` が持つ 1 つの `std::sync::Mutex` で直列化する（＝プロジェクトごとの直列化）。
@@ -190,20 +244,24 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
     2. `Branch`: §3.3.1 のブランチ削除。
     3. `StaleWorktrees`: `prune_worktrees`（失敗は `Failed("prune_failed")`）。
   * 処理順は `StaleWorktrees` → `Worktree` → `Branch`（記録を prune してから、その記録が checkout していたブランチを消せるようにするため）。prune で worktree を持たなくなったブランチのうち、`targets` にないものは消さない。
+  * `update_base_branches(&self, project_id, repo_service, targets: &[BaseBranchUpdateTarget]) -> Result<BaseBranchUpdateResult, AppError>`: §3.1.6 の一覧を取り直して突き合わせる（`delete` と同じ `Mutex` で直列化）。
+    * 一覧にない → `Skipped("not_found")`（遅れていなければ `Skipped("up_to_date")`）。`Diverged` → `Skipped("diverged")`。`Dirty` → `Skipped("dirty")`。`tip` か `upstream_tip` が一覧で見た値と違う → `Skipped("changed")`。
+    * `Updatable` は `is_ancestor(tip, upstream_tip)` を確かめてから、worktree があれば `fast_forward_worktree`、なければ `update_branch_ref(branch, upstream_tip, tip)`。失敗は `Failed("update_failed")` にして次へ進む。
 * `GithubService` に `list_pr_states(&self, repo_service: &RepoService) -> Result<Option<GhOutcome<Vec<PrState>>>, AppError>`（`None` は `gh` を動かす worktree がない＝`CleanupGithubStatus::NoWorktree`。cwd の選び方は `list_pull_requests` の `gh_worktree` と共通にする。`Err` は `plan` が `Failed` にして続ける）を、`GhPort` に `list_all_prs(&self, cwd) -> Result<GhOutcome<String>, AppError>` を、`github/model.rs` に `parse_pr_states(json) -> Result<Vec<PrState>, AppError>`（`PrState { number, state, head_ref, head_sha, is_cross_repository }`）を足す。
 
 #### 3.3.1 ブランチの削除
-1. `git branch -d -- <branch>` を試す。Git の `-d` は追跡先（なければ実行場所の `HEAD`。bare なら `.bare` の `HEAD`）と比べるため、`origin/main` にはマージ済みでもローカルの `main` が古い・追跡先が消えた（`upstream_gone`）ブランチは断られる。
-2. `NotFullyMerged` で断られたとき、次の両方を満たせば `git branch -D -- <branch>` で消す。
-   * 消す根拠がある: 新しい分類で、そのブランチのコミットがすべて比較用 ref か `refs/remotes/*` から届く（`count_unreachable == 0`）、または PR が `MERGED` / `CLOSED` でその `headRefOid == tip`（squash マージ・GitHub に残っている PR）。§3.1.2 の `unpushed` でない根拠と同じ。
+1. `git branch -d -- <branch>` を試す。Git の `-d` は追跡先（なければ実行場所の `HEAD`。bare なら `.bare` の `HEAD`）と比べるため、`origin/main` にはマージ済みでもローカルの `main` が古いと断られる。これは §3.1.6 でローカルの `main` を先に更新して解消する（`-D` に広げない）。
+2. `NotFullyMerged` で断られたとき、次の両方を満たすときだけ `git branch -D -- <branch>` で消す。
+   * squash マージを確かめた: そのブランチの PR が `MERGED` で、その `headRefOid == tip`。
    * 直前の `rev_parse("refs/heads/<branch>")` が、新しい分類の `head_sha` と同じ（分類の後でコミットが足されていない）。違えば `Skipped("changed")`。
-3. それ以外は消さずに `Failed("branch_not_fully_merged")`。`-d` / `-D` のほかの失敗は `Failed("branch_delete_failed")`。
+3. それ以外は消さずに `Failed("branch_not_fully_merged")`（`pr_closed`・`upstream_gone` で `-d` に断られたものもここに入る。UI はローカルのベースブランチが遅れていればその更新を案内する）。`-d` / `-D` のほかの失敗は `Failed("branch_delete_failed")`。
 
 ### 3.4 Infra（`src-tauri/src/infra/git_runner.rs`, `gh_runner.rs`）
 
 * `GitRunner` が `CleanupGitPort` を実装する。リポジトリ全体のコマンドは既存どおり `GitRunner::new(git_dir)` の場所（bare なら `.bare`、通常リポジトリなら本体）で動かす。
-* 書き込みのコマンド（`fetch`・`worktree remove`・`worktree prune`・`branch -d/-D`）には、既存の共通設定（`GIT_OPTIONAL_LOCKS=0`・`GIT_TERMINAL_PROMPT=0`・`core.fsmonitor=false` 等）に加えて `-c core.hooksPath=<空の一時ディレクトリ>` を渡し、`reference-transaction` などのフックを動かさない。一時ディレクトリは呼び出し後に消す。`fetch` にはさらに `-c gc.auto=0 -c maintenance.auto=false` を渡し、fetch の後の自動メンテナンスでタイムアウトしないようにする。
-* タイムアウト: `fetch` 60 秒、`worktree remove` 120 秒（`.gitignore` された `target/` などのビルド成果物も一緒に消すため、Windows では時間がかかる）、ほかは既存の単発 5 秒（`first_parent_boundary`・`count_unreachable` は古いブランチで長い履歴をたどるので既存の長い方の 10 秒）。
+* 書き込みのコマンド（`fetch`・`worktree remove`・`worktree prune`・`branch -d/-D`・`update-ref`・`merge --ff-only`）には、既存の共通設定（`GIT_OPTIONAL_LOCKS=0`・`GIT_TERMINAL_PROMPT=0`・`core.fsmonitor=false` 等）に加えて `-c core.hooksPath=<空の一時ディレクトリ>` を渡し、`reference-transaction` などのフックを動かさない。一時ディレクトリは呼び出し後に消す。`fetch` にはさらに `-c gc.auto=0 -c maintenance.auto=false` を渡し、fetch の後の自動メンテナンスでタイムアウトしないようにする。
+* `merge --ff-only` は対象の worktree を cwd にして動かし、`-c core.hooksPath=<空の一時ディレクトリ>` で `post-merge` などのフックを動かさない。
+* タイムアウト: `fetch` 60 秒、`worktree remove` 120 秒、`merge --ff-only` 60 秒（`.gitignore` された `target/` などのビルド成果物も一緒に消すため、Windows では時間がかかる）、ほかは既存の単発 5 秒（`first_parent_boundary`・`count_unreachable` は古いブランチで長い履歴をたどるので既存の長い方の 10 秒）。
 * 失敗は stderr を載せずに `GitCommandFailed`（サブコマンド名・終了コード・分類のみ）。`branch -d` の「not fully merged」だけは終了コードと stderr の決まり文句（`not fully merged`）で見分けて `NotFullyMerged` にする（既存の共通設定の `LC_ALL=C` で英語で出る）。
 * `GhRunner` が `list_all_prs` を実装する（`gh pr list --state all --limit 200 --json number,state,headRefName,headRefOid,isCrossRepository`、タイムアウト 20 秒、既存の環境変数と分類を使う）。
 
@@ -221,13 +279,14 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
 * `settings_repo.rs` の `render_template` に上の説明コメントを足す。`SettingsChanges` には足さない（UI から保存しない）。
 * Settings ダイアログなどがほかの項目を保存したとき（`save_app_settings` の `changes` / `settings`）も、読み込んだ `worktree_cleanup.protected_branches` を消さない（`changes` は読み込んだ設定に当てるので残る。`settings` で丸ごと渡す経路も、UI は `get_app_settings` で受け取った値をそのまま返す）。
 
-### 3.6 IPC（`src-tauri/src/commands/git_cmds.rs`。IPC コマンドは 26 → 28 個）
+### 3.6 IPC（`src-tauri/src/commands/git_cmds.rs`。IPC コマンドは 26 → 29 個）
 
 * `list_cleanup_candidates(project_id: String, fetch: bool) -> Result<CleanupPlan, AppError>`
 * `delete_cleanup_items(project_id: String, targets: Vec<CleanupTarget>) -> Result<CleanupResult, AppError>`
-* どちらも `spawn_blocking`。WebView からパス文字列は受け取らない（worktree は `worktree_id`、ブランチは名前で指定し、Core が新しい一覧と突き合わせる）。
+* `update_base_branches(project_id: String, targets: Vec<BaseBranchUpdateTarget>) -> Result<BaseBranchUpdateResult, AppError>`
+* どれも `spawn_blocking`。WebView からパス文字列は受け取らない（worktree は `worktree_id`、ブランチは名前で指定し、Core が新しい一覧と突き合わせる）。
 * 既存の `list_pull_requests` と同じく呼び出し元のウィンドウのラベルを取り、`NodService::resolve_project(label, project_id)` でそのウィンドウに開いているプロジェクトに限る（ほかのウィンドウのプロジェクトは `NotFound`）。
-* 入力検証（Presentation）: `targets` は 1〜200 件。`kind` に合わない欄の組み合わせ（`Worktree` で `worktree_id` がない、`Branch` で `branch` がない・`worktree_id` がある、`StaleWorktrees` で `worktree_id` / `branch` がある）、`worktree_id` が 16 桁小文字 hex でない、`branch`（`Worktree` の任意の `branch` も含む）が空・256 バイト超・制御文字を含む・`-` で始まるものは `InvalidInput`。
+* 入力検証（Presentation）: `targets` は 1〜200 件。`kind` に合わない欄の組み合わせ（`Worktree` で `worktree_id` がない、`Branch` で `branch` がない・`worktree_id` がある、`StaleWorktrees` で `worktree_id` / `branch` がある）、`worktree_id` が 16 桁小文字 hex でない、`branch`（`Worktree` の任意の `branch` も含む）が空・256 バイト超・制御文字を含む・`-` で始まるものは `InvalidInput`。`update_base_branches` の `targets` は 1〜8 件で、`branch` は同じ規則、`tip` / `upstream_tip` は 40 桁小文字 hex でなければ `InvalidInput`。
 * `NodService`（`app.rs`）は `project_id` から `Project`（`RepoService`・`CleanupService`）を引き、`GithubService`（`github.enabled` が偽なら `None`）・設定の `protected_branches` を渡して `CleanupService` を呼ぶだけにする。
 
 ### 3.7 UI（`ui/index.html`, `ui/app.js`, `ui/style.css`）
@@ -238,12 +297,13 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
   * `Selectable` はチェックボックス付き。`selected_by_default` を初期値にする。
   * `Blocked` は無効のチェックボックスと理由（`uncommitted changes`・`locked`・`unpushed commits`）。
   * `Protected` は鍵の印でチェックボックスなし。
+  * **ローカルのベースブランチ**: 一覧の一番上（プロジェクトごと）に、`base_branches` を `main — 3 behind origin/main` の形で出す。`Updatable` はチェックボックス付き（初期値は `selected_by_default`）、`Diverged` / `Dirty` は無効のチェックボックスと理由（`has local commits` / `uncommitted changes`）。`Update` ボタンで、チェックしたものを `update_base_branches` に渡し（一覧で見た `tip` / `upstream_tip` を付ける）、結果を出してから一覧を出し直す。遅れているものがなければこの欄は出さない。
   * `Fetch` は全プロジェクトに `fetch: true` で呼び直す（ユーザーが変えたチェックは、同じ候補が残っていればそのまま）。`fetch` が `failed` なら「Fetch に失敗しました（候補は前回の取得のまま）」を出す。
   * `github` が `ok` / `disabled` 以外なら「PR の状態は使っていません（gh が使えません）」を出す。
-* `Delete (N)` は確認ダイアログを出す。消す worktree・ブランチを並べ、「nod のターミナルで開いているタブは閉じます」「リモートのブランチは消しません」と書く。OK で:
+* `Delete (N)` は確認ダイアログを出す。消す worktree・ブランチを並べ、「nod のターミナルで開いているタブは閉じます」「リモートのブランチは消しません」と書く。そのプロジェクトに `Updatable` のベースブランチが残っていれば、「ローカルの main が origin/main より遅れているため、一部のブランチは消せないことがあります。先に Update してください」と書く（そのまま消すこともできる）。OK で:
   1. 消す worktree に結び付いた nod のターミナルのタブを閉じる（`pty_close`）。
   2. プロジェクトごとに `delete_cleanup_items` を呼ぶ。`Worktree` の対象には一覧で見たブランチ名（detached は `null`）を `branch` に入れる。
-  3. 結果を行に出す（`Deleted` は消す、`Skipped` / `Failed` は理由を出して残す）。`detail` は短い英語の説明に置き換えて出す（例: `changed` → `changed since listed`、`stale_worktree_record` → `select stale worktree records too`、`worktree_remove_failed` → §3.8 の案内）。
+  3. 結果を行に出す（`Deleted` は消す、`Skipped` / `Failed` は理由を出して残す）。`detail` は短い英語の説明に置き換えて出す（例: `changed` → `changed since listed`、`stale_worktree_record` → `select stale worktree records too`、`worktree_remove_failed` → §3.8 の案内、`branch_not_fully_merged` → `not merged into local main — update it and retry`）。
   4. `get_workspace_context` で一覧を更新する。選択中の worktree を消したときは、そのプロジェクトの既定ブランチの worktree（なければ先頭）を選ぶ。
 * `Cancel` または片付けモードのボタンをもう一度押すと通常の表示に戻る。片付けモードの間は worktree の選択を変えない。片付けモードの間に走る既存の一覧の更新（ウィンドウのフォーカス・`nod:workspace-changed`・CI のポーリングなど）は、片付けの一覧とチェックを上書きしない（通常の表示に戻ったときに最新の一覧を描く）。
 * 削除中はボタンを無効にし、二重に押せないようにする。
@@ -255,6 +315,7 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
 * `git worktree remove` は `.gitignore` された成果物（`target/` など）も消す。消し終わる前にタイムアウトしたときは `Failed("worktree_remove_timeout")` とし、次の一覧で worktree か stale の記録として出し直す（`--force` で消し直さない）。
 * 同じプロジェクトを別のウィンドウでも開いている場合、そのウィンドウのターミナルのタブは閉じない（Windows ではフォルダが使用中で `worktree_remove_failed` になりうる）。
 * nod 自身が開いているプロジェクトのフォルダ（bare の親）は消さない（worktree として列挙されないため対象にならない）。
+* ベースブランチの更新の後で、その worktree のターミナルやエディタが古い内容を表示していることがある（nod は差分の一覧を更新するだけ）。
 * 既定ブランチが解決できない（`default_branch == ""`）→ `merged` の基準は使わず、`unpushed` の判定は `refs/remotes/*` と PR だけで行う。
 * 空のリポジトリ・ブランチが 1 つもない → 選べる候補はない（通常リポジトリでは本体の worktree が `Protected` で 1 行だけ出る。bare では空の一覧）。
 
@@ -262,7 +323,8 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
 
 ## 4. セキュリティ
 * 消すのは Core が新しく取り直した一覧で `Selectable` と判定したものだけ。WebView から来た分類やパスは使わない。
-* `git worktree remove --force` は使わない。`git branch -D` は §3.3.1 の根拠（コミットがすべてリモートか比較用 ref にある、または PR に残っている）があり、先頭が分類のときから変わっていないときだけ使う。
+* `git worktree remove --force` は使わない。`git branch -D` は、PR が `MERGED` でその `headRefOid` がブランチの先頭と同じ（squash マージ）で、先頭が分類のときから変わっていないときだけ使う。
+* ベースブランチは fast-forward だけで動かす（`update-ref` に古い値を渡し、`merge` は `--ff-only`）。未コミットの変更がある worktree・lock された worktree・追跡先より進んだブランチは動かさない。
 * ブランチ名は `--` の後ろに置き、`-` で始まる名前は Presentation で拒否する（Git が返した名前と一致しないものは Core が `not_found` にする）。`rev_parse` などに渡すブランチは `refs/heads/<branch>` の完全な名前にし、同名のタグや `HEAD` などと取り違えない。
 * IPC は呼び出し元のウィンドウで開いているプロジェクトだけを対象にする（§3.6）。
 * 書き込みのコマンドはフックを動かさない（§3.4）。
@@ -289,7 +351,9 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
 - [ ] [自動テスト] `Worktree` の対象のブランチ名が新しい分類と違えば `Skipped("changed")` になり、何も消さない。
 - [ ] [自動テスト] prunable の記録が checkout しているブランチは `branch` の候補に出て、`targets` に `StaleWorktrees` がなければ `Skipped("stale_worktree_record")`、あれば prune の後に消される。
 - [ ] [自動テスト] worktree の削除に失敗（タイムアウトを含む）したらブランチを消さず、次の対象へ進む。
-- [ ] [自動テスト] `-d` が `NotFullyMerged` のとき、`count_unreachable == 0` か、PR が `MERGED` / `CLOSED` で `headRefOid == tip` で、かつ `rev_parse` の先頭が分類と同じなら `-D` を呼ぶ。先頭が変わっていれば `Skipped("changed")`、根拠がなければ `-D` を呼ばず `Failed("branch_not_fully_merged")` にする。
+- [ ] [自動テスト] `-d` が `NotFullyMerged` のとき、PR が `MERGED` で `headRefOid == tip` で、かつ `rev_parse` の先頭が分類と同じときだけ `-D` を呼ぶ。先頭が変わっていれば `Skipped("changed")`。`count_unreachable == 0` だけ・PR が `CLOSED` のときは `-D` を呼ばず `Failed("branch_not_fully_merged")` にする。
+- [ ] [自動テスト] `base_branches` に、既定ブランチ・`main`・`master`・`develop` のうち遅れているものだけが入り、`ahead > 0` は `Diverged`、checkout している worktree が dirty・lock は `Dirty`、それ以外は `Updatable`（`selected_by_default == true`）になる。追跡先がない・消えたもの、`protected_branches` に一致するだけのものは入らない。
+- [ ] [自動テスト] `update_base_branches` が一覧を取り直し、`not_found` / `up_to_date` / `diverged` / `dirty` / `changed` を `Skipped` にし、`Updatable` だけを、worktree があれば `fast_forward_worktree`、なければ `update_branch_ref(branch, upstream_tip, tip)` で動かす（モックで呼ばれたコマンドを確かめる）。
 - [ ] [自動テスト] 処理順が `StaleWorktrees` → `Worktree` → `Branch` になる。
 - [ ] [自動テスト] `parse_pr_states` が `MERGED` / `CLOSED` / `OPEN` と欠けた欄を扱える。
 
@@ -301,18 +365,20 @@ pub struct CleanupResult { pub project_id: String, pub items: Vec<CleanupItemRes
 ### Infra（実 Git の結合テスト `src-tauri/tests/integration_git.rs`）
 - [ ] [自動テスト] 一時ディレクトリの `.bare` + worktree のフィクスチャで、マージ済み（`--no-ff` のマージコミット）ブランチの worktree・`.bare` から `git worktree add -b` で作ったばかりのブランチの worktree（既定ブランチがその後に進んでいる）・未コミットの変更がある worktree・push していないコミットがあるブランチ・フォルダを消した worktree・保護ブランチを作り、`list_cleanup_candidates` 相当の結果が §3.1 のとおりに分かれる（作ったばかりのブランチは `merged` にならない）。
 - [ ] [自動テスト] 消すと worktree のフォルダ・ブランチ・stale の記録が消え、`Blocked` / `Protected` のものと未選択のものは残る。
-- [ ] [自動テスト] `upstream_gone` を、ローカルの bare をリモートにしたフィクスチャでリモートのブランチを消して `fetch_prune` した後に確かめる。同じフィクスチャで、リモートの `main` にだけマージされ（ローカルの `main` は古いまま）追跡先が消えたブランチが、`-d` で断られた後に `-D` で消える。
+- [ ] [自動テスト] `upstream_gone` を、ローカルの bare をリモートにしたフィクスチャでリモートのブランチを消して `fetch_prune` した後に確かめる。同じフィクスチャで、リモートの `main` にだけマージされ（ローカルの `main` は古いまま）追跡先が消えたブランチが、`-d` で断られて `-D` は使われずに残り（`branch_not_fully_merged`）、ローカルの `main` を `update_base_branches` で更新した後には `-d` で消える。
 - [ ] [自動テスト] `branch -d` の「not fully merged」が `NotFullyMerged` に分類される。
 - [ ] [自動テスト] `first_parent_boundary` が、first-parent の履歴の上の先頭では先頭そのものを、マージコミットの第 2 親側の先頭ではそれ以外を返す。
-- [ ] [自動テスト] 書き込みのコマンドで、リポジトリに置いた `reference-transaction` / `post-checkout` フックが動かない。
+- [ ] [自動テスト] `update_base_branches` で、checkout されていないベースブランチは `update-ref` で、worktree で checkout されているベースブランチは `merge --ff-only` で追跡先に合い、その worktree の作業ツリーも新しい内容になる。追跡先より進んだブランチは動かない。
+- [ ] [自動テスト] 書き込みのコマンドで、リポジトリに置いた `reference-transaction` / `post-checkout` / `post-merge` フックが動かない。
 
 ### Presentation / 構成
-- [ ] [自動テスト] `targets` の件数（0 件・201 件）・欄の組み合わせ・16 桁 hex でない `worktree_id`・`-` で始まるブランチ名・制御文字を `InvalidInput` にする。
-- [ ] [自動テスト] `architecture.rs` の `generate_handler!` 登録コマンド数の期待値が 28 になり、`ui/app.js` の `invoke` 名がすべて登録されている。
+- [ ] [自動テスト] `targets` の件数（0 件・201 件）・欄の組み合わせ・16 桁 hex でない `worktree_id`・`-` で始まるブランチ名・制御文字を `InvalidInput` にする。`update_base_branches` の件数（0 件・9 件）と 40 桁 hex でない `tip` / `upstream_tip` も `InvalidInput` にする。
+- [ ] [自動テスト] `architecture.rs` の `generate_handler!` 登録コマンド数の期待値が 29 になり、`ui/app.js` の `invoke` 名がすべて登録されている。
 
 ### 手動確認
 - [ ] [手動確認] Clean up を押すと、マージ済み・PR マージ済み・リモートのブランチが消えたものに最初からチェックが入り、`main`・`develop` は鍵の印で、作業中のブランチはチェックなしで出る。
 - [ ] [手動確認] チェックを外したものは消えず、チェックを足したものは消える。
 - [ ] [手動確認] `Fetch` の後に、GitHub でブランチを消した PR のブランチが `upstream gone` で出る。
+- [ ] [手動確認] `Fetch` の後にローカルの `main` が遅れていれば一番上に出て、`Update` で追跡先に合い、そのあと普通のマージで消したブランチを `-d` で消せる。
 - [ ] [手動確認] 消した worktree のターミナルのタブが閉じ、選択中の worktree を消したときに別の worktree が選ばれる。
 - [ ] [手動確認] Windows で、外のエディタが開いている worktree を消そうとすると失敗が表示され、ほかの対象は消える。
