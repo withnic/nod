@@ -8,6 +8,7 @@
 * OS 依存の存在確認（`pwsh.exe` 有無）・環境変数（`$SHELL`）・OS 判定・現在時刻取得 → すべて Infra（`pty_manager.rs`, `infra/clock.rs` の `SystemClock`）で行い、Core へは純粋な値（`OsKind`・`shell_env: Option<String>`・`has_pwsh: bool`・`Clock` トレイト）のみを渡す。`clippy.toml` に `std::env::var` 等も禁止登録する（Core への I/O・環境依存混入を防ぎ全 OS 分岐を任意 OS で単体テストするため）。
 * Core ポートの同期設計と機能間依存 → Core は `tokio` を依存に含めず全ポートを同期トレイト（`Send + Sync`）とし、`git_runner` は `std::process::Command` + 待機スレッドでタイムアウト実装、Tauri IPC コマンド層で `spawn_blocking` する。Core 内の機能間依存は `repo` → `diff` → `viewed` の一方向のみとし、先行フェーズで未実装機能に依存しないようタスクを配置する（`block_on` panic・トレイト作り直し・循環依存を防ぐため）。
 * 機能間の共有物の置き場所 → Git ポートは機能別（`RepoGitPort` / `DiffGitPort`、Infra の `GitRunner` が両方実装）に分け、`blame`・`check-ignore` も `DiffGitPort` に置いて `WorktreeFs` は純粋な FS 操作のみに保つ。ref 検証は利用者の `diff` に、相対パス構文検証は `shared/rel_path.rs`（viewed・diff・Infra `path_guard` 共用）に置き、`worktree_id` 解決は `RepoService::resolve_worktree` に一本化して下流サービスへ解決済み `WorktreeInfo` を渡す（循環依存と Infra 間の不要な結合を防ぐため）。
+* リポジトリ単位の Git ポートを使う新しいサービス → `GitRunner` は `Project` ごとに `git_dir` で作られるため、そのポートを持つ Core サービスも `Project` に持たせ（直列化の `Mutex` もそこに置く）、IPC は既存と同じくウィンドウのラベルと `resolve_project(label, project_id)` で対象を引く（全プロジェクト共有のサービスに単一ポートを渡す設計の破綻と、ほかのウィンドウのプロジェクトへの操作を防ぐため）。
 * 並行 IPC と永続状態の更新 → `spawn_blocking` で並列実行される `set_file_viewed` の「読み込み → 変更 → GC → 保存」は Core の `ViewedService` が `std::sync::Mutex` で直列化し、`ViewedStore`（Infra）は load/save と `.bak` 退避のみにする（更新消失と GC という業務判断の Infra 漏れを防ぐため）。
 
 ## セキュリティ境界
@@ -29,6 +30,9 @@
 * Windows パス正規化と `worktree_id` → Infra で `dunce::canonicalize`（`\\?\` 除去）＋`/` 統一＋ドライブ文字大文字統一を行い、Core の `worktree_id` 計算は正規化済み文字列のみを入力とする（`std::fs::canonicalize` と `git worktree list` の表記ゆれによる ID 不一致やエディタ起動失敗を防ぐため）。
 * 境界条件・異常系の明文化 → GC 境界（`>= 604_800`、`updated_at_unix` は `viewed=true` 設定時のみ更新し参照時は延長しない）、`SearchMatch.line_text` 上限（512 文字 UTF-8 境界切り詰め）、`cols`/`rows` クランプ（`1..=1000`）、PTY 同時上限（16）・`pty_close` 冪等性・`pty-exit` 最大 1 回発火、破損 `viewed` JSON の `.bak` 退避復旧、`viewed=false` 時のエントリ削除を曖昧さなく 1 通りに定義する（実装ブレ・巨大 IPC 応答・競合バグを防ぐため）。
 * コミット一覧・隠しファイル・`.gitignore`・`blame` の端ケース → コミット一覧は `origin/<branch>` 優先で `merge-base` を計算し `git log --reverse`（古い順）で返し、`merge-base == HEAD` または未解決時は直近 50 件 `--reverse` フォールバック、空リポジトリは `[]`。検索は `hidden(false)`（`.github/` 含む）・`git_ignore(true)`、ツリー表示は `.git`/`.bare`/symlink 以外の全エントリに統一する。`get_file_blame` のバイナリ・サイズ上限判定は `uncommitted` では作業ツリー、`commit`/`range` では `git show <sha>:<path>` の blob を使う（過去コミットにのみ存在する削除済みファイルで誤って空配列になるのを防ぐため）。
+
+* Git の削除操作（worktree・ブランチの片付け） → 削除可否は IPC の引数を信じず Core が分類を取り直して決め、対象には一覧で見た識別（worktree のブランチ名など）を持たせて違えば `changed` で飛ばす。`git branch -d` は追跡先か実行場所の `HEAD`（bare なら `.bare` の `HEAD`）としか比べないので、分類（`origin/main` 基準）と食い違ったときの `-D` は「コミットがすべて比較用 ref かリモートにある／PR に残っている」根拠と先頭の再確認があるときだけにする（マージ済みが消せない・push していないコミットを消すのを防ぐため）。
+* ブランチの新しさ・マージ済みの判定 → reflog の件数は使わない（`.bare` から `worktree add -b` で作ったブランチは作成が記録されず、`gc` で古い記録も消える）。自分のコミットがないことはコミットグラフ（既定ブランチの first-parent の履歴の上に先頭があるか）で判定する（bare 構成で誤判定するのを防ぐため）。
 
 ## Tauri v2 ビルド・フェーズ計画・検証
 

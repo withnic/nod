@@ -19,19 +19,18 @@
 ## 今回の実装タスク
 
 1. **`src-tauri/src/infra/git_runner.rs`**: `GitRunner` に `CleanupGitPort` を実装する（仕様 §3.4）。
-   * 読み取り（`for-each-ref`・`merge-base --is-ancestor`・`rev-parse`・`reflog`・`rev-list --count`）は既存の共通設定とメタデータ出力の LF 正規化を使う。
-   * 書き込み（`fetch --all --prune`・`worktree remove`（`--force` なし）・`worktree prune`・`branch -d` / `-D`）には `-c core.hooksPath=<空の一時ディレクトリ>` を足し、一時ディレクトリは呼び出し後に消す。ブランチ名・パスは `--` の後ろに置く。
-   * タイムアウトは `fetch` 60 秒・`worktree remove` 30 秒・ほかは既存の単発 5 秒。
-   * `branch -d` の「not fully merged」を `LC_ALL=C` のもとで見分けて `NotFullyMerged` にし、ほかの失敗は stderr を載せない `GitCommandFailed` にする。
+   * 読み取り（`for-each-ref`・`merge-base --is-ancestor`・`rev-parse --verify --quiet`・`rev-list --first-parent --parents`（`first_parent_boundary`）・`rev-list --count`）は既存の共通設定とメタデータ出力の LF 正規化を使う。ブランチは `refs/heads/<branch>` の完全な名前で渡す。
+   * 書き込み（`fetch --all --prune`・`worktree remove`（`--force` なし）・`worktree prune`・`branch -d` / `-D`）には `-c core.hooksPath=<空の一時ディレクトリ>` を足し、一時ディレクトリは呼び出し後に消す。`fetch` には `-c gc.auto=0 -c maintenance.auto=false` も足す。ブランチ名・パスは `--` の後ろに置く。
+   * タイムアウトは仕様 §3.4 のとおり（`fetch` 60 秒・`worktree remove` 120 秒・`first_parent_boundary` / `count_unreachable` は既存の長い方・ほかは既存の単発 5 秒）。
+   * `branch -d` の「not fully merged」を既存の `LC_ALL=C` のもとで見分けて `NotFullyMerged` にし、ほかの失敗は stderr を載せない `GitCommandFailed` にする。
 2. **`src-tauri/src/infra/gh_runner.rs`**: `list_all_prs` を仕様 §3.4 のとおりにする（18a で最小実装を足していれば仕上げる）。
-3. **`src-tauri/src/infra/settings_repo.rs`**: `render_template` に `worktree_cleanup.protected_branches` の説明コメント（仕様 §3.5）を足す。
-4. **`src-tauri/src/app.rs`**: `CleanupService` を DI し、`NodService` に `list_cleanup_candidates` / `delete_cleanup_items` を足す（`project_id` から `RepoService` を引き、`GithubService`・`github.enabled`・`protected_branches` を渡すだけ）。
-5. **`src-tauri/src/commands/git_cmds.rs`・`lib.rs`**: IPC `list_cleanup_candidates(project_id, fetch)` と `delete_cleanup_items(project_id, targets)` を足し（`spawn_blocking`）、仕様 §3.6 の入力検証を行う。`generate_handler!` に登録する（計 28 個）。
-6. **`src-tauri/tests/architecture.rs`**: 登録コマンド数の期待値を 28 にする。
+3. **`src-tauri/src/app.rs`**: `Project` に `CleanupService`（`RepoService` と同じ `GitRunner` を渡す）を持たせ、`NodService` に `list_cleanup_candidates(label, project_id, fetch)` / `delete_cleanup_items(label, project_id, targets)` を足す（`resolve_project(label, project_id)` で引き、`GithubService`（`github.enabled` が偽なら `None`）・`protected_branches` を渡すだけ）。
+4. **`src-tauri/src/commands/git_cmds.rs`・`lib.rs`**: IPC `list_cleanup_candidates(project_id, fetch)` と `delete_cleanup_items(project_id, targets)` を足し（ウィンドウのラベルを取り、`spawn_blocking`）、仕様 §3.6 の入力検証を行う。`generate_handler!` に登録する（計 28 個）。
+5. **`src-tauri/tests/architecture.rs`**: 登録コマンド数の期待値を 28 にする。
 
 ## テスト要件
 
-* 仕様 §5「Infra」の `[自動テスト]` を `src-tauri/tests/integration_git.rs` に実 Git の結合テストとして足す。既存のフィクスチャの作り方（`GIT_CONFIG_GLOBAL` に空ファイル・`GIT_CONFIG_NOSYSTEM=1`・`GIT_AUTHOR_*` / `GIT_COMMITTER_*`・`git init -b main`）に従う。リモートが必要なテストは一時ディレクトリの別の bare リポジトリをリモートにし、ネットワークを使わない。
+* 仕様 §5「Infra」の `[自動テスト]` を `src-tauri/tests/integration_git.rs` に実 Git の結合テストとして足す。フィクスチャ（`.bare` + worktree + リモート役の bare）を作る関数を 1 つにまとめて使い回し、Git の起動回数を抑える。既存のフィクスチャの作り方（`GIT_CONFIG_GLOBAL` に空ファイル・`GIT_CONFIG_NOSYSTEM=1`・`GIT_AUTHOR_*` / `GIT_COMMITTER_*`・`git init -b main`）に従う。リモートが必要なテストは一時ディレクトリの別の bare リポジトリをリモートにし、ネットワークを使わない。
 * 仕様 §5「Presentation / 構成」の `[自動テスト]` を足す。
 * 実時間を待たない。`fetch` のタイムアウトそのものは実時間で確かめない。
 
