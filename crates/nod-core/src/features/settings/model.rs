@@ -10,6 +10,7 @@ pub struct AppSettings {
     pub terminal: TerminalSettings,
     pub layout: LayoutSettings,
     pub github: GithubSettings,
+    pub worktree_cleanup: WorktreeCleanupSettings,
 }
 
 impl Default for AppSettings {
@@ -20,6 +21,7 @@ impl Default for AppSettings {
             terminal: TerminalSettings::default(),
             layout: LayoutSettings::default(),
             github: GithubSettings::default(),
+            worktree_cleanup: WorktreeCleanupSettings::default(),
         }
     }
 }
@@ -133,6 +135,15 @@ impl<'de> Deserialize<'de> for AppSettings {
         let shortcuts = input.remove("shortcuts").unwrap_or_default();
         let terminal = input.remove("terminal").unwrap_or_default();
         let github = input.remove("github").unwrap_or_default();
+        let worktree_cleanup = input.remove("worktree_cleanup").unwrap_or_default();
+        let protected_branches = worktree_cleanup
+            .get("protected_branches")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         let defaults = ShortcutSettings::default();
         let binding = |name, default| match shortcuts.get(name) {
             Some(Value::String(value)) => value.clone(),
@@ -144,6 +155,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             version: doc.version,
             layout: doc.layout,
             github: parse_github_settings(github),
+            worktree_cleanup: WorktreeCleanupSettings { protected_branches },
             terminal: TerminalSettings {
                 send_template: terminal
                     .get("send_template")
@@ -158,6 +170,11 @@ impl<'de> Deserialize<'de> for AppSettings {
             },
         })
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WorktreeCleanupSettings {
+    pub protected_branches: Vec<String>,
 }
 
 const DEFAULT_SEND_TEMPLATE: &str = "{path}:{lines}{at} ";
@@ -495,6 +512,16 @@ impl AppSettings {
             }
         }
         self.github.project_poll_intervals = normalized_intervals;
+
+        let patterns = &mut self.worktree_cleanup.protected_branches;
+        let mut seen = std::collections::HashSet::new();
+        patterns.retain(|pattern| {
+            seen.len() < 64
+                && !pattern.is_empty()
+                && pattern.len() <= 256
+                && !pattern.chars().any(char::is_control)
+                && seen.insert(pattern.clone())
+        });
 
         let layout = &mut self.layout;
         for dock in [&mut layout.docks.left, &mut layout.docks.right] {

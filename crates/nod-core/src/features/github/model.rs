@@ -210,6 +210,45 @@ pub fn parse_pr_list(json: &str) -> Result<Vec<PullRequestSummary>, AppError> {
     Ok(items)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrState {
+    pub number: u64,
+    pub state: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub is_cross_repository: bool,
+}
+
+pub fn parse_pr_states(json: &str) -> Result<Vec<PrState>, AppError> {
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct StateRow {
+        number: Option<u64>,
+        state: Option<String>,
+        head_ref_name: Option<String>,
+        head_ref_oid: Option<String>,
+        is_cross_repository: Option<bool>,
+    }
+
+    let rows: Vec<StateRow> = serde_json::from_str(json)
+        .map_err(|_| AppError::GitCommandFailed("unexpected gh pr list output".into()))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let number = row.number.filter(|&number| number > 0)?;
+            let state = row.state?;
+            matches!(state.as_str(), "MERGED" | "CLOSED" | "OPEN").then(|| PrState {
+                number,
+                state,
+                head_ref: row.head_ref_name.unwrap_or_default(),
+                head_sha: row.head_ref_oid.unwrap_or_default(),
+                // Require positive evidence that an ordinary branch is from this repository.
+                is_cross_repository: row.is_cross_repository.unwrap_or(true),
+            })
+        })
+        .collect())
+}
+
 pub fn parse_open_pr(json: &str) -> Result<PullRequestSummary, AppError> {
     let pr: GhPullRequest = serde_json::from_str(json)
         .map_err(|_| AppError::GitCommandFailed("unexpected gh pr view output".into()))?;

@@ -20,6 +20,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use nod_core::features::cleanup::model::{DeleteBranchOutcome, LocalBranch};
+use nod_core::features::cleanup::port::CleanupGitPort;
 use nod_core::features::diff::model::{DiffOutput, DiffSpec};
 use nod_core::features::diff::port::DiffGitPort;
 use nod_core::features::repo::model::{LogSpec, LOG_FORMAT};
@@ -32,6 +34,10 @@ use super::path_guard::{normalize_path, path_to_normalized_string};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout of long running calls (`log`).
 pub const DEFAULT_LONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+const CLEANUP_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const CLEANUP_REMOVE_TIMEOUT: Duration = Duration::from_secs(120);
+const CLEANUP_MERGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const COMMON_ARGS: [&str; 6] = [
     "-c",
@@ -228,6 +234,44 @@ impl GitRunner {
         }
     }
 
+    fn run_without_hooks(
+        &self,
+        cwd: &Path,
+        config: &[&str],
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<RawOutput, AppError> {
+        let hooks = tempfile::Builder::new()
+            .prefix("nod-git-hooks-")
+            .tempdir()
+            .map_err(|err| {
+                AppError::Io(format!(
+                    "could not create empty hooks directory: {}",
+                    err.kind()
+                ))
+            })?;
+        let mut hooks_config = OsString::from("core.hooksPath=");
+        hooks_config.push(hooks.path());
+        let mut command = vec![OsStr::new("-c"), hooks_config.as_os_str()];
+        command.extend(config.iter().chain(args).map(OsStr::new));
+        self.run(cwd, &command, timeout)
+    }
+
+    fn cleanup_write(
+        &self,
+        cwd: &Path,
+        config: &[&str],
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<(), AppError> {
+        let out = self.run_without_hooks(cwd, config, args, timeout)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(exit_error(args[0], out.status))
+        }
+    }
+
     /// `git worktree list --porcelain` with every `worktree <path>` line
     /// canonicalised by `path_guard` (raw string normalisation when the
     /// directory no longer exists, e.g. prunable entries).
@@ -357,6 +401,221 @@ impl RepoGitPort for GitRunner {
         let out = self.run_ok(Path::new(worktree_path), &args, self.long_timeout)?;
         Ok(metadata_text(&out))
     }
+}
+
+impl CleanupGitPort for GitRunner {
+    fn local_branch_refs(&self) -> Result<Vec<LocalBranch>, AppError> {
+        let out = self.run_ok(
+            &self.git_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(upstream)%00%(upstream:track)",
+                "refs/heads/",
+            ],
+            self.timeout,
+        )?;
+        metadata_text(&out)
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\0');
+                let name = fields
+                    .next()
+                    .and_then(|name| name.strip_prefix("refs/heads/"));
+                match (name, fields.next(), fields.next(), fields.next()) {
+                    (Some(name), Some(tip), Some(upstream), Some(track)) => Ok(LocalBranch {
+                        name: name.into(),
+                        tip: tip.into(),
+                        upstream: (!upstream.is_empty()).then(|| upstream.into()),
+                        upstream_gone: track == "[gone]",
+                    }),
+                    _ => Err(AppError::GitCommandFailed(
+                        "git for-each-ref returned invalid branch metadata".into(),
+                    )),
+                }
+            })
+            .collect()
+    }
+
+    fn is_ancestor(&self, tip: &str, of_ref: &str) -> Result<bool, AppError> {
+        reject_option_like("ref", tip)?;
+        reject_option_like("ref", of_ref)?;
+        let out = self.run(
+            &self.git_dir,
+            &["merge-base", "--is-ancestor", tip, of_ref],
+            self.timeout,
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(exit_error("merge-base", out.status)),
+        }
+    }
+
+    fn rev_parse(&self, rev: &str) -> Result<Option<String>, AppError> {
+        reject_option_like("ref", rev)?;
+        let out = self.run(
+            &self.git_dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{rev}^{{commit}}"),
+            ],
+            self.timeout,
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(Some(metadata_text(&out.stdout).trim().into())),
+            Some(1) => Ok(None),
+            _ => Err(exit_error("rev-parse", out.status)),
+        }
+    }
+
+    fn first_parent_boundary(&self, tip: &str, of_ref: &str) -> Result<Option<String>, AppError> {
+        reject_option_like("ref", tip)?;
+        let out = self.run_ok(
+            &self.git_dir,
+            &[
+                "rev-list",
+                "--first-parent",
+                "--parents",
+                &format!("{tip}..{of_ref}"),
+                "--",
+            ],
+            self.long_timeout,
+        )?;
+        Ok(metadata_text(&out)
+            .lines()
+            .last()
+            .and_then(|line| line.split_ascii_whitespace().nth(1))
+            .map(str::to_owned))
+    }
+
+    fn count_unreachable(
+        &self,
+        tip: &str,
+        merge_base_ref: Option<&str>,
+    ) -> Result<usize, AppError> {
+        reject_option_like("ref", tip)?;
+        let mut args = vec!["rev-list", "--count", tip, "--not"];
+        if let Some(reference) = merge_base_ref.filter(|reference| !reference.is_empty()) {
+            reject_option_like("ref", reference)?;
+            args.push(reference);
+        }
+        args.extend(["--remotes", "--"]);
+        let out = self.run_ok(&self.git_dir, &args, self.long_timeout)?;
+        metadata_text(&out)
+            .trim()
+            .parse()
+            .map_err(|_| invalid_commit_count())
+    }
+
+    fn fetch_prune(&self) -> Result<(), AppError> {
+        self.cleanup_write(
+            &self.git_dir,
+            &["-c", "gc.auto=0", "-c", "maintenance.auto=false"],
+            &["fetch", "--all", "--prune"],
+            CLEANUP_FETCH_TIMEOUT,
+        )
+    }
+
+    fn remove_worktree(&self, path: &str) -> Result<(), AppError> {
+        self.cleanup_write(
+            &self.git_dir,
+            &[],
+            &["worktree", "remove", "--", path],
+            CLEANUP_REMOVE_TIMEOUT,
+        )
+    }
+
+    fn delete_branch(&self, branch: &str, force: bool) -> Result<DeleteBranchOutcome, AppError> {
+        let flag = if force { "-D" } else { "-d" };
+        let out = self.run_without_hooks(
+            &self.git_dir,
+            &[],
+            &["branch", flag, "--", branch],
+            self.timeout,
+        )?;
+        if out.status.success() {
+            return Ok(DeleteBranchOutcome::Deleted);
+        }
+        let not_merged = format!("the branch '{branch}' is not fully merged");
+        if !force
+            && out.status.code() == Some(1)
+            && metadata_text(&out.stderr)
+                .lines()
+                .filter_map(|line| line.strip_prefix("error: "))
+                .any(|line| line.trim_end_matches('.').eq_ignore_ascii_case(&not_merged))
+        {
+            return Ok(DeleteBranchOutcome::NotFullyMerged);
+        }
+        Err(exit_error("branch", out.status))
+    }
+
+    fn prune_worktrees(&self) -> Result<(), AppError> {
+        self.cleanup_write(
+            &self.git_dir,
+            &[],
+            &["worktree", "prune", "--expire=now"],
+            self.timeout,
+        )
+    }
+
+    fn ahead_behind(&self, branch: &str, upstream: &str) -> Result<(usize, usize), AppError> {
+        reject_option_like("ref", branch)?;
+        let out = self.run_ok(
+            &self.git_dir,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{branch}...{upstream}"),
+                "--",
+            ],
+            self.timeout,
+        )?;
+        let counts = metadata_text(&out);
+        let mut counts = counts.split_ascii_whitespace();
+        match (counts.next(), counts.next(), counts.next()) {
+            (Some(ahead), Some(behind), None) => Ok((
+                ahead.parse().map_err(|_| invalid_commit_count())?,
+                behind.parse().map_err(|_| invalid_commit_count())?,
+            )),
+            _ => Err(invalid_commit_count()),
+        }
+    }
+
+    fn update_branch_ref(
+        &self,
+        branch: &str,
+        new_sha: &str,
+        old_sha: &str,
+    ) -> Result<(), AppError> {
+        self.cleanup_write(
+            &self.git_dir,
+            &[],
+            &[
+                "update-ref",
+                "--",
+                &format!("refs/heads/{branch}"),
+                new_sha,
+                old_sha,
+            ],
+            self.timeout,
+        )
+    }
+
+    fn fast_forward_worktree(&self, worktree_path: &str, new_sha: &str) -> Result<(), AppError> {
+        self.cleanup_write(
+            Path::new(worktree_path),
+            &[],
+            &["merge", "--ff-only", "--no-edit", "--", new_sha],
+            CLEANUP_MERGE_TIMEOUT,
+        )
+    }
+}
+
+fn invalid_commit_count() -> AppError {
+    AppError::GitCommandFailed("git rev-list returned an invalid commit count".into())
 }
 
 impl DiffGitPort for GitRunner {
@@ -588,14 +847,17 @@ fn exit_error(what: &str, status: ExitStatus) -> AppError {
     AppError::GitCommandFailed(format!("git {what} exited with {code}"))
 }
 
-/// First non-option argument: the Git subcommand (for error messages that
-/// must not leak paths).
+/// Git subcommand for error messages that must not leak command arguments.
 fn subcommand(args: &[&OsStr]) -> String {
-    args.iter()
-        .map(|a| a.to_string_lossy())
-        .find(|a| !a.starts_with('-'))
-        .map(|a| a.into_owned())
-        .unwrap_or_default()
+    let mut args = args.iter().map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next() {
+        if arg == "-c" {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return arg.into_owned();
+        }
+    }
+    String::new()
 }
 
 /// Defence in depth: a revision must never be parsed as an option.

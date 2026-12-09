@@ -1,5 +1,9 @@
 use std::sync::Arc;
 
+use nod_core::features::cleanup::model::{
+    BaseBranchUpdateResult, BaseBranchUpdateTarget, CleanupKind, CleanupPlan, CleanupResult,
+    CleanupTarget,
+};
 use nod_core::features::diff::model::{
     BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, ProjectTreeEntry,
     TreeEntry,
@@ -82,6 +86,110 @@ pub(crate) async fn remove_project(
 ) -> Result<(), AppError> {
     let label = window.label().to_owned();
     call_service(service, move |nod| nod.remove_project(&label, &project_id)).await
+}
+
+#[tauri::command]
+pub(crate) async fn list_cleanup_candidates(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+    fetch: bool,
+) -> Result<CleanupPlan, AppError> {
+    let label = window.label().to_owned();
+    call_service(service, move |nod| {
+        nod.list_cleanup_candidates(&label, &project_id, fetch)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn delete_cleanup_items(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+    targets: Vec<CleanupTarget>,
+) -> Result<CleanupResult, AppError> {
+    validate_cleanup_targets(&targets)?;
+    let label = window.label().to_owned();
+    call_service(service, move |nod| {
+        nod.delete_cleanup_items(&label, &project_id, &targets)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn update_base_branches(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+    targets: Vec<BaseBranchUpdateTarget>,
+) -> Result<BaseBranchUpdateResult, AppError> {
+    validate_base_branch_targets(&targets)?;
+    let label = window.label().to_owned();
+    call_service(service, move |nod| {
+        nod.update_base_branches(&label, &project_id, &targets)
+    })
+    .await
+}
+
+fn validate_cleanup_targets(targets: &[CleanupTarget]) -> Result<(), AppError> {
+    if !(1..=200).contains(&targets.len()) {
+        return Err(AppError::InvalidInput(
+            "expected 1 to 200 cleanup targets".into(),
+        ));
+    }
+    for target in targets {
+        let id = target.worktree_id.as_deref();
+        let branch = target.branch.as_deref();
+        match (target.kind, id, branch) {
+            (CleanupKind::Worktree, Some(id), _) if is_lower_hex(id, 16) => {}
+            (CleanupKind::Branch, None, Some(_)) | (CleanupKind::StaleWorktrees, None, None) => {}
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "invalid cleanup target fields".into(),
+                ))
+            }
+        }
+        if let Some(branch) = branch {
+            validate_cleanup_branch(branch)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_base_branch_targets(targets: &[BaseBranchUpdateTarget]) -> Result<(), AppError> {
+    if !(1..=8).contains(&targets.len()) {
+        return Err(AppError::InvalidInput(
+            "expected 1 to 8 base branch targets".into(),
+        ));
+    }
+    for target in targets {
+        validate_cleanup_branch(&target.branch)?;
+        if !is_lower_hex(&target.tip, 40) || !is_lower_hex(&target.upstream_tip, 40) {
+            return Err(AppError::InvalidInput(
+                "invalid base branch commit ID".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cleanup_branch(branch: &str) -> Result<(), AppError> {
+    if branch.is_empty()
+        || branch.len() > 256
+        || branch.starts_with('-')
+        || branch.chars().any(char::is_control)
+    {
+        return Err(AppError::InvalidInput("invalid cleanup branch name".into()));
+    }
+    Ok(())
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[tauri::command]
@@ -318,4 +426,130 @@ pub(crate) async fn open_settings_in_editor(
         nod.settings_recovery_backup()
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_targets_validate_counts_and_fields() {
+        let id = "0123456789abcdef";
+        let worktree = CleanupTarget {
+            kind: CleanupKind::Worktree,
+            worktree_id: Some(id.into()),
+            branch: None,
+        };
+        let branch = CleanupTarget {
+            kind: CleanupKind::Branch,
+            worktree_id: None,
+            branch: Some("topic/cleanup".into()),
+        };
+        let stale = CleanupTarget {
+            kind: CleanupKind::StaleWorktrees,
+            worktree_id: None,
+            branch: None,
+        };
+        assert!(
+            validate_cleanup_targets(&[worktree.clone(), branch.clone(), stale.clone()]).is_ok()
+        );
+        assert!(validate_cleanup_targets(&vec![stale.clone(); 200]).is_ok());
+        for count in [0, 201] {
+            assert!(matches!(
+                validate_cleanup_targets(&vec![stale.clone(); count]),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+
+        for target in [
+            CleanupTarget {
+                worktree_id: None,
+                ..worktree.clone()
+            },
+            CleanupTarget {
+                branch: None,
+                ..branch.clone()
+            },
+            CleanupTarget {
+                worktree_id: Some(id.into()),
+                ..branch.clone()
+            },
+            CleanupTarget {
+                worktree_id: Some(id.into()),
+                ..stale.clone()
+            },
+            CleanupTarget {
+                branch: branch.branch.clone(),
+                ..stale
+            },
+        ] {
+            assert!(matches!(
+                validate_cleanup_targets(&[target]),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+        for bad_id in ["abc", "0123456789abcdeg", "0123456789ABCDEF"] {
+            let target = CleanupTarget {
+                worktree_id: Some(bad_id.into()),
+                ..worktree.clone()
+            };
+            assert!(matches!(
+                validate_cleanup_targets(&[target]),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+        for bad_branch in ["", "-d", "topic\nname", &"é".repeat(129)] {
+            for target in [&branch, &worktree] {
+                let mut target = target.clone();
+                target.branch = Some(bad_branch.into());
+                assert!(matches!(
+                    validate_cleanup_targets(&[target]),
+                    Err(AppError::InvalidInput(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn base_branch_targets_validate_counts_branch_names_and_commit_ids() {
+        let target = BaseBranchUpdateTarget {
+            branch: "main".into(),
+            tip: "a".repeat(40),
+            upstream_tip: "0".repeat(40),
+        };
+        assert!(validate_base_branch_targets(&vec![target.clone(); 8]).is_ok());
+        for count in [0, 9] {
+            assert!(matches!(
+                validate_base_branch_targets(&vec![target.clone(); count]),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+        for bad_sha in ["a".repeat(39), "G".repeat(40), "A".repeat(40)] {
+            for target in [
+                BaseBranchUpdateTarget {
+                    tip: bad_sha.clone(),
+                    ..target.clone()
+                },
+                BaseBranchUpdateTarget {
+                    upstream_tip: bad_sha,
+                    ..target.clone()
+                },
+            ] {
+                assert!(matches!(
+                    validate_base_branch_targets(&[target]),
+                    Err(AppError::InvalidInput(_))
+                ));
+            }
+        }
+        for bad_branch in ["", "-main", "ma\u{0085}in", &"a".repeat(257)] {
+            let target = BaseBranchUpdateTarget {
+                branch: bad_branch.into(),
+                ..target.clone()
+            };
+            assert!(matches!(
+                validate_base_branch_targets(&[target]),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+    }
 }

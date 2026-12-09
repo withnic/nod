@@ -25,6 +25,14 @@ fn main() {
             assert_eq!(args.len(), 8);
             println!("[]");
         }
+        "list_all" => {
+            assert_eq!(
+                args,
+                ["pr", "list", "--state", "all", "--limit", "200", "--json",
+                 "number,state,headRefName,headRefOid,isCrossRepository"]
+            );
+            println!("[]");
+        }
         "view" => {
             assert_eq!(args[1..4], ["view", "7", "--json"]);
             assert!(args[4].ends_with(",state"));
@@ -132,10 +140,17 @@ fn injected_gh_exercises_arguments_statuses_and_timeout() {
     assert!(
         matches!(with_mode(&program, "list").list_open_prs(cwd).unwrap(), GhOutcome::Ok(json) if json.trim() == "[]")
     );
+    assert!(
+        matches!(with_mode(&program, "list_all").list_all_prs(cwd).unwrap(), GhOutcome::Ok(json) if json.trim() == "[]")
+    );
     let pr = with_mode(&program, "view").view_pr(cwd, 7).unwrap();
     assert!(matches!(pr, GhOutcome::Ok(json) if json.trim() == r#"{"number":7,"state":"OPEN"}"#));
     assert_eq!(
         with_mode(&program, "auth").list_open_prs(cwd).unwrap(),
+        GhOutcome::NotAuthenticated
+    );
+    assert_eq!(
+        with_mode(&program, "auth").list_all_prs(cwd).unwrap(),
         GhOutcome::NotAuthenticated
     );
     assert_eq!(

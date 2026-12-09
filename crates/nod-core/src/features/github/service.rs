@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::model::{
     checkout_path, imported_branch, imported_pr_number, match_worktree, parse_open_pr,
-    parse_pr_list, validate_github_url, validate_pr_number, GhOutcome, GithubStatus,
-    PullRequestCheckoutResult, PullRequestListResponse,
+    parse_pr_list, parse_pr_states, validate_github_url, validate_pr_number, GhOutcome,
+    GithubStatus, PrState, PullRequestCheckoutResult, PullRequestListResponse,
 };
 use super::port::{BrowserPort, GhPort};
 use crate::features::repo::model::WorktreeInfo;
@@ -46,6 +46,23 @@ impl GithubService {
             };
         }
         Ok(response)
+    }
+
+    pub fn list_pr_states(
+        &self,
+        repo: &RepoService,
+    ) -> Result<Option<GhOutcome<Vec<PrState>>>, AppError> {
+        let worktrees = repo.list_worktrees()?;
+        let Some(worktree) = gh_worktree(&worktrees) else {
+            return Ok(None);
+        };
+        let outcome = match self.gh.list_all_prs(&worktree.path)? {
+            GhOutcome::Ok(json) => GhOutcome::Ok(parse_pr_states(&json)?),
+            GhOutcome::GhNotFound => GhOutcome::GhNotFound,
+            GhOutcome::NotAuthenticated => GhOutcome::NotAuthenticated,
+            GhOutcome::NotGithubRepo => GhOutcome::NotGithubRepo,
+        };
+        Ok(Some(outcome))
     }
 
     pub fn checkout_pull_request(

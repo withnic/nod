@@ -88,14 +88,27 @@ impl RepoService {
         })
     }
 
+    /// Raw Git worktree entries, including bare and prunable records.
+    pub fn worktree_entries(&self) -> Result<Vec<WorktreeEntry>, AppError> {
+        Ok(parse_worktree_list(&self.git.worktree_list()?))
+    }
+
     /// Every listable worktree (bare / prunable entries excluded) from a fresh
     /// `git worktree list`, without the `viewed_count` aggregation (always `0`).
     /// Used as the target list of an `"all"` search.
     pub fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>, AppError> {
-        let entries = parse_worktree_list(&self.git.worktree_list()?);
+        let entries = self.worktree_entries()?;
         let default_branch = self.resolve_default_branch()?;
-        listable(&entries)
-            .map(|entry| self.build_worktree_info(entry, &default_branch))
+        self.list_worktrees_from_entries(&entries, &default_branch)
+    }
+
+    pub(crate) fn list_worktrees_from_entries(
+        &self,
+        entries: &[WorktreeEntry],
+        default_branch: &DefaultBranch,
+    ) -> Result<Vec<WorktreeInfo>, AppError> {
+        listable(entries)
+            .map(|entry| self.build_worktree_info(entry, default_branch))
             .collect()
     }
 

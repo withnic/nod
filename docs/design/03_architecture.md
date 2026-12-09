@@ -23,7 +23,7 @@
 
 依存方向は常に一方向とする：
 **Presentation（`ui/`・`src-tauri/src/commands/`・`main.rs`） → Core（`crates/nod-core`） ← Infra（`src-tauri/src/infra/`）**
-（`src-tauri/src/app.rs` は第 4 層ではなく、Core のサービスへ Infra 実装を注入して束ねる薄い DI 配線 / Composition Root のみに限定する。`viewed_count` 集計・Stale Reset 突合・Range diff 組み立て・コミット 50 件フォールバック等の業務判断・ユースケース手順はすべて `crates/nod-core/src/features/*/service.rs` に置き、必要な I/O は Core が定義する最小限の**同期ポートトレイト（`Send + Sync`）**経由で受け取る。Tauri IPC コマンド層は `async fn` とし、ブロッキング処理は `tauri::async_runtime::spawn_blocking` でオフロードする。Core 内の機能間依存は `repo` → `diff` → `viewed` と `github` → `repo` の一方向のみ許可し循環依存を禁止する。`repo` / `diff` / `viewed` は `github` を知らない）
+（`src-tauri/src/app.rs` は第 4 層ではなく、Core のサービスへ Infra 実装を注入して束ねる薄い DI 配線 / Composition Root のみに限定する。`viewed_count` 集計・Stale Reset 突合・Range diff 組み立て・コミット 50 件フォールバック等の業務判断・ユースケース手順はすべて `crates/nod-core/src/features/*/service.rs` に置き、必要な I/O は Core が定義する最小限の**同期ポートトレイト（`Send + Sync`）**経由で受け取る。Tauri IPC コマンド層は `async fn` とし、ブロッキング処理は `tauri::async_runtime::spawn_blocking` でオフロードする。Core 内の機能間依存は `repo` → `diff` → `viewed` と `github` → `repo`、`cleanup` → `repo` / `github` の一方向のみ許可し循環依存を禁止する。`repo` / `diff` / `viewed` は `github` を知らず、`repo` / `github` は `cleanup` を知らない）
 
 **機能間依存とポート配置の具体ルール（循環防止）**:
 
@@ -51,6 +51,7 @@
     ├── editor/   (model.rs, port.rs, service.rs)  許可エディタ識別子検証・起動引数生成・FolderOpenerPort とフォルダを開く前の絶対パス検証
     ├── root/     (model.rs, port.rs, service.rs)  Repository Root（仕様 011）: 許可 Markdown 名の完全一致検証・概要の組み立て・RootConfigPort。依存は root → diff / editor の一方向（repo には依存しない）
     ├── github/   (model.rs, port.rs, service.rs)  GhPort・BrowserPort・URL 検証・CI のページの選択・gh pr list/view の JSON 解析・CI 集約・レビュー状態・worktree との突き合わせ・取り込み先パス決定・取り込み/更新の可否判定
+    ├── cleanup/  (model.rs, port.rs, service.rs)  CleanupGitPort・片付け候補の分類（保護・消せない・選べる、既定のチェック）・保護パターンの一致・PR との突き合わせ・削除前の分類のやり直しと削除手順（Mutex で直列化）
     └── lsp/      (model.rs, service.rs)           将来拡張用 LspLocation / LspServerConfig / LspManager 予約
   crates/nod-core/src/shared/                      2機能以上が使う基盤のみ
     ├── error.rs  (AppError)
@@ -87,7 +88,7 @@
    * Presentation 層（`src-tauri/src/commands/` 配下および `src-tauri/src/main.rs`）のソースコードに `std::fs`、`std::process::Command`、`tokio::process::Command` が直接書かれていないこと（CLI のパス存在確認・リポジトリ検出も Infra 経由で行う）。
    * ルート `Cargo.toml` の `rust-version`（`1.77.2` 以上）、`src-tauri/Cargo.toml` のバイナリ名 `nod`（`[[bin]] name = "nod"` または `package.name = "nod"`）、および `crates/nod-core/clippy.toml` の必須禁止ルール（`std::fs`, `std::process::Command`, `std::net`, `println!`, `std::time::SystemTime::now` 等）が存在すること。
    * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（仕様 006 までは `windows: ["main"]` で `core:window:default` のみ。仕様 006 以降は `windows: ["main", "win-*"]` で `core:window:default`・`core:event:allow-listen`・`core:event:allow-unlisten` の 3 つのみ。`core:event:default`・emit 系は含まない）を JSON パースで検証すること。
-   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個、仕様 005 で計 24 個、仕様 009 で計 26 個、仕様 011 で計 29 個）がすべて登録されていること。
+   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個、仕様 005 で計 24 個、仕様 009 で計 26 個、仕様 011 で計 29 個、仕様 012 で計 32 個）がすべて登録されていること。
    * `ui/app.js` の `invoke("<name>"` / `invoke('<name>'` で呼ぶコマンド名がすべて登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が使われていないこと（Node.js なしで IPC 名ずれと XSS 経路を機械検出するため）。
 
 ## 3. ディレクトリ構成
@@ -116,9 +117,11 @@ nod/
 │       ├── 007_send_selection_to_terminal.md
 │       ├── 008_settings_jsonc_and_data_location.md
 │       ├── 009_project_files_tree.md
-│       └── 010_ci_polling_select_all_and_windows_path.md
+│       ├── 010_ci_polling_select_all_and_windows_path.md
+│       ├── 011_repository_root.md
+│       └── 012_worktree_cleanup.md
 ├── prompts/
-│   └── phases/                       # 実装フェーズ（01a〜04b, 05〜16）
+│   └── phases/                       # 実装フェーズ（01a〜04b, 05〜22）
 │       ├── 01a_workspace_and_core_base.md
 │       ├── 01b_core_diff_search_terminal_editor.md
 │       ├── 02a_security_git_viewed_infra.md
@@ -138,7 +141,14 @@ nod/
 │       ├── 14_settings_jsonc_and_data_location.md
 │       ├── 15_send_selection_to_terminal.md
 │       ├── 16_project_files_tree.md
-│       └── 17_ci_polling_select_all_and_windows_path.md
+│       ├── 17_ci_polling_select_all_and_windows_path.md
+│       ├── 18a_root_workspace_core_infra.md
+│       ├── 18b_pty_graceful_close.md
+│       ├── 19_root_workspace_ipc.md
+│       ├── 20_ui_repository_root.md
+│       ├── 21a_worktree_cleanup_core.md
+│       ├── 21b_worktree_cleanup_infra_ipc.md
+│       └── 22_ui_worktree_cleanup.md
 ├── ui/                               # Tauri frontendDist（ビルド不要）
 │   ├── index.html                    # 3ペイン構成（Worktree/File一覧・Diff/Fileビューア・統合ターミナル）
 │   ├── app.js                        # Tauri IPC 連携・Diff/検索/軽量ターミナルUI
@@ -240,7 +250,7 @@ nod/
   * 外部と通信するのは Rust 側から起動する `gh` だけで、WebView の CSP・Capabilities は変えない。nod はトークンを持たず、`GH_TOKEN` / `GITHUB_TOKEN` も足しも消しもしない。
   * `gh` は `PATH` 上の実行ファイル（Windows は `gh.exe` のみ）を、シェルを通さず引数の配列で起動する。プログラムはテストで差し替えられるように注入する。
   * 環境変数 `GH_PROMPT_DISABLED=1`・`GH_NO_UPDATE_NOTIFIER=1`・`GH_SPINNER_DISABLED=1`・`NO_COLOR=1`・`GIT_TERMINAL_PROMPT=0` を付け、継承した `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_PREFIX` を外す。`gh` の子の `git` にも効くよう `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` で `core.hooksPath=<空の一時ディレクトリ>` と `core.fsmonitor=false` を渡し、PR の中身（追跡対象のフックフォルダ等）のスクリプトを checkout で動かさない。
-  * nod が Git に書き込むのは `gh pr checkout <番号> --branch pr/<番号> --worktree <Core が決めたパス>`（取り込み）と、取り込んだ worktree での `--force` なしの `gh pr checkout`（fast-forward 更新）だけ。取り込みに失敗したら、その呼び出しで作られたパスに限って `git worktree remove --force` で片付ける。
+  * nod が Git に書き込むのは `gh pr checkout <番号> --branch pr/<番号> --worktree <Core が決めたパス>`（取り込み）と、取り込んだ worktree での `--force` なしの `gh pr checkout`（fast-forward 更新）だけ。取り込みに失敗したら、その呼び出しで作られたパスに限って `git worktree remove --force` で片付ける。このほかに Git に書き込むのは仕様 012 の片付け（`GitRunner` の `git fetch --all --prune`・`git worktree remove`（`--force` なし）・`git branch -d`（PR で squash マージを確かめたときだけ `-D`）・`git worktree prune`、遅れているローカルのベースブランチの fast-forward（`git update-ref <新> <旧>`・その worktree での `git merge --ff-only`））だけで、どれも `core.hooksPath=<空の一時ディレクトリ>` でフックを動かさない。
   * 起動できない → `GhNotFound`、終了コード 4 → `NotAuthenticated`、GitHub のリモートがない → `NotGithubRepo`。それ以外の失敗は stderr を載せずに `GitCommandFailed`（サブコマンド名・終了コード・分類のみ）。タイムアウトは `pr list` / `pr view` 20 秒、`pr checkout` 120 秒。
 * **操作の入口は nod のウィンドウだけ**: Git・GitHub に関わる操作（PR の取り込み・Update）や外部プログラムの起動は、nod の WebView のボタンから IPC 経由でだけ行う。CLI でできるのはリポジトリを開くこと（`nod [-e|-a|-r|-n] [path...]`）と `--help` / `--version` だけで、操作用のサブコマンド・ローカルの HTTP サーバー・URL スキーム（ディープリンク）は設けない。動いている nod に引数を渡すシングルインスタンスの仕組み（`tauri-plugin-single-instance`）も、受け取った引数を CLI と同じ解析・検証にかけ、「パスを開く」以外は何もしない。AI エージェントが nod を経由して書き込み操作をできないようにするため（エージェントが直接 `git` / `gh` を実行するかは、各エージェントの権限設定で制御する）。
 * **ブラウザ起動境界（`infra/browser_opener.rs`）**:
@@ -321,7 +331,7 @@ nod/
 * `2026-12-05`: **選んだ行は「パス:行」だけをターミナルへ貼り付ける** — エージェントはファイルを自分で読めるので場所だけで足り、`パス:行` はどのエージェントにも通じ、xterm.js の `term.paste` がブラケットペーストを扱うので、エージェントごとの対応が要らないため。新しい IPC は足さず、既存のターミナル入力（`pty_write`）を通す。Enter は送らず、制御文字を含むパス（改行入りのファイル名など）は送らない。送り先のタブの worktree が表示中と違えば絶対パスにして知らせるだけで止めない（1 つのセッションで複数のプロジェクトを扱うのは普通の使い方のため）。
   * Split の行選択は、両端が同じ列にある場合はその列の行に絞る。両端が別の列にある場合は、混在する範囲として変更後の行番号を優先する。
 * `2026-12-05`: **1 つの nod に複数のウィンドウを持ち、CLI の起動はシングルインスタンスで集める** — `nod [path...]` のたびに別の nod が増えるのをやめ、開いているウィンドウを前に出す（`-e`、既定）・足す（`-a`）・入れ替える（`-r`）・新しいウィンドウ（`-n`）を選べるようにするため。ウィンドウの選び方は Core の純粋関数 `plan_open` にし、ウィンドウごとのプロジェクトの一覧は `NodService` がラベルをキーに持つ（IPC は `tauri::WebviewWindow` からラベルを得るので JS の引数は変えない）。`settings.json` と `viewed` は全ウィンドウで共有し、`projects.json` は `version: 2` で開いていたウィンドウも保存する。Windows のリリースビルドは GUI サブシステムのまま、`--help` / `--version` とエラーの出力時だけ `AttachConsole(ATTACH_PARENT_PROCESS)` で呼び出し元のコンソールに書く。
-* `2026-12-05`: **GitHub の PR 連携は `gh` CLI を Rust 側から起動して行う** — トークンの保管と HTTP クライアントの依存を nod に持ち込まず、ユーザーが `gh auth login` 済みの認証（GitHub Enterprise を含む）をそのまま使うため。WebView の CSP（外部通信の遮断）は維持する。PR の差分は、既存の差分ビューア・`viewed`・ターミナルをそのまま使えるよう、`gh pr checkout --worktree` で既存の worktree の隣に `pr/<番号>` ブランチの worktree として取り込む（これが nod の初めての Git への書き込み）。ブランチがすでに手元の worktree にある PR は新しく作らずにその worktree を選ぶ。更新は fast-forward のみで、削除は nod では行わない。PR・CI のページは、Tauri の opener / shell 権限を足さずに、検証した `https://github.com/` の URL だけを OS の既定ブラウザで開く。取り込みの間は `GIT_CONFIG_*` でフックと fsmonitor を無効にし、フォークを含む PR の中身を信頼しない。
+* `2026-12-05`: **GitHub の PR 連携は `gh` CLI を Rust 側から起動して行う** — トークンの保管と HTTP クライアントの依存を nod に持ち込まず、ユーザーが `gh auth login` 済みの認証（GitHub Enterprise を含む）をそのまま使うため。WebView の CSP（外部通信の遮断）は維持する。PR の差分は、既存の差分ビューア・`viewed`・ターミナルをそのまま使えるよう、`gh pr checkout --worktree` で既存の worktree の隣に `pr/<番号>` ブランチの worktree として取り込む（これが nod の初めての Git への書き込み）。ブランチがすでに手元の worktree にある PR は新しく作らずにその worktree を選ぶ。更新は fast-forward のみで、この時点では削除は nod では行わない（2026-12-08 の片付けで変更）。PR・CI のページは、Tauri の opener / shell 権限を足さずに、検証した `https://github.com/` の URL だけを OS の既定ブラウザで開く。取り込みの間は `GIT_CONFIG_*` でフックと fsmonitor を無効にし、フォークを含む PR の中身を信頼しない。
   * `gh pr checkout --worktree` は既存の worktree パスを再利用できるため、nod は `gh` の起動直前にも取り込み先の存在を確認する。失敗時は起動前になかった worktree と `pr/<番号>` ブランチだけを片付ける。更新では `--force` を渡さず、既存ブランチへの更新を `gh` の fast-forward 処理に委ねる。
 * `2026-12-03`: **対象 OS に Linux を追加** — 開発・CI 環境（Linux）でのビルド・結合テスト・PTY 検証を一貫して実行できるようにするため（XDG 状態パスと `/bin/sh` フォールバックを明文化）。
 * `2026-12-03`: **`open_in_external_editor` を許可リスト制で MVP に含める** — 任意コマンド実行リスクを防ぎつつ、レビュー中に気になった箇所をすぐ慣れたエディタで開ける実用性を確保するため。許可リストは `Code` / `Cursor` / `Zed` の 3 種に統一し、`EditorPort` 経由でテスト可能にする。
@@ -336,3 +346,7 @@ nod/
 * **シングルインスタンスの転送失敗** — `tauri-plugin-single-instance` 2.5.5 を `vendor/` に置き、Windows のウィンドウメッセージ、Linux の D-Bus、macOS の Unix ソケットで転送を確認できなかった場合に通常起動を継続できるようにした。転送先が残っていれば次の要求もその転送先に届く。macOS は Unix ソケットで双方のユーザー ID を照合する。WebView 向けのプラグイン権限は不要。
 * `2026-12-07`: **CI ポーリングは UI 側で既存 `list_pull_requests` を呼び、Windows ユーザー PATH は NSIS フックから環境変数経由で更新する** — ポーリングのために新しい IPC・バックグラウンド常駐スレッド・CSP 変更を増やさず、UI がプロジェクト単位のタイマーと 60 分上限を管理して既存の `list_pull_requests` を再実行する。`Ctrl+A`（`Cmd+A`）は入力欄・統合ターミナル以外でテキスト／差分表示中（`.code-grid` / `.markdown-preview`）のみ本文を Range 選択し、行番号・blame 列・`.split-heading` は `user-select: none` で除外する。Windows NSIS インストーラーは `ReadRegStr` の 1024 文字切り詰めとコマンドインジェクションと PATH 乗っ取りと `REG_EXPAND_SZ` 破壊を避けるため、`$INSTDIR` を環境変数で渡してフルパス `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"` から `DoNotExpandEnvironmentNames` / `ExpandString` で `HKCU\Environment\Path` を更新・削除し、`WM_SETTINGCHANGE` を送信する。
 * `2026-12-08`: **統合ターミナルのタブ切替で `display: none` を使わず、`term.resize` → `pty_resize` の順に統一し Windows では `windowsPty` を指定する** — 非アクティブタブに `hidden`（`display: none`）を使うと Chromium / WebView2 が `.xterm-viewport` の `scrollTop` を `0` にリセットして表示寸法も失うため、`visibility: hidden` + `inert` + `aria-hidden` と絶対配置でレイアウト・スクロール位置を保持し、選択復帰時に `term.refresh` を呼ぶ。リサイズ時は ConPTY の再描画が旧サイズのバッファへ書き込まれないよう `term.resize` 後に `pty_resize` を呼び、Windows では `windowsPty: { backend: "conpty", buildNumber: 22000 }` を渡してリサイズ時のスクロールバック引き戻しと ConPTY 側の再描画の衝突を防ぐ。
+* `2026-12-08`: **worktree・ローカルブランチの片付けを nod から行う（仕様 012）** — AI エージェントの並列実装で溜まる worktree とブランチを nod の外で 1 つずつ消す手間をなくすため、「削除は nod では行わない」の方針を変える。安全側に倒し、削除前に Core が分類を取り直して `Selectable` のものだけを消し、`git worktree remove --force` は使わず、`git branch -D` は `-d` に断られ、PR が `MERGED` でその `headRefOid` がブランチの先頭と同じ（squash マージ）で、先頭が分類のときから変わっていないときだけに限る。`-d` は追跡先か実行場所の `HEAD`（bare なら `.bare` の `HEAD` ＝ローカルの `main`）としか比べないため、`origin/main` にマージ済みでもローカルの `main` が古いと断られる。これは `-D` の条件を広げずに、遅れているローカルの `main`・`master`・`develop`（と既定ブランチ）を一覧の一番上に出し、ユーザーが選んだものを fast-forward だけで追跡先に合わせてから消す流れで解く（ユーザーの判断で、消すときの安全策を「squash マージ以外は `-d` だけ」に保つため）。既定のチェックは `merged`（先頭が既定ブランチの first-parent の履歴の上にある、自分のコミットのないブランチは除く。bare から作ったブランチは作成が reflog に残らないため reflog の件数では判定しない）・`pr_merged`・`pr_closed`（PR の `headRefOid` がローカルの先頭と同じときだけ）・`upstream_gone`・`prunable` で、作業中のブランチはチェックなしで出す。保護は既定ブランチ・`main`・`master`・`develop` の固定と `settings.jsonc` の `worktree_cleanup.protected_branches`。`fetch` はボタンを押したときだけ行う。分類の責務は新しい `cleanup` 機能に置き、`github` → `repo` の既存の向きを崩さないよう `cleanup` → `repo` / `github` の向きだけを足す。
+
+* `2026-12-08`: **片付け候補の比較 ref と worktree の照合** — ローカルブランチと追跡先は完全修飾の ref 名で照合する。比較用 ref が解決できないときは `merged` を判定せず、到達できないコミットをリモート追跡 ref と PR の状態で判定する。worktree の checkout 情報と dirty 状態は同じ `git worktree list` の記録から組み立て、ID で結び付ける。
+  * ユーザーが選んだ stale の記録は `git worktree prune --expire=now` で片付ける。Git の既定の猶予期間に関係なく、フォルダが消えた直後の記録も対象になる。

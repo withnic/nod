@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+use nod_core::features::cleanup::model::{
+    BaseBranchUpdateResult, BaseBranchUpdateTarget, CleanupPlan, CleanupResult, CleanupTarget,
+};
+use nod_core::features::cleanup::service::CleanupService;
 use nod_core::features::diff::model::{
     BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, ProjectTreeEntry,
     TreeEntry,
@@ -55,6 +59,7 @@ use crate::infra::worktree_fs::WorktreeFs;
 struct Project {
     id: String,
     repo: RepoService,
+    cleanup: CleanupService,
     diff: Arc<DiffService>,
     viewed: Arc<ViewedService>,
     root: RootService,
@@ -72,6 +77,7 @@ impl Project {
         let diff = Arc::new(DiffService::new(git.clone(), fs.clone(), viewed.clone()));
         let root = RootService::new(fs, Arc::new(RootConfig));
         let id = project_id_for(&location.root_dir);
+        let cleanup = CleanupService::new(git.clone());
         let repo = RepoService::new(
             git,
             diff.clone(),
@@ -82,6 +88,7 @@ impl Project {
         Self {
             id,
             repo,
+            cleanup,
             diff,
             viewed,
             root,
@@ -687,6 +694,52 @@ impl NodService {
             .into_iter()
             .find(|project| project.id == project_id)
             .ok_or_else(|| AppError::NotFound(format!("project {project_id}")))
+    }
+
+    pub fn list_cleanup_candidates(
+        &self,
+        label: &str,
+        project_id: &str,
+        fetch: bool,
+    ) -> Result<CleanupPlan, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        let settings = self.get_app_settings()?;
+        project.cleanup.plan(
+            project_id,
+            &project.repo,
+            settings.github.enabled.then_some(&self.github),
+            &settings.worktree_cleanup.protected_branches,
+            fetch,
+        )
+    }
+
+    pub fn delete_cleanup_items(
+        &self,
+        label: &str,
+        project_id: &str,
+        targets: &[CleanupTarget],
+    ) -> Result<CleanupResult, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        let settings = self.get_app_settings()?;
+        project.cleanup.delete(
+            project_id,
+            &project.repo,
+            settings.github.enabled.then_some(&self.github),
+            &settings.worktree_cleanup.protected_branches,
+            targets,
+        )
+    }
+
+    pub fn update_base_branches(
+        &self,
+        label: &str,
+        project_id: &str,
+        targets: &[BaseBranchUpdateTarget],
+    ) -> Result<BaseBranchUpdateResult, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        project
+            .cleanup
+            .update_base_branches(project_id, &project.repo, targets)
     }
 
     pub fn list_pull_requests(
