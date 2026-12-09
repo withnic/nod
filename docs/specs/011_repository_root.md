@@ -130,12 +130,12 @@
 ## 5. 受け入れ基準チェックリスト
 
 ### Core・Infra
-- [ ] `[自動テスト]` `validate_markdown_name` が許可 4 ファイルだけを通し、`../STATUS.md`・`sub/STATUS.md`・`STATUS.md\`・`status.md`・絶対パス・空文字を `InvalidInput` にする（ポートを呼ばない）ことが単体テストで検証されている。
-- [ ] `[自動テスト]` `summary` が許可ファイルの有無（フォルダの `STATUS.md`・許可外の名前・大文字小文字違いの `status.md` は出さない）・`has_reifu_root`（`BASE.md` のみ・`mode: "root"` のみ・どちらもない・`mode` が文字列でない）・`is_bare_parent` をモックのポートで正しく組み立て、`list_dir` を `root_dir` 直下に 1 回だけ、`read_reifu_mode` を 1 回だけ呼ぶことが検証されている。
-- [ ] `[自動テスト]` `read_markdown` が許可外の名前ではポートを呼ばずに `InvalidInput` を返し、許可名では `FileTreeRoot::Project(root_dir)` でファイル名をそのまま読み、`worktree_id` が空文字になることがモックのポートで検証されている。
+- [x] `[自動テスト]` `validate_markdown_name` が許可 4 ファイルだけを通し、`../STATUS.md`・`sub/STATUS.md`・`STATUS.md\`・`status.md`・絶対パス・空文字を `InvalidInput` にする（ポートを呼ばない）ことが単体テストで検証されている。
+- [x] `[自動テスト]` `summary` が許可ファイルの有無（フォルダの `STATUS.md`・許可外の名前・大文字小文字違いの `status.md` は出さない）・`has_reifu_root`（`BASE.md` のみ・`mode: "root"` のみ・どちらもない・`mode` が文字列でない）・`is_bare_parent` をモックのポートで正しく組み立て、`list_dir` を `root_dir` 直下に 1 回だけ、`read_reifu_mode` を 1 回だけ呼ぶことが検証されている。
+- [x] `[自動テスト]` `read_markdown` が許可外の名前ではポートを呼ばずに `InvalidInput` を返し、許可名では `FileTreeRoot::Project(root_dir)` でファイル名をそのまま読み、`worktree_id` が空文字になることがモックのポートで検証されている。
 - [ ] `[自動テスト]` `clamp_close_timeout` が `None` → 800、`0` → 0、`1000` → 1000、`1001` → 1000 になることが検証されている。
-- [ ] `[自動テスト]` 一時ディレクトリでの結合テストで、`NodService` の Repository Root の読み取りが `STATUS.md` を読み、通常のリポジトリ（`root_dir` が worktree）でも `AGENTS.md` を読め、`root_dir` の外を指すシンボリックリンクの `STATUS.md`（シンボリックリンクを作れない Windows 環境ではこのケースだけを実行せず、通常ファイルとフォルダのケースは必ず実行する）とフォルダの `STATUS.md` を拒否し、2 MiB を超えるファイル・バイナリを既存の規則どおり扱うことが検証されている。`root_config` がコメント・末尾のカンマ付きの `.reifu.jsonc` から `mode` を取り出し、構文エラー・64 KiB 超・`mode` が文字列でないときに `None` を返すことが検証されている。
-- [ ] `[自動テスト]` `EditorService::open_folder` が相対パスと `cmd.exe` のメタ文字（`"` を含む）を含むパスを拒否し、検証済みの絶対パスだけをモックの `FolderOpenerPort` に渡すことが検証されている。Windows 用の引数の組み立て（`/` → `\`、`"` で囲む）は、プロセスを起動しない純粋な関数として単体テストされている（実際にファイラーを開くテストは作らない）。
+- [x] `[自動テスト]` 一時ディレクトリでの結合テストで、`NodService` の Repository Root の読み取りが `STATUS.md` を読み、通常のリポジトリ（`root_dir` が worktree）でも `AGENTS.md` を読め、`root_dir` の外を指すシンボリックリンクの `STATUS.md`（シンボリックリンクを作れない Windows 環境ではこのケースだけを実行せず、通常ファイルとフォルダのケースは必ず実行する）とフォルダの `STATUS.md` を拒否し、2 MiB を超えるファイル・バイナリを既存の規則どおり扱うことが検証されている。`root_config` がコメント・末尾のカンマ付きの `.reifu.jsonc` から `mode` を取り出し、構文エラー・64 KiB 超・`mode` が文字列でないときに `None` を返すことが検証されている。
+- [x] `[自動テスト]` `EditorService::open_folder` が相対パスと `cmd.exe` のメタ文字（`"` を含む）を含むパスを拒否し、検証済みの絶対パスだけをモックの `FolderOpenerPort` に渡すことが検証されている。Windows 用の引数の組み立て（`/` → `\`、`"` で囲む）は、プロセスを起動しない純粋な関数として単体テストされている（実際にファイラーを開くテストは作らない）。
 - [ ] `[自動テスト]` PTY: 終了要求で自分から終わるシェル（Unix は `/bin/sh`、Windows は `powershell.exe`）は猶予時間（1000ms）内に `forced == false` で回収され、終了要求を無視するシェル（Unix は `trap '' HUP TERM; echo <合図>` を書き込み、合図の出力を受け取ってから閉じる）は短い猶予時間（例 50ms）の後に `forced == true` で強制終了・回収されること、同じセッションへの 2 つの並行な `close` と終了通知が 1 回だけであること、まとめて閉じるときに猶予時間を共有すること（無視するシェル 3 つを猶予時間 300ms で閉じ、かかった時間が 900ms 未満）が検証されている（Windows で無視するシェルを作れない場合は Unix のみで検証し、手動確認に回す）。
 - [ ] `[自動テスト]` Repository Root を対象にした PTY の cwd が `root_dir` になる（シェルで `pwd` / `(Get-Location).Path` を出して確かめる）ことが検証されている。
 

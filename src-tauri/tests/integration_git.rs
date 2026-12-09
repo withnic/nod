@@ -372,7 +372,18 @@ fn repository_root_summarises_and_reads_allow_listed_markdown_in_bare_layout() {
             service.read_root_markdown("main", &id, "STATUS.md"),
             Err(AppError::PathOutOfBounds(_))
         ));
+        fs::remove_file(root.join("STATUS.md")).unwrap();
     }
+
+    // A folder named STATUS.md is neither listed nor read (runs on every OS).
+    fs::create_dir(root.join("STATUS.md")).unwrap();
+    let summary = service.root_workspace_summary("main", &id).unwrap();
+    assert_eq!(summary.markdown_files, ["BASE.md", "AGENTS.md"]);
+    assert!(!summary.has_status_md);
+    assert!(matches!(
+        service.read_root_markdown("main", &id, "STATUS.md"),
+        Err(AppError::InvalidInput(_))
+    ));
 }
 
 #[test]
