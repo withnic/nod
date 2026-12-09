@@ -1,10 +1,10 @@
-# Phase 18a: worktree の片付け — Core（分類・削除手順）と設定
+# Phase 21a: worktree の片付け — Core（分類・削除手順）と設定
 
 * **想定所要時間**: 約 20 分
 
 ## 実行前提・行動規範（厳守）
 
-* 本タスクは自律型コーディングエージェントにより非対話で実行される。ユーザーへの質問・確認は行わず、`AGENTS.md` および `docs/design/`・`docs/specs/011_worktree_cleanup.md` に従って自律的に実装を完了させること。
+* 本タスクは自律型コーディングエージェントにより非対話で実行される。ユーザーへの質問・確認は行わず、`AGENTS.md` および `docs/design/`・`docs/specs/012_worktree_cleanup.md` に従って自律的に実装を完了させること。
 * ファイル操作は本リポジトリ配下に厳密に限定し、`git push` / `git reset --hard` / `rm -rf` などの破壊的操作や `.env` 類の読み書きを絶対に行わないこと。
 * すべての生成・編集ファイルは UTF-8（BOM なし）・LF（`\n`）で保存すること。
 * 3 層アーキテクチャを厳守し、Core に I/O を持ち込まないこと（`crates/nod-core/clippy.toml` の禁止ルールを緩めない）。このフェーズでは Infra・IPC・UI を変えない。
@@ -13,7 +13,7 @@
 
 * `AGENTS.md`
 * `docs/design/01_project_overview.md`〜`03_architecture.md`
-* `docs/specs/011_worktree_cleanup.md`（§3.1〜§3.3・§3.5・§5 の Core と Settings）
+* `docs/specs/012_worktree_cleanup.md`（§3.1〜§3.3・§3.5・§5 の Core と Settings）
 
 ## 今回の実装タスク
 
@@ -38,5 +38,5 @@
   * `cargo fmt --all --check`
   * `cargo clippy --workspace --all-targets -- -D warnings`
   * `cargo test --workspace`
-* `docs/specs/011_worktree_cleanup.md` §5 の、このフェーズで確かめた `[自動テスト]` の項目を `- [x]` にする。
+* `docs/specs/012_worktree_cleanup.md` §5 の、このフェーズで確かめた `[自動テスト]` の項目を `- [x]` にする。
 * 失敗時は 3 段階エスカレーション修復ループ（計 9 回上限）で自律修復し、テスト改ざんは絶対に行わないこと。

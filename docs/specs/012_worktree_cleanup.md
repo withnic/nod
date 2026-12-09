@@ -1,4 +1,4 @@
-# 011: Worktrees パネルからの不要な worktree・ローカルブランチの片付け（Clean up）
+# 012: Worktrees パネルからの不要な worktree・ローカルブランチの片付け（Clean up）
 
 ## 1. 背景・目的
 

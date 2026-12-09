@@ -301,7 +301,7 @@ pub struct LspServerConfig {
 * **本体設定**: `<config_dir>/nod/settings.jsonc`（`AppSettings`。コメントと末尾のカンマを書ける JSONC。未存在時は説明コメント付きのひな形で生成、欠損フィールドはデフォルト補完、数値は許可範囲へクランプ、構文エラー時は `settings.jsonc.bak-<時刻>` に退避して作り直す。Settings / Shortcuts 画面の保存は変わった値だけを書き換え、コメント・並び・未知の項目を残す）。
 * **ショートカット**: `shortcuts.back`・`shortcuts.forward`・`shortcuts.send_to_terminal` の既定値は `Alt+ArrowLeft`・`Alt+ArrowRight`・`Mod+Shift+KeyL`。不正な値は項目単位で既定値に戻す。旧 WebView の履歴ショートカットでは、`Control` を `Ctrl` に変換してから移行する。
 * **設定ファイルの互換性と復旧通知**: `settings.jsonc` の読み込み・編集と旧 `settings.json` の移行では UTF-8 の先頭 BOM を読み飛ばし、保存時は BOM なしで書く。構文エラーから復旧したときの通知は nod の読み書きを挟んでも維持し、ユーザーが編集した正常な設定ファイルを読み込んだときに消す。
-* **片付けの保護ブランチ**: `worktree_cleanup.protected_branches`（文字列の配列、既定は空）。`*` だけを任意の文字列（`/` を含む）として扱うパターンで、既定ブランチ・`main`・`master`・`develop` は書かなくても常に保護する。空・256 バイト超・制御文字を含むものと重複は捨て、64 件までにする。Settings 画面からは保存しない。詳細は `docs/specs/011_worktree_cleanup.md` §3.5。
+* **片付けの保護ブランチ**: `worktree_cleanup.protected_branches`（文字列の配列、既定は空）。`*` だけを任意の文字列（`/` を含む）として扱うパターンで、既定ブランチ・`main`・`master`・`develop` は書かなくても常に保護する。空・256 バイト超・制御文字を含むものと重複は捨て、64 件までにする。Settings 画面からは保存しない。詳細は `docs/specs/012_worktree_cleanup.md` §3.5。
 * **置き場所**: `<config_dir>` は `dirs::config_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_CONFIG_HOME` または `~/.config`）、`<data_dir>` は `dirs::data_dir()`（Windows `%APPDATA%`、macOS `~/Library/Application Support`、Linux `$XDG_DATA_HOME` または `~/.local/share`）。Windows のインストーラーが本体を入れる `%LOCALAPPDATA%\nod` とは分ける。古い場所（`dirs::data_local_dir()/nod`）からの移行は `docs/specs/008_settings_jsonc_and_data_location.md` §3.5。
 
 ### 2.5 Tauri IPC コマンド & イベント仕様
@@ -326,11 +326,11 @@ pub struct LspServerConfig {
   * `list_pull_requests(project_id: String) -> Result<PullRequestListResponse, AppError>`（`gh` がない・未ログイン・GitHub のリポジトリでない・worktree がない場合はエラーにせず `status` で返す）
   * `checkout_pull_request(project_id: String, number: u64) -> Result<PullRequestCheckoutResult, AppError>`（対応する worktree があればそれを返し、なければ取り込む）
   * `update_pull_request_worktree(worktree_id: String) -> Result<(), AppError>`（`pr/<番号>` の worktree のみ。未コミットの変更があれば `InvalidInput`、fast-forward できなければ `GitCommandFailed`）
-* **片付け IPC**（仕様 011。すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
+* **片付け IPC**（仕様 012。すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
   * `list_cleanup_candidates(project_id: String, fetch: bool) -> Result<CleanupPlan, AppError>`（`fetch` が真なら先に `git fetch --all --prune`。fetch・`gh` の失敗はエラーにせず `CleanupPlan.fetch` / `github` で返す）
   * `delete_cleanup_items(project_id: String, targets: Vec<CleanupTarget>) -> Result<CleanupResult, AppError>`（`targets` は 1〜200 件。Core が分類を取り直し、`Selectable` のものだけを消す。対象ごとの結果は `Deleted` / `Skipped` / `Failed` と分類済みの理由で返す）
   * `update_base_branches(project_id: String, targets: Vec<BaseBranchUpdateTarget>) -> Result<BaseBranchUpdateResult, AppError>`（`targets` は 1〜8 件。Core が遅れているベースブランチを取り直し、`Updatable` で先頭が一覧と同じものだけを fast-forward する）
-  * 型と分類の規則は `docs/specs/011_worktree_cleanup.md` §3.1〜§3.2。
+  * 型と分類の規則は `docs/specs/012_worktree_cleanup.md` §3.1〜§3.2。
 * **Project Files IPC**（仕様 009）:
   * `list_project_tree(project_id: String, dir: Option<String>) -> Result<Vec<ProjectTreeEntry>, AppError>`（`root_dir` からの相対パス。worktree のフォルダには `worktree: { worktree_id, branch }` を付ける。worktree の中のパスは `InvalidInput`、`.git` / `.bare` は出さない）
   * `read_project_file(project_id: String, path: String) -> Result<FileContentResponse, AppError>`（worktree の外のファイルを読み取り専用で読む。worktree の中のパスは `InvalidInput`。上限は `read_worktree_file` と同じ）

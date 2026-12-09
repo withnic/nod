@@ -1,10 +1,10 @@
-# Phase 19: worktree の片付け — Worktrees パネルの Clean up モード
+# Phase 22: worktree の片付け — Worktrees パネルの Clean up モード
 
 * **想定所要時間**: 約 15 分
 
 ## 実行前提・行動規範（厳守）
 
-* 本タスクは自律型コーディングエージェントにより非対話で実行される。ユーザーへの質問・確認は行わず、`AGENTS.md` および `docs/design/`・`docs/specs/011_worktree_cleanup.md` に従って自律的に実装を完了させること。
+* 本タスクは自律型コーディングエージェントにより非対話で実行される。ユーザーへの質問・確認は行わず、`AGENTS.md` および `docs/design/`・`docs/specs/012_worktree_cleanup.md` に従って自律的に実装を完了させること。
 * ファイル操作は本リポジトリ配下に厳密に限定し、`git push` / `git reset --hard` / `rm -rf` などの破壊的操作や `.env` 類の読み書きを絶対に行わないこと。
 * すべての生成・編集ファイルは UTF-8（BOM なし）・LF（`\n`）で保存すること。
 * `ui/*.js` で `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` を使わないこと。CSP・Capabilities・IPC コマンド数（29 個）を変えないこと。Rust 側は変えない（UI から呼べない不具合が見つかったときだけ、最小の修正をする）。
@@ -13,7 +13,7 @@
 
 * `AGENTS.md`
 * `docs/design/01_project_overview.md`〜`03_architecture.md`
-* `docs/specs/011_worktree_cleanup.md`（§3.7・§3.8・§5 の手動確認）
+* `docs/specs/012_worktree_cleanup.md`（§3.7・§3.8・§5 の手動確認）
 
 ## 今回の実装タスク
 
