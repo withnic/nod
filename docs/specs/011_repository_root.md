@@ -137,7 +137,7 @@
 - [x] `[自動テスト]` 一時ディレクトリでの結合テストで、`NodService` の Repository Root の読み取りが `STATUS.md` を読み、通常のリポジトリ（`root_dir` が worktree）でも `AGENTS.md` を読め、`root_dir` の外を指すシンボリックリンクの `STATUS.md`（シンボリックリンクを作れない Windows 環境ではこのケースだけを実行せず、通常ファイルとフォルダのケースは必ず実行する）とフォルダの `STATUS.md` を拒否し、2 MiB を超えるファイル・バイナリを既存の規則どおり扱うことが検証されている。`root_config` がコメント・末尾のカンマ付きの `.reifu.jsonc` から `mode` を取り出し、構文エラー・64 KiB 超・`mode` が文字列でないときに `None` を返すことが検証されている。
 - [x] `[自動テスト]` `EditorService::open_folder` が相対パスと `cmd.exe` のメタ文字（`"` を含む）を含むパスを拒否し、検証済みの絶対パスだけをモックの `FolderOpenerPort` に渡すことが検証されている。Windows 用の引数の組み立て（`/` → `\`、`"` で囲む）は、プロセスを起動しない純粋な関数として単体テストされている（実際にファイラーを開くテストは作らない）。
 - [x] `[自動テスト]` PTY: 終了要求で自分から終わるシェル（Unix は `/bin/sh`、Windows は `powershell.exe`）は猶予時間（1000ms）内に `forced == false` で回収され、終了要求を無視するシェル（Unix は `trap '' HUP TERM; echo <合図>` を書き込み、合図の出力を受け取ってから閉じる）は短い猶予時間（例 50ms）の後に `forced == true` で強制終了・回収されること、同じセッションへの 2 つの並行な `close` と終了通知が 1 回だけであること、まとめて閉じるときに猶予時間を共有すること（無視するシェル 3 つを猶予時間 300ms で閉じ、かかった時間が 900ms 未満）が検証されている（Windows で無視するシェルを作れない場合は Unix のみで検証し、手動確認に回す）。
-- [ ] `[自動テスト]` Repository Root を対象にした PTY の cwd が `root_dir` になる（シェルで `pwd` / `(Get-Location).Path` を出して確かめる）ことが検証されている。
+- [x] `[自動テスト]` Repository Root を対象にした PTY の cwd が `root_dir` になる（シェルで `pwd` / `(Get-Location).Path` を出して確かめる）ことが検証されている。
 
 ### IPC・全体
 - [x] `[自動テスト]` 未登録の `project_id` で 3 つの新しい IPC と `pty_spawn(repository_root)` が `NotFound` になること、別ウィンドウのプロジェクトを対象にできないことが検証されている。

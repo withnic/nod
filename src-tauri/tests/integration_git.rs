@@ -386,6 +386,133 @@ fn repository_root_summarises_and_reads_allow_listed_markdown_in_bare_layout() {
     ));
 }
 
+/// Removes CSI escape sequences (cursor moves, colours) that ConPTY or the
+/// shell may insert between the characters of a printed line.
+fn strip_csi(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'[') {
+            index += 2;
+            while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+                index += 1;
+            }
+            index += 1;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn repository_root_terminal_starts_in_root_dir() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use nod_lib::infra::pty_manager::PtyManager;
+    use portable_pty::CommandBuilder;
+
+    let fixture = GitFixture::new();
+    let bare = fixture.init(true);
+    let tree = fixture.git(
+        &bare,
+        &[
+            "hash-object",
+            "-w",
+            "-t",
+            "tree",
+            "--",
+            fixture.path().join("gitconfig").to_str().unwrap(),
+        ],
+    );
+    let commit = fixture.git(&bare, &["commit-tree", &tree, "-m", "Initial"]);
+    fixture.git(&bare, &["update-ref", "refs/heads/main", &commit]);
+    fixture.git(&bare, &["worktree", "add", "../main", "main"]);
+    let root = fixture.path();
+    fs::write(root.join(".git"), "gitdir: ./.bare\n").unwrap();
+
+    let service = start(&fixture, root);
+    let id = first_project_id(&service);
+    let cwd = service
+        .terminal_cwd("main", TerminalTargetKind::RepositoryRoot, &id)
+        .unwrap();
+
+    let mut shell = CommandBuilder::new(if cfg!(windows) {
+        "powershell.exe"
+    } else {
+        "/bin/sh"
+    });
+    if cfg!(windows) {
+        shell.args(["-NoLogo", "-NoProfile"]);
+    }
+    shell.env_remove("ENV");
+    let manager = PtyManager::with_shell_override(shell);
+    let (output, chunks) = mpsc::channel();
+    let pty = manager
+        .spawn(
+            "main",
+            &cwd,
+            1000,
+            24,
+            move |_, data| {
+                let _ = output.send(data);
+            },
+            |_| {},
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut seen = Vec::new();
+    let receive = |seen: &mut Vec<u8>| {
+        let chunk = chunks
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(seen)));
+        seen.extend(chunk);
+    };
+    if cfg!(windows) {
+        // Answer ConPTY's cursor reports until PowerShell shows its prompt.
+        let mut scanned = 0;
+        while !seen.windows(3).any(|part| part == b"PS ") {
+            receive(&mut seen);
+            while let Some(offset) = seen[scanned..]
+                .windows(4)
+                .position(|part| part == b"\x1b[6n")
+            {
+                manager.write("main", &pty, b"\x1b[1;1R").unwrap();
+                scanned += offset + 4;
+            }
+            scanned = scanned.max(seen.len().saturating_sub(3));
+        }
+    }
+    // The marker is assembled by the shell, so the echoed input never
+    // contains `nod_cwd=`.
+    let command: &[u8] = if cfg!(windows) {
+        b"Write-Output ('nod_cwd' + '=' + (Get-Location).Path + '|')\r"
+    } else {
+        b"printf '%s=%s|\\n' nod_cwd \"$(pwd -P)\"\n"
+    };
+    manager.write("main", &pty, command).unwrap();
+    let printed = loop {
+        let text = strip_csi(&seen);
+        if let Some(start) = text.find("nod_cwd=") {
+            let rest = &text[start + "nod_cwd=".len()..];
+            if let Some(end) = rest.find('|') {
+                break rest[..end].trim().to_owned();
+            }
+        }
+        receive(&mut seen);
+    };
+    manager.close("main", &pty, 0).unwrap();
+
+    let expected = dunce::canonicalize(root).unwrap();
+    assert_eq!(cwd, expected);
+    assert_eq!(
+        dunce::canonicalize(&printed).unwrap_or_else(|err| panic!("{err}: {printed:?}")),
+        expected
+    );
+}
+
 #[test]
 fn repository_root_of_a_regular_repository_is_its_worktree() {
     let fixture = GitFixture::new();
