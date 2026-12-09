@@ -5,5 +5,5 @@ pub mod port;
 pub mod service;
 
 pub use model::{EditorLaunch, ExternalEditor};
-pub use port::EditorPort;
+pub use port::{EditorPort, FolderOpenerPort};
 pub use service::EditorService;

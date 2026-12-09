@@ -4,9 +4,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nod_core::features::terminal::model::{OsKind, MAX_PTY_SESSIONS, WINDOWS_PWSH};
+use nod_core::features::terminal::model::{
+    OsKind, DEFAULT_GRACEFUL_CLOSE_MS, MAX_PTY_SESSIONS, WINDOWS_PWSH,
+};
 use nod_core::features::terminal::service::{clamp_size, select_shell};
 use nod_core::AppError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -14,36 +16,114 @@ use uuid::Uuid;
 
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 type ExitCallback = Box<dyn FnOnce(&str) + Send>;
+/// PTY handles released off the registry lock to request a close (ConPTY).
+type Detached = (Option<Box<dyn MasterPty + Send>>, Option<Writer>);
+
+/// Interval between `try_wait` checks while a close waits for the shell.
+const CLOSE_POLL: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reap {
+    Running,
+    Exited,
+    Killed,
+}
+
+/// Per-session result of a close: whether the session had to be killed.
+#[derive(Debug, Default)]
+pub struct CloseReport {
+    pub(crate) forced: HashMap<String, bool>,
+}
+
+impl CloseReport {
+    /// `true` when this close killed the session after the grace period.
+    #[cfg(test)]
+    pub(crate) fn forced(&self, id: &str) -> bool {
+        self.forced.get(id).copied().unwrap_or(false)
+    }
+}
 
 struct Session {
     owner: String,
     child: Box<dyn Child + Send + Sync>,
-    master: Box<dyn MasterPty + Send>,
-    writer: Writer,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Writer>,
     on_exit: ExitCallback,
     exit_emitted: AtomicBool,
+    /// Set once the close request was sent; input and resize are rejected.
+    closing: bool,
 }
 
 impl Session {
-    fn reap(&mut self, terminate: bool) -> Result<bool, AppError> {
+    fn reap(&mut self, terminate: bool) -> Result<Reap, AppError> {
         if self
             .child
             .try_wait()
             .map_err(|_| pty_error("failed to check shell status"))?
             .is_some()
         {
-            return Ok(true);
+            return Ok(Reap::Exited);
         }
         if !terminate {
-            return Ok(false);
+            return Ok(Reap::Running);
         }
-        if self.child.kill().is_err() && !matches!(self.child.try_wait(), Ok(Some(_))) {
-            return Err(pty_error("failed to terminate shell"));
+        if self.force_kill().is_err() {
+            return match self.child.try_wait() {
+                Ok(Some(_)) => Ok(Reap::Exited),
+                _ => Err(pty_error("failed to terminate shell")),
+            };
         }
         self.child
             .wait()
             .map_err(|_| pty_error("failed to reap shell"))?;
-        Ok(true)
+        Ok(Reap::Killed)
+    }
+
+    /// Kills the shell immediately. On Unix, portable-pty's `Child::kill`
+    /// sends SIGHUP and sleeps up to 200ms before SIGKILL, which would run
+    /// under the registry lock once per session, so SIGKILL is sent directly.
+    #[cfg(unix)]
+    fn force_kill(&mut self) -> io::Result<()> {
+        let Some(pid) = self.child.process_id() else {
+            return self.child.kill();
+        };
+        // SAFETY: plain signal delivery to an unreaped child.
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn force_kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    /// Sends the close request once. Unix signals the foreground job and the
+    /// shell; Windows hands back the PTY handles so the caller can drop them
+    /// (which calls `ClosePseudoConsole`) outside the registry lock.
+    #[cfg(unix)]
+    fn request_close(&mut self) -> Option<Detached> {
+        let shell = self.child.process_id()? as libc::pid_t;
+        if let Some(group) = self
+            .master
+            .as_ref()
+            .and_then(|master| master.process_group_leader())
+            .filter(|&group| group > 0 && group != shell)
+        {
+            // SAFETY: plain signal delivery; the shell is not yet reaped, so
+            // its PID (and its foreground group) cannot have been reused.
+            unsafe { libc::kill(-group, libc::SIGTERM) };
+        }
+        // SAFETY: as above.
+        unsafe { libc::kill(shell, libc::SIGHUP) };
+        None
+    }
+
+    #[cfg(not(unix))]
+    fn request_close(&mut self) -> Option<Detached> {
+        Some((self.master.take(), self.writer.take()))
     }
 
     fn notify_exit(self, id: &str) {
@@ -69,10 +149,20 @@ struct Sessions {
     closed_windows: HashSet<String>,
 }
 
+impl Sessions {
+    fn active(&self, owner: &str, id: &str) -> Result<&Session, AppError> {
+        self.entries
+            .get(id)
+            .filter(|session| session.owner == owner && !session.closing)
+            .ok_or_else(missing_session)
+    }
+}
+
 pub struct PtyManager {
     sessions: Arc<Mutex<Sessions>>,
     shell: CommandBuilder,
     limit: usize,
+    close_timeout: Duration,
 }
 
 impl Default for PtyManager {
@@ -103,6 +193,7 @@ impl PtyManager {
             sessions: Arc::new(Mutex::new(Sessions::default())),
             shell,
             limit: MAX_PTY_SESSIONS,
+            close_timeout: Duration::from_millis(DEFAULT_GRACEFUL_CLOSE_MS),
         }
     }
 
@@ -151,12 +242,14 @@ impl PtyManager {
                     break;
                 };
                 match reap_session(&registry, None, &wait_id, false) {
-                    Ok(false) => thread::sleep(Duration::from_millis(20)),
+                    Ok(Reap::Running) => thread::sleep(Duration::from_millis(20)),
                     _ => break,
                 }
             })
             .map_err(|_| pty_error("failed to start terminal reaper"))?;
 
+        // Keeps reading during a close: ConPTY's close blocks while output is
+        // pending.
         let output_id = id.clone();
         thread::Builder::new()
             .name("nod-pty-output".into())
@@ -180,15 +273,18 @@ impl PtyManager {
             .slave
             .spawn_command(command)
             .map_err(|_| pty_error("failed to start shell"))?;
+        // `pair.slave` is dropped on return, so the master holds the last
+        // reference to the pseudo console and dropping it closes the console.
         sessions.entries.insert(
             id.clone(),
             Session {
                 owner: owner.to_owned(),
                 child,
-                master: pair.master,
-                writer: Arc::new(Mutex::new(writer)),
+                master: Some(pair.master),
+                writer: Some(Arc::new(Mutex::new(writer))),
                 on_exit: Box::new(on_exit),
                 exit_emitted: AtomicBool::new(false),
+                closing: false,
             },
         );
         Ok(id)
@@ -197,15 +293,13 @@ impl PtyManager {
     pub fn write(&self, owner: &str, id: &str, data: &[u8]) -> Result<(), AppError> {
         reap_session(&self.sessions, Some(owner), id, false)?;
         let writer = Arc::clone(
-            &self
-                .sessions
+            self.sessions
                 .lock()
                 .unwrap()
-                .entries
-                .get(id)
-                .filter(|session| session.owner == owner)
-                .ok_or_else(missing_session)?
-                .writer,
+                .active(owner, id)?
+                .writer
+                .as_ref()
+                .ok_or_else(missing_session)?,
         );
         let mut guard = writer.lock().unwrap();
         guard
@@ -220,54 +314,107 @@ impl PtyManager {
         self.sessions
             .lock()
             .unwrap()
-            .entries
-            .get(id)
-            .filter(|session| session.owner == owner)
-            .ok_or_else(missing_session)?
+            .active(owner, id)?
             .master
+            .as_ref()
+            .ok_or_else(missing_session)?
             .resize(pty_size(cols, rows))
             .map_err(|_| pty_error("failed to resize terminal"))
     }
 
-    pub fn close(&self, owner: &str, id: &str) -> Result<(), AppError> {
-        reap_session(&self.sessions, Some(owner), id, true).map(|_| ())
+    /// Requests the shell to exit, waits up to `timeout_ms`, then kills it.
+    /// `timeout_ms` is already clamped by the caller (`clamp_close_timeout`).
+    pub fn close(&self, owner: &str, id: &str, timeout_ms: u64) -> Result<CloseReport, AppError> {
+        self.close_where(Some(owner), Some(id), Duration::from_millis(timeout_ms))
     }
 
-    pub fn close_window(&self, owner: &str) -> Result<(), AppError> {
+    /// Stops new sessions for the window label without closing existing ones.
+    pub fn mark_window_closed(&self, owner: &str) {
         self.sessions
             .lock()
             .unwrap()
             .closed_windows
             .insert(owner.to_owned());
-        self.close_matching(Some(owner))
     }
 
-    pub fn close_all(&self) -> Result<(), AppError> {
-        self.close_matching(None)
+    pub fn close_window(&self, owner: &str) -> Result<CloseReport, AppError> {
+        self.mark_window_closed(owner);
+        self.close_where(Some(owner), None, self.close_timeout)
     }
 
-    fn close_matching(&self, owner: Option<&str>) -> Result<(), AppError> {
-        let ids: Vec<_> = self
-            .sessions
-            .lock()
-            .unwrap()
-            .entries
-            .iter()
-            .filter(|(_, session)| owner.map_or(true, |label| session.owner == label))
-            .map(|(id, _)| id.clone())
-            .collect();
+    pub fn close_all(&self) -> Result<CloseReport, AppError> {
+        self.close_where(None, None, self.close_timeout)
+    }
+
+    /// Sends every matching session its close request first, then waits for
+    /// all of them within one shared grace period. Never sleeps while holding
+    /// the registry lock.
+    fn close_where(
+        &self,
+        owner: Option<&str>,
+        id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<CloseReport, AppError> {
+        let deadline = Instant::now() + timeout;
+        let (mut pending, detached) = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let mut pending = Vec::new();
+            let mut detached = Vec::new();
+            for (sid, session) in sessions.entries.iter_mut() {
+                if id.is_some_and(|wanted| wanted != sid)
+                    || owner.is_some_and(|label| session.owner != label)
+                {
+                    continue;
+                }
+                if !session.closing {
+                    session.closing = true;
+                    detached.extend(session.request_close());
+                }
+                pending.push(sid.clone());
+            }
+            (pending, detached)
+        };
+        for handles in detached {
+            // `ClosePseudoConsole` may block for seconds before Windows 11
+            // 24H2; the grace period is counted without waiting for it. If
+            // the thread cannot start, the handles are dropped right here.
+            let _ = thread::Builder::new()
+                .name("nod-pty-close".into())
+                .spawn(move || drop(handles));
+        }
+
+        let mut report = CloseReport::default();
         let mut result = Ok(());
-        for id in ids {
-            if let Err(err) = reap_session(&self.sessions, owner, &id, true) {
-                result = Err(err);
+        loop {
+            pending.retain(
+                |sid| match reap_session(&self.sessions, owner, sid, false) {
+                    Ok(Reap::Running) | Err(_) => true,
+                    Ok(_) => {
+                        report.forced.insert(sid.clone(), false);
+                        false
+                    }
+                },
+            );
+            let now = Instant::now();
+            if pending.is_empty() || now >= deadline {
+                break;
+            }
+            thread::sleep((deadline - now).min(CLOSE_POLL));
+        }
+        for sid in pending {
+            match reap_session(&self.sessions, owner, &sid, true) {
+                Ok(reaped) => {
+                    report.forced.insert(sid, reaped == Reap::Killed);
+                }
+                Err(err) => result = Err(err),
             }
         }
-        result
+        result.map(|()| report)
     }
 
     pub(crate) fn shutdown(&self) -> Result<(), AppError> {
         self.sessions.lock().unwrap().shutting_down = true;
-        self.close_all()
+        self.close_all().map(|_| ())
     }
 }
 
@@ -277,29 +424,32 @@ impl Drop for PtyManager {
     }
 }
 
+/// Checks (and with `terminate`, kills) the session under the registry lock.
+/// A missing or foreign session counts as `Exited`.
 fn reap_session(
     sessions: &Mutex<Sessions>,
     owner: Option<&str>,
     id: &str,
     terminate: bool,
-) -> Result<bool, AppError> {
-    let ended = {
+) -> Result<Reap, AppError> {
+    let (reaped, ended) = {
         let mut sessions = sessions.lock().unwrap();
         let Some(session) = sessions.entries.get_mut(id) else {
-            return Ok(true);
+            return Ok(Reap::Exited);
         };
         if owner.is_some_and(|label| session.owner != label) {
-            return Ok(true);
+            return Ok(Reap::Exited);
         }
-        if !session.reap(terminate)? {
-            return Ok(false);
+        let reaped = session.reap(terminate)?;
+        if reaped == Reap::Running {
+            return Ok(reaped);
         }
-        sessions.entries.remove(id)
+        (reaped, sessions.entries.remove(id))
     };
     if let Some(session) = ended {
         session.notify_exit(id);
     }
-    Ok(true)
+    Ok(reaped)
 }
 
 fn pty_size(cols: u16, rows: u16) -> PtySize {
@@ -352,7 +502,7 @@ mod tests {
             manager.resize("main", id, 80, 24),
             Err(AppError::NotFound(_))
         ));
-        manager.close("main", id).unwrap();
+        manager.close("main", id, 0).unwrap();
     }
 
     #[test]
@@ -377,6 +527,8 @@ mod tests {
         let size = || {
             manager.sessions.lock().unwrap().entries[&id]
                 .master
+                .as_ref()
+                .unwrap()
                 .get_size()
                 .unwrap()
         };
@@ -460,8 +612,8 @@ mod tests {
             )
             .unwrap();
         thread::scope(|scope| {
-            let other_close = scope.spawn(|| manager.close("main", &id));
-            manager.close("main", &id).unwrap();
+            let other_close = scope.spawn(|| manager.close("main", &id, 1000));
+            manager.close("main", &id, 1000).unwrap();
             other_close.join().unwrap().unwrap();
         });
         assert_eq!(exited.recv_timeout(TIMEOUT).unwrap(), id);
@@ -515,7 +667,7 @@ mod tests {
             manager.resize("main", &second, 80, 24),
             Err(AppError::NotFound(_))
         ));
-        manager.close("main", &second).unwrap();
+        manager.close("main", &second, 0).unwrap();
         manager.close_window("main").unwrap();
         let closed: HashSet<_> = [exited.try_recv().unwrap(), exited.try_recv().unwrap()].into();
         assert_eq!(closed, [first.clone(), third.clone()].into());
@@ -564,7 +716,7 @@ mod tests {
         #[cfg(unix)]
         let (first_pid, second_pid) = (pid(&first), pid(&second));
         assert!(matches!(open(), Err(AppError::Pty(_))));
-        manager.close("main", &first).unwrap();
+        manager.close("main", &first, 1000).unwrap();
         #[cfg(unix)]
         assert_reaped(first_pid);
         assert_eq!(exited.try_recv().unwrap(), first);
@@ -586,5 +738,181 @@ mod tests {
 
         manager.shutdown().unwrap();
         assert!(matches!(open(), Err(AppError::Pty(_))));
+    }
+
+    #[test]
+    fn close_request_lets_the_shell_exit_without_force() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = test_manager();
+        let (output, chunks) = mpsc::channel();
+        let (exit, exited) = mpsc::channel();
+        let id = manager
+            .spawn(
+                "main",
+                cwd.path(),
+                80,
+                24,
+                move |_, data| {
+                    let _ = output.send(data);
+                },
+                move |id| exit.send(id.to_owned()).unwrap(),
+            )
+            .unwrap();
+        // A PowerShell that is still loading does not handle the console
+        // close event in time, so close it once its prompt is shown.
+        let deadline = Instant::now() + TIMEOUT;
+        let mut seen = Vec::new();
+        let mut scanned = 0;
+        let prompt: &[u8] = if cfg!(windows) { b"PS " } else { b"$ " };
+        while !seen.windows(prompt.len()).any(|part| part == prompt) {
+            seen.extend(
+                chunks
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&seen))),
+            );
+            while let Some(offset) = seen[scanned..]
+                .windows(4)
+                .position(|part| part == b"\x1b[6n")
+            {
+                manager.write("main", &id, b"\x1b[1;1R").unwrap();
+                scanned += offset + 4;
+            }
+            scanned = scanned.max(seen.len().saturating_sub(3));
+        }
+        let report = manager.close("main", &id, 1000).unwrap();
+        assert!(!report.forced(&id));
+        assert_eq!(report.forced.len(), 1);
+        assert_eq!(exited.recv_timeout(TIMEOUT).unwrap(), id);
+        assert_eq!(
+            exited.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert_closed(&manager, &id);
+    }
+
+    /// Spawns `/bin/sh` that ignores SIGHUP / SIGTERM, returning once the
+    /// trap is installed (its output, not the input echo, was seen).
+    #[cfg(unix)]
+    fn spawn_ignoring_shell(
+        manager: &PtyManager,
+        cwd: &Path,
+        exit: mpsc::Sender<String>,
+    ) -> String {
+        let (output, chunks) = mpsc::channel();
+        let id = manager
+            .spawn(
+                "main",
+                cwd,
+                80,
+                24,
+                move |_, data| {
+                    let _ = output.send(data);
+                },
+                move |id| {
+                    let _ = exit.send(id.to_owned());
+                },
+            )
+            .unwrap();
+        manager
+            .write("main", &id, b"trap '' HUP TERM; echo nod_trap_ready\n")
+            .unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let mut seen = Vec::new();
+        // Skip the echoed (or redrawn) input, where `echo ` precedes the
+        // marker; the command's output may follow the prompt on any line.
+        let marker = b"nod_trap_ready";
+        let printed = |seen: &[u8]| {
+            seen.windows(marker.len())
+                .enumerate()
+                .any(|(at, text)| text == marker && !seen[..at].ends_with(b"echo "))
+        };
+        while !printed(&seen) {
+            let chunk = chunks
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&seen)));
+            seen.extend(chunk);
+        }
+        id
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignoring_shell_is_killed_after_the_grace_period_and_notified_once() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = test_manager();
+        let (exit, exited) = mpsc::channel();
+        let id = spawn_ignoring_shell(&manager, cwd.path(), exit);
+        let pid = manager.sessions.lock().unwrap().entries[&id]
+            .child
+            .process_id()
+            .unwrap();
+
+        let started = Instant::now();
+        let reports = thread::scope(|scope| {
+            let first = scope.spawn(|| manager.close("main", &id, 300));
+            // While closing, the session stays registered but rejects I/O.
+            while !manager.sessions.lock().unwrap().entries[&id].closing {
+                thread::yield_now();
+            }
+            assert!(matches!(
+                manager.write("main", &id, b"x"),
+                Err(AppError::NotFound(_))
+            ));
+            assert!(matches!(
+                manager.resize("main", &id, 80, 24),
+                Err(AppError::NotFound(_))
+            ));
+            let second = scope.spawn(|| manager.close("main", &id, 50));
+            [
+                first.join().unwrap().unwrap(),
+                second.join().unwrap().unwrap(),
+            ]
+        });
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        // The shorter close kills it; the other one finds it already reaped.
+        assert!(reports[1].forced(&id));
+        assert!(!reports[0].forced(&id));
+        assert_reaped(pid);
+        assert_eq!(exited.recv_timeout(TIMEOUT).unwrap(), id);
+        assert_eq!(
+            exited.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert_closed(&manager, &id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignoring_shell_is_forced_after_a_short_grace_period() {
+        let cwd = tempfile::tempdir().unwrap();
+        let manager = test_manager();
+        let (exit, exited) = mpsc::channel();
+        let id = spawn_ignoring_shell(&manager, cwd.path(), exit);
+        let report = manager.close("main", &id, 50).unwrap();
+        assert!(report.forced(&id));
+        assert_eq!(exited.recv_timeout(TIMEOUT).unwrap(), id);
+        assert_closed(&manager, &id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_all_shares_one_grace_period() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut manager = test_manager();
+        manager.close_timeout = Duration::from_millis(300);
+        let (exit, exited) = mpsc::channel();
+        let ids: Vec<_> = (0..3)
+            .map(|_| spawn_ignoring_shell(&manager, cwd.path(), exit.clone()))
+            .collect();
+        drop(exit);
+        let started = Instant::now();
+        let report = manager.close_all().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(900));
+        for id in &ids {
+            assert!(report.forced(id), "{id}");
+            assert_closed(&manager, id);
+        }
+        let notified: HashSet<_> = exited.iter().take(3).collect();
+        assert_eq!(notified, ids.iter().cloned().collect());
     }
 }

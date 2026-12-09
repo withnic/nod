@@ -4,17 +4,18 @@
 use std::sync::Arc;
 
 use super::model::{EditorLaunch, ExternalEditor, CMD_META_CHARS};
-use super::port::EditorPort;
+use super::port::{EditorPort, FolderOpenerPort};
 use crate::shared::error::AppError;
 use crate::shared::rel_path::validate_rel_path;
 
 pub struct EditorService {
     port: Arc<dyn EditorPort>,
+    folder: Arc<dyn FolderOpenerPort>,
 }
 
 impl EditorService {
-    pub fn new(port: Arc<dyn EditorPort>) -> Self {
-        Self { port }
+    pub fn new(port: Arc<dyn EditorPort>, folder: Arc<dyn FolderOpenerPort>) -> Self {
+        Self { port, folder }
     }
 
     /// Opens `rel_path` (or the worktree root when `None` / `""`) of the
@@ -41,6 +42,13 @@ impl EditorService {
         let launch = build_launch(editor, abs_path)?;
         self.port.launch(launch.editor, &launch.args[0])
     }
+
+    /// Opens the resolved folder `abs_path` in the OS file manager after the
+    /// same validation as [`build_launch`].
+    pub fn open_folder(&self, abs_path: &str) -> Result<(), AppError> {
+        validate_launch_path(abs_path)?;
+        self.folder.open_folder(abs_path)
+    }
 }
 
 /// Builds the launch command from an allow-listed editor and a resolved path.
@@ -49,6 +57,16 @@ impl EditorService {
 /// the `\\?\` verbatim prefix and must not contain NUL or `cmd.exe` meta
 /// characters ([`CMD_META_CHARS`]) -> `AppError::InvalidInput`.
 pub fn build_launch(editor: ExternalEditor, abs_path: &str) -> Result<EditorLaunch, AppError> {
+    validate_launch_path(abs_path)?;
+    Ok(EditorLaunch {
+        editor,
+        program: editor.program(),
+        args: vec![abs_path.to_string()],
+    })
+}
+
+/// Shared launch path rules of [`build_launch`] and [`EditorService::open_folder`].
+fn validate_launch_path(abs_path: &str) -> Result<(), AppError> {
     if abs_path.starts_with(r"\\?\") || abs_path.starts_with("//?/") {
         return Err(AppError::InvalidInput(
             "verbatim path prefix is not allowed".to_string(),
@@ -64,11 +82,7 @@ pub fn build_launch(editor: ExternalEditor, abs_path: &str) -> Result<EditorLaun
             "editor target contains forbidden characters".to_string(),
         ));
     }
-    Ok(EditorLaunch {
-        editor,
-        program: editor.program(),
-        args: vec![abs_path.to_string()],
-    })
+    Ok(())
 }
 
 fn is_absolute(path: &str) -> bool {
@@ -116,12 +130,61 @@ mod tests {
         }
     }
 
-    fn service(resolved: Option<&str>) -> (EditorService, Arc<MockEditor>) {
+    #[derive(Default)]
+    struct MockFolder {
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl FolderOpenerPort for MockFolder {
+        fn open_folder(&self, abs_path: &str) -> Result<(), AppError> {
+            self.opened.lock().unwrap().push(abs_path.to_string());
+            Ok(())
+        }
+    }
+
+    fn service_with_folder(
+        resolved: Option<&str>,
+    ) -> (EditorService, Arc<MockEditor>, Arc<MockFolder>) {
         let port = Arc::new(MockEditor {
             resolved: resolved.map(str::to_string),
             ..MockEditor::default()
         });
-        (EditorService::new(port.clone()), port)
+        let folder = Arc::new(MockFolder::default());
+        let svc = EditorService::new(port.clone(), folder.clone());
+        (svc, port, folder)
+    }
+
+    fn service(resolved: Option<&str>) -> (EditorService, Arc<MockEditor>) {
+        let (svc, port, _) = service_with_folder(resolved);
+        (svc, port)
+    }
+
+    #[test]
+    fn open_folder_passes_only_validated_absolute_paths() {
+        let (svc, port, folder) = service_with_folder(None);
+        let good = ["/work/proj", "C:/work/proj", r"C:\work\a b"];
+        for path in good {
+            svc.open_folder(path).unwrap();
+        }
+        for bad in [
+            "relative/dir",
+            "",
+            "//server/share",
+            r"\\?\C:\w",
+            "C:/w/a\"b",
+            "C:/w/100%",
+            "C:/w/a&b",
+            "/w/a\nb",
+            "/w/a\0b",
+        ] {
+            assert!(
+                matches!(svc.open_folder(bad), Err(AppError::InvalidInput(_))),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(folder.opened.lock().unwrap().as_slice(), good);
+        assert!(port.launches.lock().unwrap().is_empty());
+        assert!(port.resolve_calls.lock().unwrap().is_empty());
     }
 
     #[test]

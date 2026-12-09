@@ -144,7 +144,8 @@ pub(super) fn utf8_without_bom(bytes: &[u8]) -> Option<&str> {
     Some(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
-fn parse(text: &str) -> Option<Value> {
+/// JSONC (comments and trailing commas) to a JSON value; `None` on syntax errors.
+pub(super) fn parse(text: &str) -> Option<Value> {
     parse_to_serde_value(text, &parse_options()).ok()
 }
 

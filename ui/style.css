@@ -216,6 +216,10 @@ kbd { color: var(--muted); font: 11px var(--mono); margin-left: 6px; white-space
 #cleanup-confirm-items { max-height: 35vh; overflow: auto; }
 #cleanup-confirm li { overflow-wrap: anywhere; }
 #cleanup-confirm .toolbar { justify-content: flex-end; }
+.worktree.repository-root .worktree-name { font-style: italic; }
+.root-icon { width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; color: var(--muted); }
+.root-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 10px 6px; }
+.root-actions button { padding: 2px 8px; font-size: 12px; }
 .pr-heading { min-width: 0; }
 #pull-requests-project {
   overflow: hidden;

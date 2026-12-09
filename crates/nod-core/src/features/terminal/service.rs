@@ -5,9 +5,17 @@
 //! on any host.
 
 use super::model::{
-    OsKind, PtySize, LINUX_FALLBACK_SHELL, MACOS_FALLBACK_SHELL, MAX_PTY_DIMENSION,
-    MIN_PTY_DIMENSION, WINDOWS_POWERSHELL, WINDOWS_PWSH,
+    OsKind, PtySize, DEFAULT_GRACEFUL_CLOSE_MS, LINUX_FALLBACK_SHELL, MACOS_FALLBACK_SHELL,
+    MAX_GRACEFUL_CLOSE_MS, MAX_PTY_DIMENSION, MIN_PTY_DIMENSION, WINDOWS_POWERSHELL, WINDOWS_PWSH,
 };
+
+/// Grace period for `pty_close`: `None -> 800`, values above 1000 become
+/// 1000, and `0` means "kill without waiting".
+pub fn clamp_close_timeout(timeout_ms: Option<u64>) -> u64 {
+    timeout_ms
+        .unwrap_or(DEFAULT_GRACEFUL_CLOSE_MS)
+        .min(MAX_GRACEFUL_CLOSE_MS)
+}
 
 /// Shell program to spawn.
 ///
@@ -99,6 +107,15 @@ mod tests {
                 assert_eq!(windows, expected, "{env:?} {has_pwsh}");
             }
         }
+    }
+
+    #[test]
+    fn clamps_close_timeout_to_default_and_maximum() {
+        assert_eq!(clamp_close_timeout(None), 800);
+        assert_eq!(clamp_close_timeout(Some(0)), 0);
+        assert_eq!(clamp_close_timeout(Some(1000)), 1000);
+        assert_eq!(clamp_close_timeout(Some(1001)), 1000);
+        assert_eq!(clamp_close_timeout(Some(u64::MAX)), 1000);
     }
 
     #[test]

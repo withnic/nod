@@ -262,11 +262,85 @@ Change the key binding in **Shortcuts** under **Send to terminal**.
    and send a range. Check that the custom format is pasted. Change the binding
    in **Shortcuts** and check that the new keys send the selection.
 
+## Repository Root
+
+Each project in **Worktrees** starts with an italic
+`<project>: Repository Root` entry with a folder icon. It is the parent folder
+of `.bare`, or the top of a regular repository; hover the entry to see the path.
+Click it or press `Alt+0` to select the root of the current project. Use it to
+start an AI agent (`claude`, `codex`, `gemini`) outside any worktree, so the
+worktree's heavy hooks and full-tree scans do not run.
+
+While the Repository Root is selected, nod runs in a light mode:
+
+* **Changed Files** shows “Repository Root has no diff.”. nod does not read
+  the diff, the commits or the worktree tree.
+* **Worktree Files** becomes **Repository Root**. It lists `STATUS.md`,
+  `HANDOFF.md`, `BASE.md` and `AGENTS.md`, but only those that exist directly in
+  the root. The files open read-only: **Source** and **Preview** work, but
+  **Annotate**, **Open** and **Send to terminal** are disabled. Back and forward
+  history reselects the Repository Root.
+* The panel buttons **Terminal here**, **Open in editor** (the editor chosen in
+  the viewer toolbar) and **Open folder** (Explorer, Finder or `xdg-open`) all
+  open the root folder. A new terminal tab also starts in the root folder, and
+  its name is `<project>: Repository Root · N`.
+* Search cannot use **Current worktree** and starts with **Current project**.
+* **Project Files** works as usual.
+
+nod does not create or edit `STATUS.md` and `HANDOFF.md`; reifu maintains
+them.
+
+### Closing terminals gracefully
+
+When you close a terminal tab or a window, or quit nod, nod asks the shell and
+the program running in it to exit. On Unix it sends `SIGTERM` to the foreground
+process group and `SIGHUP` to the shell. On Windows it closes the pseudo
+console, which sends `CTRL_CLOSE_EVENT`. nod waits up to 800 ms and force-kills
+the processes that are still running. Claude Code and Codex CLI can then save
+their sessions, so `claude --resume` continues where you left off. When a
+window closes, its tabs end in the background and other windows stay
+responsive.
+
+### Repository Root manual checks
+
+1. In a `.bare` layout, check that each project group starts with the Repository
+   Root entry. The entry should look different from a worktree, have no
+   progress bar, and show `root_dir` as its tooltip. Select it by clicking and
+   with `Alt+0`. Check that `Alt+1..9` still select worktrees. In
+   **Shortcuts**, check that `Alt+0` is rejected as in use.
+2. With the root selected, check the following. **Changed Files** shows
+   “Repository Root has no diff.” and its scope controls are disabled.
+   **Repository Root** lists only the existing `STATUS.md` / `HANDOFF.md` /
+   `BASE.md` / `AGENTS.md`. Opening a file shows “Repository Root (read-only)”;
+   Preview works, and Annotate, Open and Send to terminal are disabled. In the
+   developer tools, check that `list_worktree_diff`, `list_worktree_commits` and
+   `list_worktree_tree` are not called.
+3. Open a root file, then a worktree file, and press Back. Check that the
+   Repository Root is selected again with the file open. Remove that project,
+   then check that Back skips the entry.
+4. Click **Terminal here**, and open a new tab with **+** while the root is
+   selected. Check that both start in `root_dir` (`pwd` /
+   `(Get-Location).Path`), are named `<project>: Repository Root · N`, and can
+   run `claude` / `codex`. Check **Open in editor** and **Open folder**.
+5. Open search with the root selected. Check that **Current worktree** is
+   disabled and **Current project** is chosen.
+6. Click **Refresh worktrees**. Check that the root stays selected. Remove the
+   project and check that the first worktree of the next project is selected.
+7. In a regular repository, check that the entry appears and that the terminal
+   opens at the top of the repository.
+8. Run Claude Code in a tab. Close the tab, close the window, or quit nod. Check
+   that each closes within a second and that `claude --resume` continues the
+   session. Test this on Windows and on macOS. While one window closes, check
+   that the other windows stay responsive.
+9. Check that selecting the root and starting a root terminal feel immediate
+   (the target is 100 ms or less).
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
 | `Alt+1` through `Alt+9` | Select one of the first nine worktrees. |
+| `Alt+0` | Select the Repository Root of the current project. |
 | `Ctrl/Cmd+P` | Open file-name search. |
 | `Ctrl/Cmd+Shift+F` | Open file-content search. |
 | `Ctrl/Cmd+A` | Select the open file or diff body in the viewer (excludes line numbers, sidebar, and terminal). |

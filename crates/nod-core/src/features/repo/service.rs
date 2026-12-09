@@ -54,6 +54,13 @@ impl RepoService {
         &self.root_dir
     }
 
+    /// Whether `git worktree list` reports a bare entry (the `.bare` layout),
+    /// without the per-worktree aggregation of [`Self::get_repo_context`].
+    pub fn is_bare(&self) -> Result<bool, AppError> {
+        let entries = parse_worktree_list(&self.git.worktree_list()?);
+        Ok(entries.iter().any(|e| e.is_bare))
+    }
+
     /// Recomputes the repository context (worktrees, `dirty_count`,
     /// `viewed_count`) on every call. `viewed_count` counts uncommitted-scope
     /// files whose viewed record still matches the current `content_hash`

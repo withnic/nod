@@ -144,6 +144,11 @@
     </section>
     <section id="panel-worktree-files" class="panel" aria-labelledby="worktree-files-title" hidden>
       <header class="section-bar"><h2 id="worktree-files-title">Worktree Files</h2></header>
+      <div id="root-actions" class="root-actions" role="group" aria-label="Repository Root actions" hidden>
+        <button id="root-terminal" type="button" title="Open a terminal tab in the Repository Root">Terminal here</button>
+        <button id="root-editor" type="button" title="Open the Repository Root in the external editor selected in the viewer">Open in editor</button>
+        <button id="root-folder" type="button" title="Open the Repository Root in the file manager">Open folder</button>
+      </div>
       <div id="worktree-file-list" class="file-list" role="group" aria-label="Worktree files" tabindex="0"></div>
     </section>
     <section id="panel-project-tree" class="panel" aria-labelledby="project-tree-title" hidden>

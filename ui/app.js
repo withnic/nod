@@ -9,7 +9,10 @@ const state = {
   projects: [],
   project: null,
   worktrees: [],
+  // The selection is either a worktree (`worktree`) or a project's Repository Root
+  // (`root: { projectId }`, with `worktree` null). See selectionTarget().
   worktree: null,
+  root: null,
   commits: null,
   diffMode: "unified",
   markdownMode: "source",
@@ -78,7 +81,7 @@ function renderWorktrees() {
   $("toggle-cleanup").disabled = !state.projects.length || changingProjects;
   const list = $("worktrees");
   const focused = document.activeElement;
-  const focusedTree = focused?.closest(".worktree-row")?.dataset.worktreeId;
+  const focusedTree = focused?.closest(".worktree-row")?.dataset.key;
   const focusedControl = focused?.dataset.prControl;
   state.worktreeButtons.clear();
   if (!state.projects.length) {
@@ -96,6 +99,7 @@ function renderWorktrees() {
     remove.title = "Remove " + project.name;
     remove.setAttribute("aria-label", remove.title);
     group.append(trees, remove);
+    trees.append(rootRow(project));
     if (!project.repo.worktrees.length) {
       trees.append(element("span", project.name + ": no worktrees", "project-empty"));
     }
@@ -114,7 +118,7 @@ function renderWorktrees() {
       updateWorktreeProgress(item, tree, state.worktrees.indexOf(tree));
       state.worktreeButtons.set(tree.id, item);
       const row = element("div", null, "worktree-row");
-      row.dataset.worktreeId = tree.id;
+      row.dataset.key = tree.id;
       row.append(item);
       if (state.githubEnabled) {
         const pr = pullRequests?.get(tree.id);
@@ -470,6 +474,33 @@ function setupCleanup(closeWorktreeTabs) {
     dialog.close();
     void deleteCleanupSelection(closeWorktreeTabs);
   });
+}
+
+// Repository Root row: always first in the group, no progress bar and no Alt+1..9 number.
+function rootRow(project) {
+  const key = "root:" + project.id;
+  const selected = state.root?.projectId === project.id;
+  const item = button(null, () => {
+    if (!selected) selectRoot(project.id);
+  }, "worktree repository-root");
+  item.title = project.repo.root_dir;
+  item.setAttribute("aria-pressed", String(selected));
+  const icon = $("panel-icons").content.querySelector('[data-icon="worktree-files"] svg').cloneNode(true);
+  icon.classList.add("root-icon");
+  const name = element("span", null, "worktree-name");
+  name.append(icon, element("span", project.name + ": ", "worktree-project"), "Repository Root");
+  const hint = project.id === state.project?.id ? "Alt+0 · " : "";
+  item.append(name, element("small", hint + (project.repo.is_bare ? "bare parent" : "repository top")));
+  state.worktreeButtons.set(key, item);
+  const row = element("div", null, "worktree-row");
+  row.dataset.key = key;
+  row.append(item);
+  return row;
+}
+
+function selectionTarget() {
+  if (state.root) return { kind: "root", projectId: state.root.projectId };
+  return state.worktree ? { kind: "worktree", id: state.worktree.id } : null;
 }
 
 const githubUnavailable = {
@@ -989,13 +1020,27 @@ async function refreshRepository(reload = false, preferredProjectId = null,
     if (reload && sameProject) void loadProjectTree();
     updateHistoryButtons();
     const selected = state.worktrees.find(tree => tree.id === state.worktree?.id);
-    if (!selected) {
-      if (!keepSelection) {
-        const fallback = afterCleanupDelete
-          ? state.worktrees.find(tree => tree.branch === project?.repo.default_branch)
-          : null;
-        selectWorktree((fallback ?? state.worktrees[0])?.id, null, project?.id, false, afterCleanupDelete);
+    const fallbackToWorktree = () => {
+      if (keepSelection) return;
+      const fallback = afterCleanupDelete
+        ? state.worktrees.find(tree => tree.branch === project?.repo.default_branch)
+        : null;
+      selectWorktree((fallback ?? state.worktrees[0])?.id, null, project?.id, false, afterCleanupDelete);
+    };
+    if (state.root) {
+      // Keep the Repository Root while its project is still the shown one.
+      if (state.root.projectId !== project?.id) {
+        fallbackToWorktree();
+      } else {
+        renderWorktrees();
+        if (reload) {
+          const selection = state.selection;
+          void loadWorktreeFiles();
+          if (selection) void openFile(selection.kind, selection.path, selection.search, false, selection.source);
+        }
       }
+    } else if (!selected) {
+      fallbackToWorktree();
     } else {
       const scope = diffArgs();
       const pr = state.pullRequestRange;
@@ -1017,7 +1062,9 @@ async function refreshRepository(reload = false, preferredProjectId = null,
       }
     }
     if (allPullRequests) refreshAllPullRequests();
-    if (reload) status(state.worktree ? "" : project ? "No worktrees found." : "Add project to start reviewing.");
+    if (reload) {
+      status(state.worktree || state.root ? "" : project ? "No worktrees found." : "Add project to start reviewing.");
+    }
     return true;
   } catch (error) {
     if (request !== state.repoRequest) return false;
@@ -1050,6 +1097,33 @@ function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest 
     ? state.projects.find(item => item.id === projectId)
     : projectForWorktree(id);
   if (id != null && !project?.repo.worktrees.some(tree => tree.id === id)) return false;
+  const previous = JSON.stringify(selectionTarget());
+  enterProject(project);
+  state.root = null;
+  state.worktree = state.worktrees.find(tree => tree.id === id) ?? null;
+  applySelection(scopeArgs);
+  state.pullRequestRange = fromPullRequest ? { ...diffArgs(), projectId } : null;
+  if (state.worktree) void loadCommits(state.worktree);
+  notifySelectionChanged(previous);
+  return true;
+}
+
+// Repository Root: a light mode that never asks for the diff, commits or worktree tree.
+function selectRoot(projectId) {
+  if (state.cleanup) return false;
+  const project = state.projects.find(item => item.id === projectId);
+  if (!project) return false;
+  const previous = JSON.stringify(selectionTarget());
+  enterProject(project);
+  state.worktree = null;
+  state.root = { projectId };
+  applySelection(null);
+  state.pullRequestRange = null;
+  notifySelectionChanged(previous);
+  return true;
+}
+
+function enterProject(project) {
   ++state.worktreeNavigation;
   if (project && project !== state.project) {
     showProject(project);
@@ -1057,26 +1131,27 @@ function selectWorktree(id, scopeArgs = null, projectId = null, fromPullRequest 
       if (state.project?.id === project.id) status(errorMessage(error), true);
     });
   }
-  const previousId = state.worktree?.id;
-  state.worktree = state.worktrees.find(tree => tree.id === id) ?? null;
+}
+
+function applySelection(scopeArgs) {
   state.commits = null;
   ++state.commitRequest;
   $("base-ref").replaceChildren();
   $("target-ref").replaceChildren();
   restoreScope(scopeArgs);
-  state.pullRequestRange = fromPullRequest ? { ...diffArgs(), projectId } : null;
   renderWorktrees();
   updateProjectTreeWorktrees();
   clearViewer();
   void loadFiles();
   void loadWorktreeFiles();
-  if (state.worktree) void loadCommits(state.worktree);
-  if (previousId !== state.worktree?.id) {
-    window.dispatchEvent(new CustomEvent("nod:worktree-changed", {
-      detail: { worktree: state.worktree },
-    }));
-  }
-  return true;
+}
+
+function notifySelectionChanged(previous) {
+  if (previous === JSON.stringify(selectionTarget())) return;
+  const root = state.root ? { projectId: state.root.projectId } : null;
+  window.dispatchEvent(new CustomEvent("nod:worktree-changed", {
+    detail: { worktree: state.worktree, root },
+  }));
 }
 
 async function loadCommits(worktree) {
@@ -1161,7 +1236,8 @@ async function loadFiles() {
   $("changed-count").textContent = "";
 
   if (!args) {
-    const message = !state.worktree ? "No worktrees."
+    const message = state.root ? "Repository Root has no diff."
+      : !state.worktree ? "No worktrees."
       : state.commits ? "No commits available." : "Loading commits…";
     note(list, message);
     return;
@@ -1202,6 +1278,14 @@ async function loadWorktreeFiles() {
   const request = ++state.treeRequest;
   const list = $("worktree-file-list");
   const worktreeId = state.worktree?.id;
+  const root = state.root;
+  $("worktree-files-title").textContent = root ? "Repository Root" : "Worktree Files";
+  $("root-actions").hidden = !root;
+  list.removeAttribute("title");
+  if (root) {
+    void loadRootFiles(list, root.projectId, () => request === state.treeRequest);
+    return;
+  }
   if (!worktreeId) {
     note(list, "No worktrees.");
     return;
@@ -1214,6 +1298,39 @@ async function loadWorktreeFiles() {
     }
   } catch (error) {
     if (request === state.treeRequest) note(list, errorMessage(error));
+  }
+}
+
+// Only the allowed Markdown files directly under root_dir (one get_root_workspace_summary call).
+async function loadRootFiles(list, projectId, current) {
+  note(list, "Loading files…");
+  try {
+    const summary = await invoke("get_root_workspace_summary", { projectId });
+    if (!current()) return;
+    list.title = summary.root_dir;
+    if (!summary.markdown_files.length) {
+      note(list, "No STATUS.md, HANDOFF.md, BASE.md or AGENTS.md here.");
+      return;
+    }
+    list.replaceChildren(...summary.markdown_files.map(name => {
+      const file = fileButton("root-file", name, name, "tree-file", { projectId });
+      file.dataset.projectId = projectId;
+      return file;
+    }));
+    updateFileSelection();
+  } catch (error) {
+    if (current()) note(list, errorMessage(error));
+  }
+}
+
+async function openRepositoryRoot(target) {
+  const projectId = state.root?.projectId;
+  if (!projectId) return;
+  try {
+    await invoke("open_repository_root", { projectId, target });
+    status("");
+  } catch (error) {
+    status(errorMessage(error), true);
   }
 }
 
@@ -1504,7 +1621,7 @@ function clearViewer() {
 }
 
 function locationAvailable(location) {
-  return location.kind === "project-file"
+  return location.kind === "project-file" || location.kind === "root-file"
     ? state.projects.some(project => project.id === location.args.projectId)
     : Boolean(projectForWorktree(location.args.worktreeId));
 }
@@ -1530,10 +1647,14 @@ function navigateHistory(direction) {
     const location = state.history[index];
     const { worktreeId } = location.args;
     if (!locationAvailable(location)) continue;
-    if (state.cleanup && !location.source && state.worktree?.id !== worktreeId) return;
+    if (state.cleanup && !location.source && (location.kind === "root-file"
+      ? state.root?.projectId !== location.args.projectId
+      : state.worktree?.id !== worktreeId)) return;
     state.historyIndex = index;
     updateHistoryButtons();
-    if (!location.source && state.worktree?.id !== worktreeId) {
+    if (location.kind === "root-file") {
+      if (state.root?.projectId !== location.args.projectId) selectRoot(location.args.projectId);
+    } else if (!location.source && state.worktree?.id !== worktreeId) {
       selectWorktree(worktreeId, location.args);
     } else if (location.kind === "diff") {
       restoreScope(location.args);
@@ -1565,7 +1686,9 @@ async function openFile(kind, path, search = null, record = true, source = null)
       ? await readAfterViewedWrite(() => invoke("get_diff_file_detail", { ...args, path }))
       : kind === "project-file"
         ? await invoke("read_project_file", { ...args, path })
-        : await invoke("read_worktree_file", { ...args, path });
+        : kind === "root-file"
+          ? await invoke("read_root_markdown_file", { projectId: args.projectId, fileName: path })
+          : await invoke("read_worktree_file", { ...args, path });
     if (request !== state.viewRequest) return;
     state.document = result;
     if (search && result.language === "markdown") state.markdownMode = "source";
@@ -2114,8 +2237,9 @@ function renderViewer(keepScroll = false) {
   $("md-modes").hidden = !markdown;
   $("md-source").setAttribute("aria-pressed", String(!preview));
   $("md-preview").setAttribute("aria-pressed", String(preview));
-  const readOnly = selection?.kind === "project-file";
-  $("viewer-path").textContent = readOnly ? "Project file (read-only) · " + selection.path : selection?.path ?? "Review";
+  const readOnlyLabels = { "project-file": "Project file", "root-file": "Repository Root" };
+  const readOnly = readOnlyLabels[selection?.kind];
+  $("viewer-path").textContent = readOnly ? `${readOnly} (read-only) · ${selection.path}` : selection?.path ?? "Review";
   $("viewer-path").title = selection?.path ?? "";
   $("open-editor").disabled = !selection?.args.worktreeId || !result;
   $("diff-modes").hidden = !isDiff;
@@ -2225,15 +2349,22 @@ async function openEditor() {
 let searchMode = "file";
 
 function openSearch(mode) {
-  if (!state.worktree) return;
+  if (!state.worktree && !state.root) return;
   ++state.searchRequest;
   searchMode = mode;
   $("search-title").textContent = mode === "file" ? "Find file" : "Find in files";
-  $("search-worktree").replaceChildren(
-    option(`Current worktree · ${state.worktree.branch}`, state.worktree.id),
+  // The Repository Root is not a worktree: "Current worktree" is unavailable there.
+  const current = state.worktree
+    ? option(`Current worktree · ${state.worktree.branch}`, state.worktree.id)
+    : option("Current worktree · (Repository Root selected)", "");
+  current.disabled = !state.worktree;
+  const scope = $("search-worktree");
+  scope.replaceChildren(
+    current,
     option("Current project · All worktrees", "project:" + state.project.id),
     option("All projects · All worktrees", "all"),
   );
+  if (!state.worktree) scope.value = "project:" + state.project.id;
   $("search-results").replaceChildren();
   status("", false, $("search-status"));
   if (!$("search").open) $("search").showModal();
@@ -2334,7 +2465,7 @@ function setupTerminalPane() {
   }
 
   function updateControls(focus = false) {
-    newTab.disabled = !invoke || !state.worktree;
+    newTab.disabled = !invoke || !terminalTarget();
     body.style.backgroundColor = active?.background ?? "";
     for (const tab of tabs) {
       tab.select.setAttribute("aria-pressed", String(tab === active));
@@ -2342,7 +2473,8 @@ function setupTerminalPane() {
       tab.close.disabled = tab.phase === "closing";
     }
     const message = active?.message || (!active
-      ? (state.worktree ? "Open a terminal tab for the selected worktree." : "Select a worktree to open a terminal.")
+      ? (state.root ? "Open a terminal tab in the Repository Root."
+        : state.worktree ? "Open a terminal tab for the selected worktree." : "Select a worktree to open a terminal.")
       : "");
     status(message, active?.isError ?? false, feedback);
     if (focus && !pane.hidden) {
@@ -2407,14 +2539,38 @@ function setupTerminalPane() {
     return { cols: Math.min(1000, size.cols), rows: Math.min(1000, size.rows) };
   }
 
-  async function startTab(tab, worktreeId) {
+  // pty_spawn target for the current selection: a worktree, or a project's Repository Root.
+  function terminalTarget() {
+    if (state.root) {
+      const project = state.projects.find(item => item.id === state.root.projectId);
+      return project && {
+        kind: "repository_root", id: project.id, path: project.repo.root_dir,
+        label: project.name + ": Repository Root",
+      };
+    }
+    const worktree = state.worktree;
+    if (!worktree) return null;
+    // Same "project: branch" naming as the Worktrees list.
+    const project = projectForWorktree(worktree.id)?.name;
+    return {
+      kind: "worktree", id: worktree.id, path: worktree.path,
+      label: (project ? project + ": " : "") + worktree.branch,
+    };
+  }
+
+  async function startTab(tab, target) {
     try {
       const events = new window.__TAURI__.core.Channel(message => {
         if (tab.phase === "closing") return;
         if (message.type === "output") tab.term.write(Uint8Array.from(message.data));
         else if (message.type === "exit") endTab(tab);
       });
-      tab.sessionId = await invoke("pty_spawn", { worktreeId, ...tab.size, events });
+      tab.sessionId = await invoke("pty_spawn", {
+        targetKind: target.kind,
+        targetId: target.id,
+        ...tab.size,
+        events,
+      });
       if (tab.phase !== "starting") return;
       tab.phase = "running";
       tabStatus(tab, "");
@@ -2457,12 +2613,11 @@ function setupTerminalPane() {
   }
 
   function openTab() {
-    const worktree = state.worktree;
-    if (newTab.disabled || !worktree || state.cleanup?.deletingWorktreeIds?.has(worktree.id)) return;
+    const target = terminalTarget();
+    if (newTab.disabled || !target
+      || (target.kind === "worktree" && state.cleanup?.deletingWorktreeIds?.has(target.id))) return;
     const [accent, background] = palette[nextTab % palette.length];
-    // Same "project: branch" naming as the Worktrees list.
-    const project = projectForWorktree(worktree.id)?.name;
-    const worktreeLabel = (project ? project + ": " : "") + worktree.branch;
+    const worktreeLabel = target.label;
     const label = worktreeLabel + " · " + ++nextTab;
     const output = element("div", null, "terminal-output");
     output.setAttribute("role", "region");
@@ -2477,7 +2632,8 @@ function setupTerminalPane() {
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     const tab = {
-      output, term, fit, background, worktreeId: worktree.id, worktreePath: worktree.path, worktreeLabel,
+      output, term, fit, background, worktreeId: target.kind === "worktree" ? target.id : null,
+      worktreePath: target.path, worktreeLabel,
       phase: "starting",
       message: "Starting shell…",
       writes: Promise.resolve(),
@@ -2509,7 +2665,7 @@ function setupTerminalPane() {
     tabs.push(tab);
     tab.size = dimensions(tab);
     term.resize(tab.size.cols, tab.size.rows);
-    tab.starting = startTab(tab, worktree.id);
+    tab.starting = startTab(tab, target);
     selectTab(tab);
     observer.observe(output);
     controls.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -2724,7 +2880,18 @@ function setupTerminalPane() {
     }, { capture: true });
   }
 
-  function sendToTerminal(location, worktreePath, showTerminal) {
+  // "Terminal here": always a new tab for the current selection, showing the pane first.
+  function openHere(showTerminal) {
+    if (newTab.disabled) return;
+    if (pane.hidden) {
+      const count = tabs.length;
+      showTerminal(); // opens the first tab itself when there was none
+      if (tabs.length > count) return;
+    }
+    openTab();
+  }
+
+  function sendLocation(location, worktreePath, showTerminal) {
     const tab = active;
     clearTimeout(sentMessageTimer);
     if (tab?.phase !== "running") {
@@ -2753,7 +2920,7 @@ function setupTerminalPane() {
     const closed = await Promise.all(matching.map(closeTab));
     return new Set(matching.filter((_, index) => !closed[index]).map(tab => tab.worktreeId));
   }
-  return { sendToTerminal, closeWorktreeTabs };
+  return { sendLocation, openHere, closeWorktreeTabs };
 }
 
 const historyShortcutDefaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
@@ -2898,7 +3065,8 @@ function setupShortcuts(loadShortcuts, saveShortcuts) {
         && validShortcut(combo)) {
         const searchConflict = (ctrlKey || metaKey) && !altKey
           && ((!shiftKey && code === "KeyP") || (shiftKey && code === "KeyF"));
-        const worktreeConflict = altKey && !ctrlKey && !metaKey && !shiftKey && /^Digit[1-9]$/.test(code);
+        // Alt+1..9 select worktrees and Alt+0 the Repository Root.
+        const worktreeConflict = altKey && !ctrlKey && !metaKey && !shiftKey && /^Digit[0-9]$/.test(code);
         const shortcutConflict = actions.some(action => action !== recording
           && canonicalBinding(shortcuts[action]) === combo);
         if (searchConflict || worktreeConflict || shortcutConflict) {
@@ -3262,7 +3430,7 @@ function setupLayout(updateShortcuts) {
 }
 
 function setup() {
-  const { sendToTerminal, closeWorktreeTabs } = setupTerminalPane();
+  const terminal = setupTerminalPane();
   const shortcuts = setupShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
   const layout = setupLayout(shortcuts.update);
   if (!invoke) {
@@ -3270,8 +3438,11 @@ function setup() {
     return;
   }
   const settingsReady = layout.ready;
-  setupCleanup(closeWorktreeTabs);
-  setupViewerSelection((location, path) => sendToTerminal(location, path, layout.showTerminal));
+  setupCleanup(terminal.closeWorktreeTabs);
+  setupViewerSelection((location, path) => terminal.sendLocation(location, path, layout.showTerminal));
+  $("root-terminal").addEventListener("click", () => terminal.openHere(layout.showTerminal));
+  $("root-editor").addEventListener("click", () => openRepositoryRoot({ editor: $("editor").value }));
+  $("root-folder").addEventListener("click", () => openRepositoryRoot("file_manager"));
   void settingsReady.then(() => { $("open-shortcuts").disabled = false; });
   $("add-project").addEventListener("click", () =>
     changeProjects(() => invoke("add_project_via_dialog"), { cancelOnNull: true }));
@@ -3392,8 +3563,15 @@ function setup() {
       openSearch(key === "p" ? "file" : "grep");
     } else if (!state.cleanup && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !$("search").open) {
       // Alt+digit can produce a different character on macOS keyboard layouts.
-      const digit = /^Digit([1-9])$/.exec(event.code)?.[1];
-      const worktree = state.worktrees[Number(digit) - 1];
+      const digit = /^Digit([0-9])$/.exec(event.code)?.[1];
+      if (digit === "0") {
+        if (state.project) {
+          event.preventDefault();
+          if (state.root?.projectId !== state.project.id) selectRoot(state.project.id);
+        }
+        return;
+      }
+      const worktree = digit ? state.worktrees[Number(digit) - 1] : null;
       if (worktree) {
         event.preventDefault();
         if (worktree.id !== state.worktree?.id) selectWorktree(worktree.id);
