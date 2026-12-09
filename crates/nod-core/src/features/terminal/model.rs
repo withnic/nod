@@ -52,3 +52,23 @@ pub struct PtySize {
     pub cols: u16,
     pub rows: u16,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_kind_uses_snake_case_on_the_wire() {
+        for (kind, wire) in [
+            (TerminalTargetKind::Worktree, r#""worktree""#),
+            (TerminalTargetKind::RepositoryRoot, r#""repository_root""#),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<TerminalTargetKind>(wire).unwrap(),
+                kind
+            );
+        }
+        assert!(serde_json::from_str::<TerminalTargetKind>(r#""root""#).is_err());
+    }
+}

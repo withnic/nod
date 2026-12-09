@@ -92,7 +92,7 @@
 * `open_repository_root(project_id: String, target: RootOpenTarget) -> Result<(), AppError>`（`RootOpenTarget` は `{"editor": "code" | "cursor" | "zed"}` または `"file_manager"`。serde の外部タグ付き enum）
 * `pty_spawn(target_kind: TerminalTargetKind, target_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`worktree` では `target_id` は `worktree_id`、`repository_root` では `project_id`。今の `worktree_id` 引数を置き換える）
 * `pty_close(session_id: String, timeout_ms: Option<u64>) -> Result<(), AppError>`（§3.4 のグレースフル終了。猶予時間は `clamp_close_timeout`。未存在・終了済みのセッションには今までどおり `Ok(())`）
-* `lib.rs` の `generate_handler!` と `architecture.rs` の `all_ipc_commands_are_registered` の期待値に `root_cmds::get_root_workspace_summary` / `root_cmds::read_root_markdown_file` / `root_cmds::open_repository_root` を足す（26 → 29 個）。`ui/app.js` の検査（`frontend_invokes_only_registered_commands`）は「UI が呼ぶ名前がすべて登録済みであること」だけを見るので、UI から呼ぶ前のフェーズでもそのまま通る。
+* `lib.rs` の `generate_handler!` と `architecture.rs` の `all_ipc_commands_are_registered` の期待値に `root_cmds::get_root_workspace_summary` / `root_cmds::read_root_markdown_file` / `root_cmds::open_repository_root` を足す（26 → 29 個）。`ui/app.js` の検査（`frontend_invokes_only_registered_commands`）は「UI が呼ぶ名前がすべて登録済みであること」を見るので、UI から呼ぶ前のフェーズでも通る（同じテストにある登録数の確認 `commands.len()` だけは 26 → 29 に合わせる）。
 
 ### 3.4 PTY のグレースフル終了（Infra `pty_manager.rs`）
 
@@ -140,8 +140,8 @@
 - [ ] `[自動テスト]` Repository Root を対象にした PTY の cwd が `root_dir` になる（シェルで `pwd` / `(Get-Location).Path` を出して確かめる）ことが検証されている。
 
 ### IPC・全体
-- [ ] `[自動テスト]` 未登録の `project_id` で 3 つの新しい IPC と `pty_spawn(repository_root)` が `NotFound` になること、別ウィンドウのプロジェクトを対象にできないことが検証されている。
-- [ ] `[自動テスト]` `architecture.rs`（IPC の登録・`ui/app.js` の `invoke` 名・生 HTML シンク禁止）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
+- [x] `[自動テスト]` 未登録の `project_id` で 3 つの新しい IPC と `pty_spawn(repository_root)` が `NotFound` になること、別ウィンドウのプロジェクトを対象にできないことが検証されている。
+- [x] `[自動テスト]` `architecture.rs`（IPC の登録・`ui/app.js` の `invoke` 名・生 HTML シンク禁止）と `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` が通る。
 
 ### 手動確認
 - [ ] `[手動確認]` `.bare` 構成で、Worktrees 一覧の各プロジェクトの一番上に Repository Root が worktree と見分けられる形で出る。クリックと `Alt+0` で選べる。

@@ -352,6 +352,9 @@ fn all_ipc_commands_are_registered() {
         "pty_cmds::pty_write",
         "pty_cmds::pty_resize",
         "pty_cmds::pty_close",
+        "root_cmds::get_root_workspace_summary",
+        "root_cmds::read_root_markdown_file",
+        "root_cmds::open_repository_root",
     ];
     assert_eq!(commands.len(), expected.len());
     assert_eq!(
@@ -364,7 +367,7 @@ fn all_ipc_commands_are_registered() {
 fn frontend_invokes_only_registered_commands() {
     let source = read(&workspace_root().join("ui/app.js"));
     let commands = registered_ipc_commands();
-    assert_eq!(commands.len(), 26);
+    assert_eq!(commands.len(), 29);
     let registered: BTreeSet<_> = commands
         .iter()
         .map(|name| name.rsplit("::").next().expect("command name"))

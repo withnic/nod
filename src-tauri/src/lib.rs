@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use app::{detect_repositories, NodService};
-use commands::{git_cmds, github_cmds, pty_cmds};
+use commands::{git_cmds, github_cmds, pty_cmds, root_cmds};
 use infra::git_runner::RepoLocation;
 use infra::pty_manager::PtyManager;
 use nod_core::features::repo::windows::OpenMode;
@@ -245,6 +245,9 @@ pub fn run(
                 pty_cmds::pty_write,
                 pty_cmds::pty_resize,
                 pty_cmds::pty_close,
+                root_cmds::get_root_workspace_summary,
+                root_cmds::read_root_markdown_file,
+                root_cmds::open_repository_root,
             ])
             .build(tauri::generate_context!())?
             .run_return(move |app, event| {

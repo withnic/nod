@@ -30,16 +30,16 @@ pub(crate) async fn pty_spawn(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     events: Channel<PtyEvent>,
-    worktree_id: String,
+    target_kind: TerminalTargetKind,
+    target_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<String, AppError> {
     let label = window.label().to_owned();
     call_pty(state, move |state| {
-        let cwd =
-            state
-                .service()
-                .terminal_cwd(&label, TerminalTargetKind::Worktree, &worktree_id)?;
+        let cwd = state
+            .service()
+            .terminal_cwd(&label, target_kind, &target_id)?;
         let output = events.clone();
         state.pty().spawn(
             &label,

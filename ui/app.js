@@ -2046,7 +2046,12 @@ function setupTerminalPane() {
         if (message.type === "output") tab.term.write(Uint8Array.from(message.data));
         else if (message.type === "exit") endTab(tab);
       });
-      tab.sessionId = await invoke("pty_spawn", { worktreeId, ...tab.size, events });
+      tab.sessionId = await invoke("pty_spawn", {
+        targetKind: "worktree",
+        targetId: worktreeId,
+        ...tab.size,
+        events,
+      });
       if (tab.phase !== "starting") return;
       tab.phase = "running";
       tabStatus(tab, "");

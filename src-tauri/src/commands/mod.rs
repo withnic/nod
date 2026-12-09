@@ -7,3 +7,4 @@
 pub(crate) mod git_cmds;
 pub(crate) mod github_cmds;
 pub(crate) mod pty_cmds;
+pub(crate) mod root_cmds;
