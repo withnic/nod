@@ -329,16 +329,20 @@ pub struct LspServerConfig {
   * `list_project_tree(project_id: String, dir: Option<String>) -> Result<Vec<ProjectTreeEntry>, AppError>`（`root_dir` からの相対パス。worktree のフォルダには `worktree: { worktree_id, branch }` を付ける。worktree の中のパスは `InvalidInput`、`.git` / `.bare` は出さない）
   * `read_project_file(project_id: String, path: String) -> Result<FileContentResponse, AppError>`（worktree の外のファイルを読み取り専用で読む。worktree の中のパスは `InvalidInput`。上限は `read_worktree_file` と同じ）
   * `open_github_url(url: String) -> Result<(), AppError>`（`https://github.com/` で始まり、2048 文字以下、ASCII の英数字と `-._~/?#&=%:+@!$,;` のみの URL だけを既定のブラウザで開く。それ以外は `InvalidInput`）
+* **Repository Root IPC**（仕様 011。WebView からパスは受け取らない）:
+  * `get_root_workspace_summary(project_id: String) -> Result<RootWorkspaceSummary, AppError>`（`root_dir` 直下の許可ファイルと `.reifu.jsonc` だけを見る。`RootWorkspaceSummary { root_dir, is_bare_parent, has_reifu_root, has_status_md, has_handoff_md, markdown_files }`）
+  * `read_root_markdown_file(project_id: String, file_name: String) -> Result<FileContentResponse, AppError>`（`file_name` は `STATUS.md` / `HANDOFF.md` / `BASE.md` / `AGENTS.md` の完全一致のみ。それ以外は `InvalidInput`。読み取りは `read_project_file` と同じ `FileTreeRoot::Project` の経路・上限で、リンク・綴りの別名は `PathOutOfBounds`。`worktree_id` は空文字）
+  * `open_repository_root(project_id: String, target: RootOpenTarget) -> Result<(), AppError>`（`{"editor": "code"|"cursor"|"zed"}` または `"file_manager"`）
 * **PTY ターミナル IPC**:
-  * `pty_spawn(worktree_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`session_id` 返却。同時セッション数上限 `MAX_PTY_SESSIONS = 16`）
+  * `pty_spawn(target_kind: TerminalTargetKind, target_id: String, cols: u16, rows: u16) -> Result<String, AppError>`（`target_kind` は `worktree`（`target_id` = `worktree_id`）か `repository_root`（`target_id` = `project_id`、cwd は `root_dir`）。`session_id` 返却。同時セッション数上限 `MAX_PTY_SESSIONS = 16`）
   * `pty_write(session_id: String, data: Vec<u8>) -> Result<(), AppError>`
   * `pty_resize(session_id: String, cols: u16, rows: u16) -> Result<(), AppError>`
-  * `pty_close(session_id: String) -> Result<(), AppError>`
+  * `pty_close(session_id: String, timeout_ms: Option<u64>) -> Result<(), AppError>`（終了要求を送り、猶予時間（既定 800ms、上限 1000ms）待ってから強制終了する）
   * `pty_spawn` に渡したセッション専用の Tauri Channel が `{type: "output", data: number[]}`（UTF-8 バイト列）または `{type: "exit"}`（最大 1 回）を配信する。チャンネルを起動前に登録するため、最初のプロンプトを受信できる。
 
 * **PTY イベントの購読**: イベントはメイン WebView へ直接配信し、再送は行わない。購読前にシェルが出力したプロンプトなどは受信できない場合がある。
 
-* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`projectId`, `worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`, `number`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results`, `include_tests` や `AppSettings` の `project_bar`, `diff_files`, `worktree_files`, `project_tree` 等）および戻り値は serde 定義どおり snake_case とする。
+* **JS 側の引数キー**: Tauri v2 はコマンドのトップレベル引数名を camelCase で受け取る（`projectId`, `worktreeId`, `targetRef`, `baseRef`, `contentHash`, `sessionId`, `number`, `targetKind`, `targetId`, `timeoutMs`, `fileName`）。構造体引数の内部フィールド（`SearchQuery` の `worktree_id`, `case_sensitive`, `max_results`, `include_tests` や `AppSettings` の `project_bar`, `diff_files`, `worktree_files`, `project_tree` 等）および戻り値は serde 定義どおり snake_case とする。
 
 #### スコープ別 `target_ref` / `base_ref` の受け渡しと正規化ルール
 
@@ -438,8 +442,9 @@ pub struct PullRequestCheckoutResult { pub worktree_id: String, pub created: boo
 
 | 状態 | 条件 | 期待される挙動 |
 | :---- | :---- | :---- |
-| `Running` | `pty_spawn` 成功（同時数上限 `MAX_PTY_SESSIONS = 16` 内） | 検証済み `worktree.path` を `cwd` としてシェル起動。読み取りスレッドが チャンネルで出力を配信。 |
-| `Closed` | `pty_close` 呼び出し、シェル自発終了、またはアプリ `RunEvent::Exit` | 子プロセスへ終了要求（`kill`）→ `wait` 回収 → マップから削除 → `AtomicBool` で排他制御し チャンネルで終了を最大 1 回のみ通知。`pty_close` は未存在・終了済み `session_id` に対しても冪等に `Ok(())` を返す（一方、`pty_write` / `pty_resize` は `AppError::NotFound` を返す）。 |
+| `Running` | `pty_spawn` 成功（同時数上限 `MAX_PTY_SESSIONS = 16` 内） | 検証済み `worktree.path`（Repository Root では検証済みの `root_dir`）を `cwd` としてシェル起動。読み取りスレッドが チャンネルで出力を配信。 |
+| `Closing` | `pty_close` 呼び出し、ウィンドウ破棄、またはアプリ `RunEvent::Exit` | `pty_write` / `pty_resize` は `NotFound`。終了要求（Unix: 前面のプロセスグループへ `SIGTERM`・シェルへ `SIGHUP`、Windows: `ClosePseudoConsole` による `CTRL_CLOSE_EVENT`）を 1 回だけ送り、猶予時間（既定 800ms、上限 1000ms。まとめて閉じるときは共有）まで `try_wait` で待つ。回収まで登録簿に残り、後から来た `pty_close`・まとめて閉じる処理は要求を送り直さず自分の猶予時間まで待つ。 |
+| `Closed` | `Closing` の猶予時間の経過・子プロセスの終了、またはシェル自発終了 | 残っていれば子プロセスを強制終了（`kill`）→ `wait` 回収 → マップから削除 → `AtomicBool` で排他制御し チャンネルで終了を最大 1 回のみ通知。`pty_close` は未存在・終了済み `session_id` に対しても冪等に `Ok(())` を返す（一方、`pty_write` / `pty_resize` は `AppError::NotFound` を返す）。 |
 
 ## 5. エラー方針・終了コード
 

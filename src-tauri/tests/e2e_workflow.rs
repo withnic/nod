@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use nod_core::features::diff::model::{DiffScopeType, FileStatus, WORKTREE_TARGET_REF};
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort};
 use nod_core::features::search::model::{SearchMode, SearchQuery};
+use nod_core::features::terminal::model::TerminalTargetKind;
 use nod_core::AppError;
 use nod_lib::infra::{
     editor_launcher::EditorLauncher, path_guard::normalize_path, pty_manager::PtyManager,
@@ -213,7 +214,9 @@ fn reviews_changes_across_bare_worktrees() {
         assert_eq!(Path::new(actual_path), expected_path);
     }
 
-    let cwd = service.terminal_cwd("main", id).unwrap();
+    let cwd = service
+        .terminal_cwd("main", TerminalTargetKind::Worktree, id)
+        .unwrap();
     assert_eq!(
         normalize_path(&cwd).unwrap(),
         normalize_path(&review).unwrap()
@@ -296,7 +299,7 @@ fn assert_pty_workflow(cwd: &Path) {
         manager.write("main", &id, b"x"),
         Err(AppError::NotFound(_))
     ));
-    manager.close("main", &id).unwrap();
+    manager.close("main", &id, 0).unwrap();
 }
 
 #[test]

@@ -21,6 +21,8 @@ use nod_core::features::repo::projects::{
 };
 use nod_core::features::repo::service::RepoService;
 use nod_core::features::repo::windows::{plan_open, OpenMode, OpenPlan, OpenWindow};
+use nod_core::features::root::model::{RootOpenTarget, RootWorkspaceSummary};
+use nod_core::features::root::service::RootService;
 use nod_core::features::search::model::{
     SearchMatch, SearchQuery, SearchTarget, ALL_WORKTREES, PROJECT_SCOPE_PREFIX,
 };
@@ -29,6 +31,7 @@ use nod_core::features::settings::{
     model::{AppSettings, SettingsChanges},
     service::SettingsService,
 };
+use nod_core::features::terminal::model::TerminalTargetKind;
 use nod_core::features::viewed::service::ViewedService;
 use nod_core::shared::clock::Clock;
 use nod_core::AppError;
@@ -37,11 +40,13 @@ use crate::infra::app_dirs;
 use crate::infra::browser_opener::BrowserOpener;
 use crate::infra::clock::SystemClock;
 use crate::infra::editor_launcher::EditorLauncher;
+use crate::infra::folder_opener::FolderOpener;
 use crate::infra::folder_picker::{FolderPicker, NativeFolderPicker};
 use crate::infra::gh_runner::GhRunner;
 use crate::infra::git_runner::{GitRunner, RepoLocation};
 use crate::infra::path_guard::resolve_in_worktree;
 use crate::infra::projects_repo::ProjectsRepo;
+use crate::infra::root_config::RootConfig;
 use crate::infra::searcher::Searcher;
 use crate::infra::settings_repo::SettingsRepo;
 use crate::infra::viewed_repo::ViewedRepo;
@@ -52,6 +57,7 @@ struct Project {
     repo: RepoService,
     diff: Arc<DiffService>,
     viewed: Arc<ViewedService>,
+    root: RootService,
 }
 
 impl Project {
@@ -62,11 +68,9 @@ impl Project {
             clock.clone(),
             &location.root_dir,
         ));
-        let diff = Arc::new(DiffService::new(
-            git.clone(),
-            Arc::new(WorktreeFs::new()),
-            viewed.clone(),
-        ));
+        let fs = Arc::new(WorktreeFs::new());
+        let diff = Arc::new(DiffService::new(git.clone(), fs.clone(), viewed.clone()));
+        let root = RootService::new(fs, Arc::new(RootConfig));
         let id = project_id_for(&location.root_dir);
         let repo = RepoService::new(
             git,
@@ -80,6 +84,7 @@ impl Project {
             repo,
             diff,
             viewed,
+            root,
         }
     }
 
@@ -277,7 +282,7 @@ impl NodService {
             state_dir: state_dir.to_path_buf(),
             clock,
             search: SearchService::new(Arc::new(Searcher)),
-            editor: EditorService::new(editor),
+            editor: EditorService::new(editor, Arc::new(FolderOpener)),
             github: GithubService::new(
                 Arc::new(GhRunner::default()),
                 Arc::new(BrowserOpener::default()),
@@ -717,9 +722,67 @@ impl NodService {
         self.github.open_github_url(url)
     }
 
-    pub fn terminal_cwd(&self, label: &str, worktree_id: &str) -> Result<PathBuf, AppError> {
-        let (_, worktree) = self.resolve_worktree(label, worktree_id)?;
-        resolve_in_worktree(&worktree.path, "")
+    /// `target_id` is a `worktree_id` (`Worktree`) or a `project_id`
+    /// (`RepositoryRoot`); both resolve to an existing, canonical directory.
+    pub fn terminal_cwd(
+        &self,
+        label: &str,
+        kind: TerminalTargetKind,
+        target_id: &str,
+    ) -> Result<PathBuf, AppError> {
+        match kind {
+            TerminalTargetKind::Worktree => {
+                let (_, worktree) = self.resolve_worktree(label, target_id)?;
+                resolve_in_worktree(&worktree.path, "")
+            }
+            TerminalTargetKind::RepositoryRoot => {
+                let project = self.resolve_project(label, target_id)?;
+                resolve_in_worktree(project.repo.root_dir(), "")
+            }
+        }
+    }
+
+    pub fn root_workspace_summary(
+        &self,
+        label: &str,
+        project_id: &str,
+    ) -> Result<RootWorkspaceSummary, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        project
+            .root
+            .summary(project.repo.root_dir(), project.repo.is_bare()?)
+    }
+
+    pub fn read_root_markdown(
+        &self,
+        label: &str,
+        project_id: &str,
+        name: &str,
+    ) -> Result<FileContentResponse, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        project
+            .root
+            .read_markdown(&project.diff, project.repo.root_dir(), name)
+    }
+
+    /// Opens the canonical `root_dir` (an existing directory, native
+    /// separators, as the editor launcher requires) in an editor or the OS
+    /// file manager.
+    pub fn open_repository_root(
+        &self,
+        label: &str,
+        project_id: &str,
+        target: RootOpenTarget,
+    ) -> Result<(), AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        let root = resolve_in_worktree(project.repo.root_dir(), "")?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| AppError::InvalidInput("root directory is not valid UTF-8".into()))?;
+        match target {
+            RootOpenTarget::Editor(editor) => self.editor.open_resolved_path(&root, editor),
+            RootOpenTarget::FileManager => self.editor.open_folder(&root),
+        }
     }
 
     pub fn list_worktree_commits(
