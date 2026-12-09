@@ -119,6 +119,12 @@
       "at": "2026-12-09T10:00:30Z",
       "source": "run",
       "run_id": "20261209T093831Z-ebec14d72e23b869"
+    },
+    "18b_pty_graceful_close": {
+      "status": "completed",
+      "at": "2026-12-09T10:29:12Z",
+      "source": "run",
+      "run_id": "20261209T093831Z-ebec14d72e23b869"
     }
   }
 }
