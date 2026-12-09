@@ -125,6 +125,12 @@
       "at": "2026-12-09T10:29:12Z",
       "source": "run",
       "run_id": "20261209T093831Z-ebec14d72e23b869"
+    },
+    "19_root_workspace_ipc": {
+      "status": "completed",
+      "at": "2026-12-09T10:31:58Z",
+      "source": "run",
+      "run_id": "20261209T093831Z-ebec14d72e23b869"
     }
   }
 }
