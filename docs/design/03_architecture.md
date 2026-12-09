@@ -96,11 +96,13 @@
 ```text
 nod/
 ├── Cargo.toml                        # Cargo workspace ルート (members = ["crates/nod-core", "src-tauri"])
-├── AGENTS.md                         # 行動規範 SSOT
-├── CLAUDE.md / GEMINI.md             # reifu link 管理
+├── CORE.md                           # 全エージェント共通の行動規範の正本
+├── CLAUDE.md / AGENTS.md / GEMINI.md # 各エージェント（Claude Code / Codex CLI / Gemini CLI）の入口
 ├── .reifu.jsonc                      # reifu 設定
 ├── README.md                         # ビルド・起動・テスト手順
 ├── docs/
+│   ├── adr/                          # 設計判断の記録（ADR。書き方は README.md）
+│   ├── agents/agy.md                 # Antigravity だけへの指示（reifu sync で .agents/rules/ へ書き出す）
 │   ├── design/
 │   │   ├── 01_project_overview.md
 │   │   ├── 02_data_modeling.md

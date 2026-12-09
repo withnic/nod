@@ -3,8 +3,8 @@
   // Edit this file and run `reifu sync` to propagate changes to all agents.
   "version": 1,
   "project": {"name":"nod","preset":"minimal"},
-  "agents": {"targets":["claude","codex","gemini"],"create_missing":false},
-  "links": {"mode":"copy","targets":["CLAUDE.md","GEMINI.md"]},
+  "agents": {"targets":["claude","codex","gemini"],"create_missing":false,"gemini_context_file":"GEMINI.md"},
+  "links": {"mode":"auto","targets":[]},
   "permissions": {
     // Add project commands here or import additions with reifu sync --import.
     "allow_commands": ["*"],

@@ -14,7 +14,7 @@
 
 ```sh
 reifu feature --agent codex --reviewer claude "キャッシュの有効期限を設定できるようにする"
-reifu run --agent codex --reviewer claude --skip-completed
+reifu run --agent codex --reviewer claude
 ```
 
 設計レビューの観点は `spec_review.md`、コードレビューの観点は `review.md` に追記できます。既定では指摘を主担当に差し戻し、修正後に再レビューします。レビューワーが直接修正する場合は対象コマンドに `--fix` を付け、差し戻しの回数を変える場合は `--review-retries` を指定します。
@@ -26,7 +26,6 @@ Phase 0 で設計書・仕様書・実装フェーズを作成してコミット
 ```sh
 reifu spec review --agent codex --reviewer claude --dry-run
 reifu spec review --agent codex --reviewer claude
-reifu spec review --reviewer claude --fix
 reifu spec review --reviewer claude --phase 02_cache --spec docs/specs/002_cache.md --fix
 ```
 
@@ -46,6 +45,8 @@ reifu logs -f
 ```
 
 停止した場合は `reifu logs` で進捗を確認し、原因を解消してから `--resume` で再開します。自動実行時は reifu がコミットするので、フェーズプロンプトからコミット指示を外してください。
+
+コミット前に `reifu` 側でも検証コマンドを強制したい場合は、`.reifu.jsonc` の `workflow.gate_steps` を設定し `reifu gate approve` で承認します（未設定の場合は警告が出ますが、そのまま続行できます）。
 
 ## 1 フェーズを手動で実行する
 
