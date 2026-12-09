@@ -47,8 +47,9 @@
     ├── viewed/   (model.rs, port.rs, service.rs)  Stale Reset 判定・7日 GC・Mutex による読み込み→変更→GC→保存の直列化
     ├── search/   (model.rs, port.rs, service.rs)  クエリ検証・拡張子フィルタ・言語別テストファイル判定・上限クランプ・結果整形
     ├── settings/ (model.rs, port.rs, service.rs)  AppSettings レイアウト検証・クランプ・欠損補完
-    ├── terminal/ (model.rs, service.rs)           シェル選択ロジック（OsKind・$SHELL 値・has_pwsh を引数で受領）・リサイズ境界クランプ（1..=1000）
-    ├── editor/   (model.rs, port.rs, service.rs)  許可エディタ識別子検証・起動引数生成
+    ├── terminal/ (model.rs, service.rs)           シェル選択ロジック（OsKind・$SHELL 値・has_pwsh を引数で受領）・リサイズ境界クランプ（1..=1000）・TerminalTargetKind・PTY の猶予時間のクランプ
+    ├── editor/   (model.rs, port.rs, service.rs)  許可エディタ識別子検証・起動引数生成・FolderOpenerPort とフォルダを開く前の絶対パス検証
+    ├── root/     (model.rs, port.rs, service.rs)  Repository Root（仕様 011）: 許可 Markdown 名の完全一致検証・概要の組み立て・RootConfigPort。依存は root → diff / editor の一方向（repo には依存しない）
     ├── github/   (model.rs, port.rs, service.rs)  GhPort・BrowserPort・URL 検証・CI のページの選択・gh pr list/view の JSON 解析・CI 集約・レビュー状態・worktree との突き合わせ・取り込み先パス決定・取り込み/更新の可否判定
     └── lsp/      (model.rs, service.rs)           将来拡張用 LspLocation / LspServerConfig / LspManager 予約
   crates/nod-core/src/shared/                      2機能以上が使う基盤のみ
@@ -74,6 +75,8 @@
   editor_launcher.rs  EditorPort 実装（許可リスト検証済みエディタの非同期起動）
   gh_runner.rs        GhPort 実装（gh CLI の起動・プロンプト/フック無効の環境変数・結果の分類・タイムアウト・取り込み失敗時の片付け）
   browser_opener.rs   BrowserPort 実装（検証済みの https://github.com/ の URL だけを OS の既定ブラウザで開く）
+  root_config.rs      RootConfigPort 実装（root_dir 直下の .reifu.jsonc を 64 KiB まで読み、最上位の mode だけを取り出す）
+  folder_opener.rs    FolderOpenerPort 実装（検証済みのフォルダを explorer.exe / open / xdg-open で開く）
 ```
 
 ### 依存方向の機械検査（`04_architecture_rules.md` §5-B）
@@ -84,7 +87,7 @@
    * Presentation 層（`src-tauri/src/commands/` 配下および `src-tauri/src/main.rs`）のソースコードに `std::fs`、`std::process::Command`、`tokio::process::Command` が直接書かれていないこと（CLI のパス存在確認・リポジトリ検出も Infra 経由で行う）。
    * ルート `Cargo.toml` の `rust-version`（`1.77.2` 以上）、`src-tauri/Cargo.toml` のバイナリ名 `nod`（`[[bin]] name = "nod"` または `package.name = "nod"`）、および `crates/nod-core/clippy.toml` の必須禁止ルール（`std::fs`, `std::process::Command`, `std::net`, `println!`, `std::time::SystemTime::now` 等）が存在すること。
    * `src-tauri/tauri.conf.json`（`identifier`, `frontendDist`, `withGlobalTauri: true`, CSP, アイコン実在）と `src-tauri/capabilities/default.json`（仕様 006 までは `windows: ["main"]` で `core:window:default` のみ。仕様 006 以降は `windows: ["main", "win-*"]` で `core:window:default`・`core:event:allow-listen`・`core:event:allow-unlisten` の 3 つのみ。`core:event:default`・emit 系は含まない）を JSON パースで検証すること。
-   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個、仕様 005 で計 24 個、仕様 009 で計 26 個）がすべて登録されていること。
+   * `src-tauri/src/lib.rs` の `generate_handler!` に全 IPC コマンド名（Phase 05 時点で 16 個。仕様 004 の全フェーズ完了時は計 20 個、仕様 005 で計 24 個、仕様 009 で計 26 個、仕様 011 で計 29 個）がすべて登録されていること。
    * `ui/app.js` の `invoke("<name>"` / `invoke('<name>'` で呼ぶコマンド名がすべて登録コマンドに含まれること、および `ui/*.js` に `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` が使われていないこと（Node.js なしで IPC 名ずれと XSS 経路を機械検出するため）。
 
 ## 3. ディレクトリ構成
@@ -161,6 +164,7 @@ nod/
 │               ├── settings/         # model.rs, port.rs, service.rs
 │               ├── terminal/         # model.rs, service.rs
 │               ├── editor/           # model.rs, port.rs, service.rs
+│               ├── root/             # model.rs, port.rs, service.rs（仕様 011）
 │               └── lsp/              # model.rs, service.rs (予約のみ)
 └── src-tauri/                        # 【1層目: Presentation + 3層目: Infra】
     ├── Cargo.toml                    # [[bin]] name = "nod"
@@ -178,6 +182,8 @@ nod/
     │   ├── commands/                 # 【1層目】Tauri IPC ハンドラ（薄型）
     │   │   ├── mod.rs
     │   │   ├── git_cmds.rs
+    │   │   ├── github_cmds.rs
+    │   │   ├── root_cmds.rs          # Repository Root の IPC（仕様 011）
     │   │   └── pty_cmds.rs
     │   └── infra/                    # 【3層目】I/O・OS・外部プロセス（Core ポート実装）
     │       ├── mod.rs
@@ -194,7 +200,9 @@ nod/
     │       ├── pty_manager.rs
     │       ├── editor_launcher.rs
     │       ├── gh_runner.rs
-    │       └── browser_opener.rs
+    │       ├── browser_opener.rs
+    │       ├── root_config.rs
+    │       └── folder_opener.rs
     └── tests/
         ├── architecture.rs           # Presentation 層の直接 I/O 禁止検査
         ├── integration_git.rs        # 実 .bare + 複数 worktree 結合テスト
@@ -238,6 +246,10 @@ nod/
 * **ブラウザ起動境界（`infra/browser_opener.rs`）**:
   * 開けるのは Core の `GithubService` が検証した `https://github.com/` の URL だけ（ASCII の英数字と `-._~/?#&=%:+@!$,;`、2048 文字以下）。Infra でも先頭を確かめる。
   * Tauri の opener / shell プラグインと権限は足さない。新しいクレートも足さず、Windows `rundll32.exe url.dll,FileProtocolHandler`・macOS `/usr/bin/open`・Linux `xdg-open` をシェルを通さず起動する（`cmd /C start` は `&` 等を解釈するので使わない）。
+* **Repository Root の境界（仕様 011）**:
+  * IPC は `project_id`・許可 4 ファイル名・`RootOpenTarget` だけを受け取る。読み取りは Core の名前の完全一致判定の後、Project Files と同じ `FileTreeRoot::Project` / `resolve_in_project` を通す（新しいパス検証を作らない）。
+  * ファイラー（`infra/folder_opener.rs`）には、Core の `EditorService::open_folder` で `build_launch` と同じ検証を通した `root_dir` だけを渡す。Windows の `explorer.exe` は `/` 区切りを開けず `,` を区切りとみなすので、`\` に戻して `raw_arg` で `"` で囲む。終了コードは見ない。
+
 * **外部エディタ境界（`infra/editor_launcher.rs`）**:
   * `ExternalEditor` enum（`Code` / `Cursor` / `Zed` の 3 種のみ）からのみ実行バイナリ名を決定し、ユーザー入力文字列を直接コマンド名にしない。引数として渡すパスは `path_guard` で検証済みかつ `dunce::canonicalize` 済み（`\\?\` なし）の絶対パスに限定する。
   * **Windows `.cmd` 安全起動（CVE-2024-24576 / BatBadBut 対策）**:
@@ -253,7 +265,8 @@ nod/
     * 絶対パス（`RepoContext.root_dir`, `bare_dir`, `WorktreeInfo.path` 等）は Infra 層で `dunce::canonicalize` により Windows の `\\?\` プレフィックスを外し、区切り文字を `/` に統一し、Windows ドライブ文字（`c:/...` 等）を大文字（`C:/...`）に揃え、ルート以外の末尾 `/` を除去した文字列へ統一する。Core の `worktree_id` 計算は、この正規化済み文字列のみを入力とする。
   * **アトミック書き込み**: Windows の一時ファイルリネーム時の共有違反（`PermissionDenied` 等）に対し、短いバックオフで最大 3 回リトライする。
   * **PTY 終了・上限**: 同時セッション数上限は `MAX_PTY_SESSIONS = 16`。起動時 `cwd` は検証済み `worktree.path`（Repository Root では検証済みの `root_dir`）に固定する（起動後の対話シェル内での `cd` はシェル仕様上の範囲として許容）。セッションクローズおよび `RunEvent::Exit` では終了要求を送って猶予時間（既定 800ms、上限 1000ms、まとめて閉じるときは共有）待ち、残った子プロセスを `kill` + `wait` してゾンビプロセスを残さず、セッション専用の Tauri Channel はシェル起動前に登録し、出力と終了を配信する。終了通知は 1 セッションにつき最大 1 回とする。
-    * PTY の子プロセスの状態確認と回収をセッション登録簿のロックで直列化する。読み取りは専用スレッド、書き込みはセッションごとのロックで行うため、入出力待ちの間も子プロセスを終了できる。ウィンドウ破棄時はそのラベルの新規登録を停止してから、そのウィンドウのセッションを終了・回収する。アプリ終了時は残った全セッションを回収する。
+    * PTY の子プロセスの状態確認と回収をセッション登録簿のロックで直列化する。読み取りは専用スレッド、書き込みはセッションごとのロックで行うため、入出力待ちの間も子プロセスを終了できる。ウィンドウ破棄時はそのラベルの新規登録をイベントループ上で停止してから、そのウィンドウのセッションの終了・回収を別スレッドで行う（猶予時間の待機でほかのウィンドウを止めない）。アプリ終了時は、終了中のものを含めて残った全セッションを同期して回収する。
+    * 終了中のセッションは回収まで登録簿に残し、終了要求は 1 回だけ送る。後から来た `pty_close` やまとめて閉じる処理は、自分の猶予時間まで待って残っていれば強制終了する。Windows の `MasterPty` の破棄（`ClosePseudoConsole`）は、Windows 11 24H2 より前では接続中のプロセスが終わるまで戻らないことがあるので専用スレッドで行い、その戻りを待たずに猶予時間を数え、出力の読み取りは続ける。
 
 ### WebView の選択状態とターミナル連携
 
@@ -294,7 +307,7 @@ nod/
 * `2026-12-05`: **xterm.js と Fit Addon を配布物に同梱** — Windows ConPTY のカーソル位置問い合わせに応答し、対話 CLI の画面制御を処理する。起動前に作成した Tauri Channel で出力を受け取る。実行時の外部通信とフロントエンドのビルドは不要。
 * `2026-12-07`: **`release.ps1` を `main` 上での一発リリースに対応** — `main` 上で `pwsh ./release.ps1 patch|minor|major` を実行すると、バージョン更新・`Cargo.lock` 更新・コミット・タグ作成・`git push --atomic`（`main` とタグ）を一括で行うようにし、既存の PR 経由コマンド（`bump` / `tag`）も残した。また、既存タグがアプリバージョンより先行している場合は最新タグを基準に次バージョンを算出するようにした。
 * `2026-12-05`: **CI とリリースを GitHub Actions で回す** — `ci.yml` は PR のときだけ、Ubuntu 22.04 と Windows で `cargo fmt --all --check`（Ubuntu のみ）・clippy・test を回す。`release.yml` は `v*` タグの push で、タグとアプリのバージョンが一致するかを確かめてから GitHub Release を下書きで作り、Windows（`build-windows.ps1` をそのまま使う）・macOS（arm64 / x64 の dmg）・Linux（AppImage / deb）のビルドを添付する。公開は下書きを見てから手で行う。バージョンを上げるのとタグを打つのは `release.ps1`（`bump patch|minor|major` はブランチで 2 つのファイルと `Cargo.lock` を上げてコミット、`tag` は最新の main で `v<version>` を作って push）で行い、main は PR でしか変えられないので 2 段に分ける。Tauri CLI は Node.js を使わず、バージョンを固定した公式バイナリを SHA-256 で確かめて使う。Rust のツールチェーンはバージョンを固定し、新しい clippy の lint で CI が急に落ちないようにする。main はルールセットで削除・force push を禁止し、PR と CI の成功を必須にする（管理者は飛ばせる）。
-* `2026-12-09`: **Repository Root を Worktrees 一覧の選択肢にし、PTY をグレースフルに閉じる**（仕様 011）— worktree を cwd にすると `reifu` の検証フックや走査で AI エージェントとの設計相談が重くなるため、`root_dir` を選べるようにし、選択中は差分・コミット・worktree のツリーを取らない軽量モードにした。読めるのは `root_dir` 直下の `STATUS.md` / `HANDOFF.md` / `BASE.md` / `AGENTS.md` の完全一致だけで、IPC は `project_id` とファイル名だけを受け取る（WebView から任意パスを受け取らない方針を維持）。新しい Core の機能 `features/root` は `repo` に依存しない。PTY は即 `kill` せず終了要求 → 猶予時間 → 強制終了とし、AI エージェントのセッション履歴の破損を防ぐ。Windows ではシェルに `exit` を書き込まず `ClosePseudoConsole` を使う（AI CLI の入力欄に文字が入るため）。
+* `2026-12-09`: **Repository Root を Worktrees 一覧の選択肢にし、PTY をグレースフルに閉じる**（仕様 011）— worktree を cwd にすると `reifu` の検証フックや走査で AI エージェントとの設計相談が重くなるため、`root_dir` を選べるようにし、選択中は差分・コミット・worktree のツリーを取らない軽量モードにした。読めるのは `root_dir` 直下の `STATUS.md` / `HANDOFF.md` / `BASE.md` / `AGENTS.md` の完全一致だけで、IPC は `project_id` とファイル名だけを受け取る（WebView から任意パスを受け取らない方針を維持）。新しい Core の機能 `features/root` は `repo` に依存せず（`root` → `diff` / `editor` の一方向）、一覧と読み取りは Project Files の `FileTreeRoot::Project` を使い回して、境界の検証（リンク・綴りの別名・`root_dir` の変化）を 2 か所に持たない。PTY は即 `kill` せず終了要求 → 猶予時間 → 強制終了とし、AI エージェントのセッション履歴の破損を防ぐ。Windows ではシェルに `exit` を書き込まず `ClosePseudoConsole` を使う（AI CLI の入力欄に文字が入るため）。
 * `2026-12-05`: **Project Files は `root_dir` 内の worktree 外のファイルを読み、worktree の中は worktree の IPC に任せる** — `.bare` 構成の一番上（全 worktree と親フォルダの `AGENTS.md` など）を見渡せるようにしつつ、worktree の中のファイルの扱い（`path_guard` の基点・Annotate・`.gitignore` の判定・外部エディタ）を二重にしないため。`list_project_tree` / `read_project_file` は worktree の中のパスを `InvalidInput` で断り、UI は worktree のフォルダを開いたら `list_worktree_tree` / `read_worktree_file` に切り替える。合わせて、選択中の worktree の中身を表示するパネルを「All Files」から「Worktree Files」（設定名 `project_files` → `worktree_files`）に改めた。
 * `2026-12-05`: **設定を `settings.jsonc` にし、データを本体と分ける** — 設定にコメントを書けるようにするため JSONC にし、Settings 画面の保存でコメントが消えないよう `jsonc-parser` の CST で変わった値だけを書き換える。WebView の `localStorage` にあったショートカットも `settings.jsonc` に集める。Windows のインストーラー版（NSIS・ユーザー単位）は本体を `%LOCALAPPDATA%\nod` に入れるため、データを `%APPDATA%\nod` に移し、VS Code・Cursor・Zed と同じく本体とデータを分けてアンインストールでもデータを残す。古い場所からは起動時に移し、本体のファイルには触れない。
 * `2026-12-05`: **選んだ行は「パス:行」だけをターミナルへ貼り付ける** — エージェントはファイルを自分で読めるので場所だけで足り、`パス:行` はどのエージェントにも通じ、xterm.js の `term.paste` がブラケットペーストを扱うので、エージェントごとの対応が要らないため。新しい IPC は足さず、既存のターミナル入力（`pty_write`）を通す。Enter は送らず、制御文字を含むパス（改行入りのファイル名など）は送らない。送り先のタブの worktree が表示中と違えば絶対パスにして知らせるだけで止めない（1 つのセッションで複数のプロジェクトを扱うのは普通の使い方のため）。

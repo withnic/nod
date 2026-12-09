@@ -19,9 +19,9 @@
 
 ## 今回の実装タスク
 
-1. **IPC を足す**（仕様 §3.3、すべて `spawn_blocking`、呼んだウィンドウのプロジェクトだけ）: `get_root_workspace_summary(project_id)`・`read_root_markdown_file(project_id, file_name)`・`open_repository_root(project_id, target)`。
+1. **IPC を足す**（仕様 §3.3、すべて `spawn_blocking`、呼んだウィンドウのプロジェクトだけ）: 新しいファイル `src-tauri/src/commands/root_cmds.rs` に `get_root_workspace_summary(project_id)`・`read_root_markdown_file(project_id, file_name)`・`open_repository_root(project_id, target: RootOpenTarget)` を置き、`commands/mod.rs` に登録する。
 2. **`pty_spawn` を `(target_kind, target_id, cols, rows)` に変える**。`ui/app.js` の今の呼び出し（`openTab` / `startTab`）も `targetKind: "worktree", targetId: worktreeId` に直し、今の動きを変えない（Repository Root の UI は Phase 20）。
-3. `lib.rs` の `generate_handler!` と `architecture.rs` の期待値（登録コマンドの一覧・数）を更新する。新しい 3 つの IPC の `invoke` 名は Phase 20 で UI から呼ぶので、`ui/app.js` の `invoke` 名の検査が「登録済みのコマンドだけを呼ぶ」形ならこのフェーズでは通る。「全コマンドを UI が呼ぶ」形なら、検査を緩めずに Phase 20 で呼ぶまでの間の扱いを既存のやり方に合わせる。
+3. `lib.rs` の `generate_handler!` と `architecture.rs` の `all_ipc_commands_are_registered` の期待値に `root_cmds::*` の 3 つを足す（26 → 29 個）。`frontend_invokes_only_registered_commands` は「UI が呼ぶ名前がすべて登録済みであること」だけを見るので、UI から新しい IPC を呼ぶ前のこのフェーズでも変えずに通る。
 
 ## テスト要件
 
