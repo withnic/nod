@@ -2264,6 +2264,7 @@ dependencies = [
  "dunce",
  "ignore",
  "jsonc-parser",
+ "libc",
  "nod-core",
  "portable-pty",
  "rfd",

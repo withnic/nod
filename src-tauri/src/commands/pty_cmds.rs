@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use nod_core::features::terminal::model::TerminalTargetKind;
+use nod_core::features::terminal::service::clamp_close_timeout;
 use nod_core::AppError;
 use serde::Serialize;
 use tauri::{ipc::Channel, State};
@@ -90,7 +91,15 @@ pub(crate) async fn pty_close(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_id: String,
+    timeout_ms: Option<u64>,
 ) -> Result<(), AppError> {
     let label = window.label().to_owned();
-    call_pty(state, move |state| state.pty().close(&label, &session_id)).await
+    let timeout_ms = clamp_close_timeout(timeout_ms);
+    call_pty(state, move |state| {
+        state
+            .pty()
+            .close(&label, &session_id, timeout_ms)
+            .map(|_| ())
+    })
+    .await
 }

@@ -286,7 +286,13 @@ pub fn run(
                         if !state.exiting.load(Ordering::Acquire) {
                             log_window_error(state.service().close_window(&label));
                         }
-                        log_window_error(state.pty().close_window(&label));
+                        // Stop new sessions now; the grace period runs off the
+                        // event loop so other windows keep painting.
+                        state.pty().mark_window_closed(&label);
+                        let state = Arc::clone(state.inner());
+                        std::thread::spawn(move || {
+                            log_window_error(state.pty().close_window(&label).map(|_| ()));
+                        });
                     }
                     _ => {}
                 }

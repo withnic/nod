@@ -299,7 +299,7 @@ fn assert_pty_workflow(cwd: &Path) {
         manager.write("main", &id, b"x"),
         Err(AppError::NotFound(_))
     ));
-    manager.close("main", &id).unwrap();
+    manager.close("main", &id, 0).unwrap();
 }
 
 #[test]

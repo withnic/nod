@@ -14,6 +14,12 @@ pub enum TerminalTargetKind {
 /// Maximum number of concurrent PTY sessions.
 pub const MAX_PTY_SESSIONS: usize = 16;
 
+/// Default grace period (ms) between the close request and a forced kill.
+pub const DEFAULT_GRACEFUL_CLOSE_MS: u64 = 800;
+
+/// Largest accepted grace period (ms).
+pub const MAX_GRACEFUL_CLOSE_MS: u64 = 1000;
+
 /// Smallest accepted `cols` / `rows`.
 pub const MIN_PTY_DIMENSION: u16 = 1;
 
