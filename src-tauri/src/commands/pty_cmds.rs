@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use nod_core::features::terminal::model::TerminalTargetKind;
 use nod_core::AppError;
 use serde::Serialize;
 use tauri::{ipc::Channel, State};
@@ -34,7 +35,10 @@ pub(crate) async fn pty_spawn(
 ) -> Result<String, AppError> {
     let label = window.label().to_owned();
     call_pty(state, move |state| {
-        let cwd = state.service().terminal_cwd(&label, &worktree_id)?;
+        let cwd =
+            state
+                .service()
+                .terminal_cwd(&label, TerminalTargetKind::Worktree, &worktree_id)?;
         let output = events.clone();
         state.pty().spawn(
             &label,

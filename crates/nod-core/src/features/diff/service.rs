@@ -350,6 +350,17 @@ impl DiffService {
         self.read_tree_file("", FileTreeRoot::Project(root_dir), path)
     }
 
+    /// Reads a file directly below `root_dir` without the worktree ancestor
+    /// check of [`Self::read_project_file`]. The caller (`root`) validates
+    /// `name` against its allow list; `worktree_id` is empty.
+    pub fn read_root_file(
+        &self,
+        root_dir: &str,
+        name: &str,
+    ) -> Result<FileContentResponse, AppError> {
+        self.read_tree_file("", FileTreeRoot::Project(root_dir), name)
+    }
+
     fn list_tree(&self, root: FileTreeRoot<'_>, dir: &str) -> Result<Vec<TreeEntry>, AppError> {
         let mut entries = self.fs.list_dir(root, dir)?;
         entries.retain(|entry| !is_reserved_component(&entry.name));

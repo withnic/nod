@@ -249,6 +249,9 @@ nod/
 * **Repository Root の境界（仕様 011）**:
   * IPC は `project_id`・許可 4 ファイル名・`RootOpenTarget` だけを受け取る。読み取りは Core の名前の完全一致判定の後、Project Files と同じ `FileTreeRoot::Project` / `resolve_in_project` を通す（新しいパス検証を作らない）。
   * ファイラー（`infra/folder_opener.rs`）には、Core の `EditorService::open_folder` で `build_launch` と同じ検証を通した `root_dir` だけを渡す。Windows の `explorer.exe` は `/` 区切りを開けず `,` を区切りとみなすので、`\` に戻して `raw_arg` で `"` で囲む。終了コードは見ない。
+  * `NodService` はエディタ・ファイラーに、正規化済みの `root_dir` を `resolve_in_worktree(root_dir, "")` で解決した正規のパス（既存のフォルダ、OS の区切り）を渡す。`editor_launcher` は「`dunce::canonicalize` の結果と同じ綴り」を求めるため、`/` 区切りの正規化済み文字列のままでは Windows で拒否される。
+  * `EditorService` は `EditorPort` と `FolderOpenerPort` の両方を持つ（`EditorService::new(editor, folder)`）。`NodService` は `FolderOpener` を内部で組み立てる（`GhRunner` / `BrowserOpener` と同じ扱い）。
+  * `is_bare_parent` は `RepoService::is_bare()`（`git worktree list` の 1 回だけ。`dirty_count` / `viewed_count` は集計しない）から渡す。
 
 * **外部エディタ境界（`infra/editor_launcher.rs`）**:
   * `ExternalEditor` enum（`Code` / `Cursor` / `Zed` の 3 種のみ）からのみ実行バイナリ名を決定し、ユーザー入力文字列を直接コマンド名にしない。引数として渡すパスは `path_guard` で検証済みかつ `dunce::canonicalize` 済み（`\\?\` なし）の絶対パスに限定する。

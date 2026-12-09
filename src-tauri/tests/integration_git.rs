@@ -7,7 +7,9 @@ use std::sync::Arc;
 use nod_core::features::diff::model::{
     DiffFileSummary, DiffScopeType, FileStatus, MAX_FILE_TEXT_BYTES, WORKTREE_TARGET_REF,
 };
+use nod_core::features::root::model::RootOpenTarget;
 use nod_core::features::search::model::{SearchMode, SearchQuery};
+use nod_core::features::terminal::model::TerminalTargetKind;
 use nod_core::shared::hash::sha256_hex;
 use nod_core::AppError;
 use nod_lib::app::NodService;
@@ -239,6 +241,170 @@ fn discovers_bare_worktrees_and_refreshes_context() {
         .get_repo_context("main")
         .unwrap();
     assert_eq!(linked, current);
+}
+
+/// Creates a file symlink; `false` where the platform refuses it
+/// (Windows without Developer Mode or privileges).
+fn try_symlink_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+}
+
+fn first_project_id(service: &NodService) -> String {
+    let context = service.get_workspace_context("main").unwrap();
+    context.projects[0].id.clone()
+}
+
+#[test]
+fn repository_root_summarises_and_reads_allow_listed_markdown_in_bare_layout() {
+    let fixture = GitFixture::new();
+    let bare = fixture.init(true);
+    let tree = fixture.git(
+        &bare,
+        &[
+            "hash-object",
+            "-w",
+            "-t",
+            "tree",
+            "--",
+            fixture.path().join("gitconfig").to_str().unwrap(),
+        ],
+    );
+    let commit = fixture.git(&bare, &["commit-tree", &tree, "-m", "Initial"]);
+    fixture.git(&bare, &["update-ref", "refs/heads/main", &commit]);
+    fixture.git(&bare, &["worktree", "add", "../main", "main"]);
+    let root = fixture.path();
+    fs::write(root.join(".git"), "gitdir: ./.bare\n").unwrap();
+    fs::write(root.join("STATUS.md"), "# Status\n").unwrap();
+    fs::create_dir(root.join("HANDOFF.md")).unwrap();
+    fs::write(root.join("BASE.md"), b"\0\x01binary").unwrap();
+    let large = vec![b'a'; MAX_FILE_TEXT_BYTES + 10];
+    fs::write(root.join("AGENTS.md"), large).unwrap();
+    fs::write(root.join("README.md"), "not allowed\n").unwrap();
+    fs::write(
+        root.join(".reifu.jsonc"),
+        "// reifu\n{\n  \"mode\": \"root\",\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("main").join("STATUS.md"), "worktree\n").unwrap();
+
+    let service = start(&fixture, root);
+    let id = first_project_id(&service);
+    let summary = service.root_workspace_summary("main", &id).unwrap();
+    assert_eq!(summary.root_dir, normalize_path(root).unwrap());
+    assert!(summary.is_bare_parent);
+    assert!(summary.has_reifu_root);
+    assert!(summary.has_status_md);
+    assert!(!summary.has_handoff_md);
+    let listed = ["STATUS.md", "BASE.md", "AGENTS.md"];
+    assert_eq!(summary.markdown_files, listed);
+
+    let read = |name| service.read_root_markdown("main", &id, name);
+    let status = read("STATUS.md").unwrap();
+    assert_eq!(status.content, "# Status\n");
+    assert_eq!(status.worktree_id, "");
+    assert_eq!(status.path, "STATUS.md");
+    let agents = read("AGENTS.md").unwrap();
+    assert!(agents.truncated);
+    assert_eq!(agents.content.len(), MAX_FILE_TEXT_BYTES);
+    assert_eq!(agents.size_bytes, (MAX_FILE_TEXT_BYTES + 10) as u64);
+    let base = read("BASE.md").unwrap();
+    assert!(base.is_binary && base.content.is_empty());
+    assert!(matches!(read("HANDOFF.md"), Err(AppError::InvalidInput(_))));
+    for bad in [
+        "status.md",
+        "../STATUS.md",
+        "main/STATUS.md",
+        "README.md",
+        "",
+    ] {
+        assert!(
+            matches!(read(bad), Err(AppError::InvalidInput(_))),
+            "{bad:?}"
+        );
+    }
+
+    assert_eq!(
+        service
+            .terminal_cwd("main", TerminalTargetKind::RepositoryRoot, &id)
+            .unwrap(),
+        dunce::canonicalize(root).unwrap()
+    );
+    let unknown = "0000000000000000";
+    assert!(matches!(
+        service.terminal_cwd("main", TerminalTargetKind::RepositoryRoot, unknown),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.root_workspace_summary("main", "0000000000000000"),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.read_root_markdown("main", "0000000000000000", "STATUS.md"),
+        Err(AppError::NotFound(_))
+    ));
+    for target in [
+        RootOpenTarget::FileManager,
+        RootOpenTarget::Editor(nod_core::features::editor::model::ExternalEditor::Code),
+    ] {
+        assert!(matches!(
+            service.open_repository_root("main", "0000000000000000", target),
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    // A STATUS.md link pointing outside root_dir is neither listed nor read.
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.md");
+    fs::write(&secret, "secret\n").unwrap();
+    fs::remove_file(root.join("STATUS.md")).unwrap();
+    if try_symlink_file(&secret, &root.join("STATUS.md")) {
+        let summary = service.root_workspace_summary("main", &id).unwrap();
+        assert_eq!(summary.markdown_files, ["BASE.md", "AGENTS.md"]);
+        assert!(!summary.has_status_md);
+        assert!(matches!(
+            service.read_root_markdown("main", &id, "STATUS.md"),
+            Err(AppError::PathOutOfBounds(_))
+        ));
+    }
+}
+
+#[test]
+fn repository_root_of_a_regular_repository_is_its_worktree() {
+    let fixture = GitFixture::new();
+    let repo = fixture.init(false);
+    fs::write(repo.join("AGENTS.md"), "# Agents\n").unwrap();
+    fs::write(repo.join(".reifu.jsonc"), "{\"mode\": 1}").unwrap();
+
+    let service = start(&fixture, &repo);
+    let id = first_project_id(&service);
+    let summary = service.root_workspace_summary("main", &id).unwrap();
+    assert!(!summary.is_bare_parent);
+    assert!(!summary.has_reifu_root);
+    assert_eq!(summary.markdown_files, ["AGENTS.md"]);
+    assert_eq!(
+        service
+            .read_root_markdown("main", &id, "AGENTS.md")
+            .unwrap()
+            .content,
+        "# Agents\n"
+    );
+    let context = service.get_repo_context("main").unwrap();
+    let worktree = &context.worktrees[0];
+    assert_eq!(
+        service
+            .terminal_cwd("main", TerminalTargetKind::RepositoryRoot, &id)
+            .unwrap(),
+        service
+            .terminal_cwd("main", TerminalTargetKind::Worktree, &worktree.id)
+            .unwrap()
+    );
 }
 
 #[test]
@@ -572,7 +738,9 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
         let is_other = wt.branch == "other";
         let cwd = if is_other { &other } else { &repo };
         assert_eq!(
-            service.terminal_cwd("main", &wt.id).unwrap(),
+            service
+                .terminal_cwd("main", TerminalTargetKind::Worktree, &wt.id)
+                .unwrap(),
             dunce::canonicalize(cwd).unwrap()
         );
         let results = service
@@ -621,7 +789,7 @@ fn app_state_pins_launch_repo_and_resolves_worktree_for_terminal_and_review() {
         }
     }
     assert!(matches!(
-        service.terminal_cwd("main", "../other"),
+        service.terminal_cwd("main", TerminalTargetKind::Worktree, "../other"),
         Err(AppError::NotFound(_))
     ));
 }
@@ -951,9 +1119,35 @@ fn window_labels_scope_projects_search_worktrees_and_pull_requests() {
             Err(AppError::NotFound(_))
         ));
         assert!(matches!(
-            service.terminal_cwd(label, &hidden.repo.worktrees[0].id),
+            service.terminal_cwd(
+                label,
+                TerminalTargetKind::Worktree,
+                &hidden.repo.worktrees[0].id,
+            ),
             Err(AppError::NotFound(_))
         ));
+        assert!(matches!(
+            service.terminal_cwd(label, TerminalTargetKind::RepositoryRoot, &hidden.id),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.root_workspace_summary(label, &hidden.id),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.read_root_markdown(label, &hidden.id, "AGENTS.md"),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            service.open_repository_root(label, &hidden.id, RootOpenTarget::FileManager),
+            Err(AppError::NotFound(_))
+        ));
+        assert_eq!(
+            service
+                .terminal_cwd(label, TerminalTargetKind::RepositoryRoot, &visible.id)
+                .unwrap(),
+            dunce::canonicalize(&visible.repo.root_dir).unwrap()
+        );
         assert!(matches!(
             service.list_pull_requests(label, &hidden.id),
             Err(AppError::NotFound(_))

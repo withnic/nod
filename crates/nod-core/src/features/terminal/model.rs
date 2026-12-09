@@ -1,5 +1,16 @@
 //! Terminal domain model.
 
+use serde::{Deserialize, Serialize};
+
+/// What a new PTY session's cwd is resolved from: a `worktree_id` or a
+/// `project_id` (its Repository Root).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTargetKind {
+    Worktree,
+    RepositoryRoot,
+}
+
 /// Maximum number of concurrent PTY sessions.
 pub const MAX_PTY_SESSIONS: usize = 16;
 
