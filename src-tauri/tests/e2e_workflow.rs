@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use nod_core::features::diff::model::{DiffScopeType, FileStatus, WORKTREE_TARGET_REF};
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort};
+use nod_core::features::root::model::RootOpenTarget;
 use nod_core::features::search::model::{SearchMode, SearchQuery};
 use nod_core::features::terminal::model::TerminalTargetKind;
 use nod_core::AppError;
@@ -207,11 +208,53 @@ fn reviews_changes_across_bare_worktrees() {
     }
     let expected_path = dunce::canonicalize(review.join(path)).unwrap();
     assert!(expected_path.is_absolute());
-    let calls = editor.launches.lock().unwrap();
-    assert_eq!(calls.len(), editors.len());
-    for ((actual_editor, actual_path), expected_editor) in calls.iter().zip(editors) {
-        assert_eq!(*actual_editor, expected_editor);
-        assert_eq!(Path::new(actual_path), expected_path);
+    {
+        let mut calls = editor.launches.lock().unwrap();
+        assert_eq!(calls.len(), editors.len());
+        for ((actual_editor, actual_path), expected_editor) in calls.iter().zip(editors) {
+            assert_eq!(*actual_editor, expected_editor);
+            assert_eq!(Path::new(actual_path), expected_path);
+        }
+        calls.clear();
+    }
+
+    for choice in editors {
+        service
+            .open_in_external_editor("main", id, None, choice)
+            .unwrap();
+    }
+    let expected_worktree_dir = dunce::canonicalize(&review).unwrap();
+    {
+        let mut calls = editor.launches.lock().unwrap();
+        assert_eq!(calls.len(), editors.len());
+        for ((actual_editor, actual_path), expected_editor) in calls.iter().zip(editors) {
+            assert_eq!(*actual_editor, expected_editor);
+            assert_eq!(
+                actual_path.as_str(),
+                expected_worktree_dir.to_str().unwrap()
+            );
+        }
+        calls.clear();
+    }
+
+    let project_id = service
+        .get_workspace_context("main")
+        .unwrap()
+        .active_project_id
+        .unwrap();
+    for choice in editors {
+        service
+            .open_repository_root("main", &project_id, RootOpenTarget::Editor(choice))
+            .unwrap();
+    }
+    let expected_root_dir = dunce::canonicalize(fixture.path()).unwrap();
+    {
+        let calls = editor.launches.lock().unwrap();
+        assert_eq!(calls.len(), editors.len());
+        for ((actual_editor, actual_path), expected_editor) in calls.iter().zip(editors) {
+            assert_eq!(*actual_editor, expected_editor);
+            assert_eq!(actual_path.as_str(), expected_root_dir.to_str().unwrap());
+        }
     }
 
     let cwd = service

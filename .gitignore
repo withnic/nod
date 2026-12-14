@@ -19,3 +19,6 @@ BLOCKED_REPORT.md
 # Rust build output
 /target/
 /src-tauri/gen/
+# Preset-specific ignores (rust-cli)
+target/
+*.pdb

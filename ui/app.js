@@ -77,6 +77,7 @@ function status(message, isError = false, node = $("status")) {
 }
 
 function renderWorktrees() {
+  updateOpenDirButton();
   if (state.cleanup) return;
   $("toggle-cleanup").disabled = !state.projects.length || changingProjects;
   const list = $("worktrees");
@@ -2242,6 +2243,7 @@ function renderViewer(keepScroll = false) {
   $("viewer-path").textContent = readOnly ? `${readOnly} (read-only) · ${selection.path}` : selection?.path ?? "Review";
   $("viewer-path").title = selection?.path ?? "";
   $("open-editor").disabled = !selection?.args.worktreeId || !result;
+  updateOpenDirButton();
   $("diff-modes").hidden = !isDiff;
   $("split").setAttribute("aria-pressed", String(split));
   $("unified").setAttribute("aria-pressed", String(!split));
@@ -2330,6 +2332,32 @@ function renderViewer(keepScroll = false) {
   if (!keepScroll) matchLine?.scrollIntoView({ block: "center", inline: "nearest" });
 }
 
+function updateOpenDirButton() {
+  const control = $("open-dir-editor");
+  if (state.root) {
+    const project = state.projects.find(item => item.id === state.root.projectId);
+    const path = project?.repo.root_dir ?? "";
+    control.disabled = !project;
+    labelControl(
+      control,
+      "Open Repository Root in editor",
+      path ? `Open Repository Root in editor (${path})` : "Open Repository Root in editor",
+    );
+    return;
+  }
+  if (state.worktree) {
+    control.disabled = false;
+    labelControl(
+      control,
+      "Open worktree directory in editor",
+      `Open worktree directory in editor (${state.worktree.path})`,
+    );
+    return;
+  }
+  control.disabled = true;
+  labelControl(control, "Open selected directory in editor");
+}
+
 async function openEditor() {
   const { selection } = state;
   const worktreeId = selection?.args.worktreeId;
@@ -2339,6 +2367,26 @@ async function openEditor() {
       worktreeId,
       path: selection.path,
       editor: $("editor").value,
+    });
+    status("");
+  } catch (error) {
+    status(errorMessage(error), true);
+  }
+}
+
+async function openDirInEditor() {
+  const editor = $("editor").value;
+  if (state.root) {
+    await openRepositoryRoot({ editor });
+    return;
+  }
+  const worktreeId = state.worktree?.id;
+  if (!worktreeId) return;
+  try {
+    await invoke("open_in_external_editor", {
+      worktreeId,
+      path: null,
+      editor,
     });
     status("");
   } catch (error) {
@@ -3520,6 +3568,7 @@ function setup() {
     });
   }
   $("open-editor").addEventListener("click", openEditor);
+  $("open-dir-editor").addEventListener("click", openDirInEditor);
   $("file-list").addEventListener("keydown", handleFileListKey);
   $("worktree-file-list").addEventListener("keydown", handleFileListKey);
   $("project-tree-list").addEventListener("keydown", handleFileListKey);
