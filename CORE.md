@@ -58,11 +58,35 @@
 
 ## Development commands
 
-初回は `prompts/phase0.md` を使って設計書を整えた上で、以下の標準コマンドを使用する。
+初回は `prompts/phase0.md` を使って設計書と前提ファイル（`Cargo.toml`）を整えた上で、以下の標準コマンドを使用する。
 
-- Setup — `reifu sync --create`
-- Status — `reifu status`
-- Link check — `reifu link --check`
-- Verify — `reifu status --quiet`
-- Sync — `reifu sync`
+- Setup — `cargo fetch`
+- Run — `cargo run`
+- Format — `cargo fmt`
+- Lint — `cargo clippy --all-targets -- -D warnings`
+- Test — `cargo test`
+- Build — `cargo build --release`
+
+### テストの大きさ
+
+テストは触れるもので 3 つの大きさに分ける（言語によらない）。
+
+* **Small**: 1 プロセスの中で完結し、メモリか一時ディレクトリだけを使う。子プロセス（Git を含む）・ネットワーク・実際の時間を使わない。
+* **Medium**: ローカルの別プロセス・実際のファイルシステムのツール・一時ディレクトリの Git リポジトリ・ローカルのサーバーやエミュレータを使う。外部のネットワークや費用のかかるサービスは使わない。
+* **Large**: 実際の外部ツール・ネットワーク・実機・費用のかかるサービスを使う。
+
+`reifu hook verify` は `workflow.verify_steps` のあとに、フェーズの大きさ（フェーズファイルの `* **テスト**:`。`reifu run` が環境変数 `REIFU_TEST_SIZE` で渡す）に合わせて `.reifu.jsonc` の `workflow.test_sizes` のコマンドを回す。各大きさのコマンドは、その大きさ以下のテストを全部回すものとして書く。全体のテスト（`medium` まで）はフェーズ計画の最後のフェーズで回る。Large は reifu が自動で回さず、人が `reifu hook verify --size large` で回す。`workflow.test_sizes` に書いたテストのコマンドは `workflow.verify_steps` に重ねて書かない（二重に回るため）。今の `workflow.test_sizes`（内蔵プリセットの値は例）:
+
+- small — `cargo test -- --skip medium_`
+- medium — `cargo test`
+- large — `cargo test -- --include-ignored`
+
+ゲート（reifu がコミットの前にサンドボックスの外で回す。`reifu gate approve` の承認の対象）は、`workflow.gate_steps` のあとに `workflow.gate_test_sizes` のうちフェーズの大きさ以下で最も大きいもののコマンドを回す:
+
+- small — `cargo test -- --skip medium_`
+- medium — `cargo test`
+
+* **分け方**: Medium のテストは名前（関数かモジュール）を `medium_` で始める。Large のテストには `#[ignore = "large"]` を付ける。
+* **ビルドの重い結合テスト**: `cargo test -- --skip medium_` はすべてのテストのバイナリをビルドしてから実行を飛ばすだけなので、ビルドの重さは減らない。ビルドの重い結合テスト（`tests/`）は Cargo の feature（例 `medium`。`Cargo.toml` の `[features]` に `medium = []`）の後ろに置き（ファイルの先頭に `#![cfg(feature = "medium")]`）、そのプロジェクトの `workflow.test_sizes.medium` を `cargo test --features medium`（`large` は `cargo test --features medium -- --include-ignored`）にする。
+* **置き場所**: 新しく書くテストは、触れるものに合わせて上の分け方で置く。迷ったら大きい方にする（Small に入れて Small のコマンドが重くなるより、Medium に入れて Small から外す方が害がない）。
 
