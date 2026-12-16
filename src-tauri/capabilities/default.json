@@ -5,6 +5,7 @@
   "windows": ["main", "win-*"],
   "permissions": [
     "core:window:default",
+    "core:app:allow-version",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

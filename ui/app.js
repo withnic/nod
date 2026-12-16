@@ -5,6 +5,8 @@ const invoke = window.__TAURI__?.core.invoke;
 const defaultSendTemplate = "{path}:{lines}{at} ";
 const CI_POLL_MAX_DURATION_MS = 3_600_000;
 const DEFAULT_CI_POLL_MINUTES = 3;
+const ALL_DIFFS_CONCURRENCY = 4;
+const SPLIT_PREVIEW_LIMIT_BYTES = 1024 * 1024;
 const state = {
   projects: [],
   project: null,
@@ -1241,6 +1243,8 @@ async function loadFiles() {
       : !state.worktree ? "No worktrees."
       : state.commits ? "No commits available." : "Loading commits…";
     note(list, message);
+    updateAllDiffsButton();
+    if (state.allDiffs) openAllDiffs();
     return;
   }
   note(list, "Loading files…");
@@ -1249,10 +1253,16 @@ async function loadFiles() {
     if (request !== state.listRequest) return;
     state.changes = files;
     renderChanges(args);
+    if (state.allDiffs) openAllDiffs();
   } catch (error) {
     if (request !== state.listRequest) return;
     const message = errorMessage(error);
     note(list, message);
+    updateAllDiffsButton();
+    if (state.allDiffs) {
+      openAllDiffs();
+      note($("viewer-content"), message);
+    }
     const pr = state.pullRequestRange;
     if (state.githubEnabled && pr?.worktreeId === args.worktreeId && args.scope === "range"
         && pr.baseRef === args.baseRef && pr.targetRef === args.targetRef) {
@@ -1403,6 +1413,7 @@ function renderChanges(args) {
   if (!files.length) {
     note(list, "No changed files in this scope.");
     updateViewedControls();
+    updateAllDiffsButton();
     return;
   }
   const fragment = document.createDocumentFragment();
@@ -1423,6 +1434,7 @@ function renderChanges(args) {
   }
   list.replaceChildren(fragment);
   updateViewedControls();
+  updateAllDiffsButton();
   updateFileSelection();
   focusedFile?.focus({ preventScroll: true });
 }
@@ -1488,7 +1500,10 @@ async function persistViewed(args, changes, viewed, direction) {
 }
 
 function fileButton(kind, path, label, className, source = null) {
-  const item = button(label, () => openFile(kind, path, null, true, source), className);
+  const item = button(label, () => {
+    if (state.allDiffs && kind === "diff") scrollToDiff(path);
+    else void openFile(kind, path, null, true, source);
+  }, className);
   item.dataset.path = path;
   item.dataset.kind = kind;
   item.title = path;
@@ -1498,6 +1513,10 @@ function fileButton(kind, path, label, className, source = null) {
 function updateFileSelection() {
   for (const item of document.querySelectorAll(".file-list button[data-path]")) {
     const selection = state.selection;
+    if (selection?.kind === "diff-all") {
+      item.setAttribute("aria-current", String(item.dataset.kind === "diff" && item.dataset.path === state.allDiffs?.current));
+      continue;
+    }
     const current = item.dataset.kind === selection?.kind && item.dataset.path === selection.path
       && (!item.dataset.worktreeId || item.dataset.worktreeId === selection.args.worktreeId)
       && (!item.dataset.projectId || item.dataset.projectId === selection.args.projectId);
@@ -1670,6 +1689,10 @@ async function openFile(kind, path, search = null, record = true, source = null)
   const args = kind === "diff" ? diffArgs() : source ?? { worktreeId: state.worktree?.id };
   const location = { kind, path, search, args, source };
   if (!args || !locationAvailable(location)) return;
+  if (state.allDiffs) {
+    state.allDiffs = null;
+    updateAllDiffsButton();
+  }
   const worktree = projectForWorktree(args.worktreeId)?.repo.worktrees.find(tree => tree.id === args.worktreeId);
   const request = ++state.viewRequest;
   const listRequest = state.listRequest;
@@ -2242,13 +2265,24 @@ function renderViewer(keepScroll = false) {
   const readOnly = readOnlyLabels[selection?.kind];
   $("viewer-path").textContent = readOnly ? `${readOnly} (read-only) · ${selection.path}` : selection?.path ?? "Review";
   $("viewer-path").title = selection?.path ?? "";
-  $("open-editor").disabled = !selection?.args.worktreeId || !result;
-  updateOpenDirButton();
+  updateEditorButtons();
   $("diff-modes").hidden = !isDiff;
   $("split").setAttribute("aria-pressed", String(split));
   $("unified").setAttribute("aria-pressed", String(!split));
   const warning = $("warning");
   warning.hidden = true;
+  const allDiffs = selection?.kind === "diff-all";
+  $("collapse-all-diffs").hidden = !allDiffs;
+  $("expand-all-diffs").hidden = !allDiffs;
+  if (allDiffs) {
+    const splitAll = state.diffMode === "split";
+    $("diff-modes").hidden = false;
+    $("split").setAttribute("aria-pressed", String(splitAll));
+    $("unified").setAttribute("aria-pressed", String(!splitAll));
+    $("viewer-path").textContent = `All changes · ${state.changes.length} files`;
+    renderAllDiffs(content, keepScroll);
+    return;
+  }
   if (!result) {
     note(content, selection ? "Loading preview…" : "Select a file to review.");
     return;
@@ -2271,16 +2305,7 @@ function renderViewer(keepScroll = false) {
     return;
   }
 
-  let patch = result.unified_diff;
-  let splitTruncated = false;
-  if (split) {
-    const bytes = new TextEncoder().encode(patch);
-    const limit = 1024 * 1024;
-    if (bytes.length > limit) {
-      patch = new TextDecoder().decode(bytes.subarray(0, limit), { stream: true });
-      splitTruncated = true;
-    }
-  }
+  const { patch, splitTruncated } = previewPatch(result.unified_diff, split);
   if (result.truncated || splitTruncated) {
     warning.textContent = isDiff
       ? "Preview truncated · 2 MB unified diff limit, 1 MB split preview limit."
@@ -2332,8 +2357,152 @@ function renderViewer(keepScroll = false) {
   if (!keepScroll) matchLine?.scrollIntoView({ block: "center", inline: "nearest" });
 }
 
+function previewPatch(patch, split) {
+  if (!split) return { patch, splitTruncated: false };
+  const bytes = new TextEncoder().encode(patch);
+  if (bytes.length <= SPLIT_PREVIEW_LIMIT_BYTES) return { patch, splitTruncated: false };
+  const head = new TextDecoder().decode(bytes.subarray(0, SPLIT_PREVIEW_LIMIT_BYTES), { stream: true });
+  return { patch: head, splitTruncated: true };
+}
+
+function updateAllDiffsButton() {
+  const control = $("view-all-diffs");
+  control.setAttribute("aria-pressed", String(Boolean(state.allDiffs)));
+  control.disabled = !state.allDiffs && !state.changes.length;
+}
+
+function toggleAllDiffs() {
+  if (!state.allDiffs) {
+    openAllDiffs();
+    return;
+  }
+  state.allDiffs = null;
+  updateAllDiffsButton();
+  clearViewer();
+}
+
+// Shows every file of state.changes in the viewer; diffs fill in as they load.
+function openAllDiffs() {
+  const args = diffArgs();
+  const request = ++state.viewRequest;
+  state.allDiffs = { request, results: new Map(), collapsed: new Set(), current: null };
+  state.selection = { kind: "diff-all", path: null, search: null, args: args ?? {}, source: null };
+  state.document = null;
+  updateAllDiffsButton();
+  renderViewer();
+  updateFileSelection();
+  if (args) void loadAllDiffs(request, args, state.changes.slice());
+}
+
+async function loadAllDiffs(request, args, files) {
+  let next = 0;
+  const active = () => state.allDiffs?.request === request && state.viewRequest === request;
+  async function worker() {
+    while (next < files.length) {
+      const { path } = files[next++];
+      let entry;
+      try {
+        entry = { result: await readAfterViewedWrite(() => invoke("get_diff_file_detail", { ...args, path })) };
+      } catch (error) {
+        entry = { error: errorMessage(error) };
+      }
+      if (!active()) return;
+      state.allDiffs.results.set(path, entry);
+      diffSection(path)?.querySelector(".diff-file-body").replaceWith(diffSectionBody(path));
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(ALL_DIFFS_CONCURRENCY, files.length) }, worker));
+}
+
+function renderAllDiffs(content, keepScroll) {
+  const scroll = keepScroll ? [content.scrollLeft, content.scrollTop] : [0, 0];
+  if (!state.changes.length) {
+    note(content, "No changed files in this scope.");
+    return;
+  }
+  const { collapsed } = state.allDiffs;
+  const fragment = document.createDocumentFragment();
+  for (const file of state.changes) {
+    const section = element("details", null, "diff-file");
+    section.dataset.path = file.path;
+    section.open = !collapsed.has(file.path);
+    section.addEventListener("toggle", () => {
+      if (section.open) collapsed.delete(file.path);
+      else collapsed.add(file.path);
+    });
+    const summary = element("summary", null, "diff-file-header");
+    summary.title = file.old_path ? `${file.old_path} → ${file.path}` : file.path;
+    summary.append(
+      element("span", file.status, "badge"),
+      element("span", summary.title, "diff-file-path"),
+      element("small", file.is_binary ? "binary" : `+${file.additions} −${file.deletions}`),
+    );
+    section.append(summary, diffSectionBody(file.path));
+    fragment.append(section);
+  }
+  content.replaceChildren(fragment);
+  content.scrollTo(...scroll);
+}
+
+function diffSectionBody(path) {
+  const body = element("div", null, "diff-file-body");
+  const entry = state.allDiffs.results.get(path);
+  const message = !entry ? "Loading diff…"
+    : entry.error ?? (entry.result.summary.is_binary ? "Binary file · text preview unavailable." : null);
+  if (message) {
+    body.append(element("p", message, "empty"));
+    return body;
+  }
+  const split = state.diffMode === "split";
+  const { patch, splitTruncated } = previewPatch(entry.result.unified_diff, split);
+  if (entry.result.truncated || splitTruncated) {
+    body.append(element("p", "Preview truncated · 2 MB unified diff limit, 1 MB split preview limit.", "empty"));
+  }
+  const grid = element("div", null, `code-grid ${state.diffMode}`);
+  renderPatch(grid, patch, split, null);
+  body.append(grid);
+  return body;
+}
+
+function diffSection(path) {
+  return $("viewer-content").querySelector(`details.diff-file[data-path="${CSS.escape(path)}"]`);
+}
+
+function scrollToDiff(path) {
+  if (!state.allDiffs) return;
+  state.allDiffs.current = path;
+  updateFileSelection();
+  const section = diffSection(path);
+  if (!section) return;
+  section.open = true;
+  section.scrollIntoView({ block: "start" });
+}
+
+function setAllDiffsOpen(open) {
+  for (const section of $("viewer-content").querySelectorAll("details.diff-file")) section.open = open;
+}
+
+function updateEditorButtons() {
+  const { selection, document: result } = state;
+  const nod = $("editor").value === "nod";
+  const openFile = $("open-editor");
+  openFile.disabled = !selection?.args.worktreeId || !result || (nod && selection.kind === "file");
+  labelControl(openFile, nod ? "Open current file in nod" : "Open current file in external editor");
+  updateOpenDirButton();
+  const root = $("root-editor");
+  root.disabled = nod;
+  root.title = nod
+    ? "Choose an external editor in the viewer to open the Repository Root"
+    : "Open the Repository Root in the external editor selected in the viewer";
+}
+
 function updateOpenDirButton() {
   const control = $("open-dir-editor");
+  if ($("editor").value === "nod") {
+    control.disabled = true;
+    labelControl(control, "Open dir", "Choose an external editor to open the directory");
+    return;
+  }
   if (state.root) {
     const project = state.projects.find(item => item.id === state.root.projectId);
     const path = project?.repo.root_dir ?? "";
@@ -2362,6 +2531,10 @@ async function openEditor() {
   const { selection } = state;
   const worktreeId = selection?.args.worktreeId;
   if (!worktreeId || !state.document) return;
+  if ($("editor").value === "nod") {
+    void openFile("file", selection.path);
+    return;
+  }
   try {
     await invoke("open_in_external_editor", {
       worktreeId,
@@ -3553,7 +3726,7 @@ function setup() {
   for (const mode of ["unified", "split"]) {
     $(mode).addEventListener("click", () => {
       state.diffMode = mode;
-      if (state.document) renderViewer();
+      if (state.document || state.allDiffs) renderViewer(Boolean(state.allDiffs));
     });
   }
   $("toggle-blame").addEventListener("click", () => {
@@ -3568,6 +3741,10 @@ function setup() {
     });
   }
   $("open-editor").addEventListener("click", openEditor);
+  $("editor").addEventListener("change", updateEditorButtons);
+  $("view-all-diffs").addEventListener("click", toggleAllDiffs);
+  $("collapse-all-diffs").addEventListener("click", () => setAllDiffsOpen(false));
+  $("expand-all-diffs").addEventListener("click", () => setAllDiffsOpen(true));
   $("open-dir-editor").addEventListener("click", openDirInEditor);
   $("file-list").addEventListener("keydown", handleFileListKey);
   $("worktree-file-list").addEventListener("keydown", handleFileListKey);
@@ -3627,6 +3804,10 @@ function setup() {
       }
     }
   });
+
+  window.__TAURI__.app.getVersion()
+    .then(version => { $("app-version").textContent = `v${version}`; })
+    .catch(error => status(errorMessage(error), true));
 
   const webview = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
   const workspaceListener = webview.listen("nod:workspace-changed", ({ payload }) => {

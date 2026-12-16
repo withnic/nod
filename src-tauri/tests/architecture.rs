@@ -301,6 +301,7 @@ fn capabilities_grant_only_minimal_permissions() {
         "core:window:default",
         "core:event:allow-listen",
         "core:event:allow-unlisten",
+        "core:app:allow-version",
     ]
     .into_iter()
     .map(String::from)
