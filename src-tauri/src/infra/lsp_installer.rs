@@ -395,14 +395,17 @@ fn run_install_command(
     Ok(())
 }
 
+#[cfg(windows)]
 pub(crate) fn hidden_command(program: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hidden_command(program: &Path) -> Command {
+    Command::new(program)
 }
 
 #[cfg(unix)]
