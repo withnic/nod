@@ -11,6 +11,8 @@ pub struct AppSettings {
     pub layout: LayoutSettings,
     pub github: GithubSettings,
     pub worktree_cleanup: WorktreeCleanupSettings,
+    pub lsp: LspSettings,
+    pub edit_history: EditHistorySettings,
 }
 
 impl Default for AppSettings {
@@ -22,6 +24,8 @@ impl Default for AppSettings {
             layout: LayoutSettings::default(),
             github: GithubSettings::default(),
             worktree_cleanup: WorktreeCleanupSettings::default(),
+            lsp: LspSettings::default(),
+            edit_history: EditHistorySettings::default(),
         }
     }
 }
@@ -31,6 +35,18 @@ pub struct SettingsChanges {
     pub layout: Option<LayoutSettings>,
     pub github: Option<GithubChanges>,
     pub shortcuts: Option<ShortcutChanges>,
+    pub lsp: Option<LspChanges>,
+    pub edit_history: Option<EditHistoryChanges>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LspChanges {
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditHistoryChanges {
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +61,7 @@ pub struct ShortcutChanges {
     pub back: Option<String>,
     pub forward: Option<String>,
     pub send_to_terminal: Option<String>,
+    pub save: Option<String>,
 }
 
 impl SettingsChanges {
@@ -87,6 +104,17 @@ impl SettingsChanges {
             settings.shortcuts.send_to_terminal = shortcuts
                 .send_to_terminal
                 .unwrap_or(settings.shortcuts.send_to_terminal);
+            settings.shortcuts.save = shortcuts.save.unwrap_or(settings.shortcuts.save);
+        }
+        if let Some(lsp) = self.lsp {
+            if let Some(enabled) = lsp.enabled {
+                settings.lsp.enabled = enabled;
+            }
+        }
+        if let Some(edit_history) = self.edit_history {
+            if let Some(enabled) = edit_history.enabled {
+                settings.edit_history.enabled = enabled;
+            }
         }
         settings
     }
@@ -136,6 +164,8 @@ impl<'de> Deserialize<'de> for AppSettings {
         let terminal = input.remove("terminal").unwrap_or_default();
         let github = input.remove("github").unwrap_or_default();
         let worktree_cleanup = input.remove("worktree_cleanup").unwrap_or_default();
+        let lsp = input.remove("lsp").unwrap_or_default();
+        let edit_history = input.remove("edit_history").unwrap_or_default();
         let protected_branches = worktree_cleanup
             .get("protected_branches")
             .and_then(Value::as_array)
@@ -156,6 +186,8 @@ impl<'de> Deserialize<'de> for AppSettings {
             layout: doc.layout,
             github: parse_github_settings(github),
             worktree_cleanup: WorktreeCleanupSettings { protected_branches },
+            lsp: parse_lsp_settings(lsp),
+            edit_history: parse_edit_history_settings(edit_history),
             terminal: TerminalSettings {
                 send_template: terminal
                     .get("send_template")
@@ -167,6 +199,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 back: binding("back", defaults.back),
                 forward: binding("forward", defaults.forward),
                 send_to_terminal: binding("send_to_terminal", defaults.send_to_terminal),
+                save: binding("save", defaults.save),
             },
         })
     }
@@ -175,6 +208,96 @@ impl<'de> Deserialize<'de> for AppSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct WorktreeCleanupSettings {
     pub protected_branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomLspServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LspSettings {
+    pub enabled: bool,
+    pub servers: BTreeMap<String, CustomLspServerConfig>,
+}
+
+impl Default for LspSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            servers: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EditHistorySettings {
+    pub enabled: bool,
+}
+
+impl Default for EditHistorySettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+fn parse_lsp_settings(value: Value) -> LspSettings {
+    let defaults = LspSettings::default();
+    let Value::Object(obj) = value else {
+        return defaults;
+    };
+    let enabled = obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(defaults.enabled);
+    let mut servers = BTreeMap::new();
+    if let Some(Value::Object(entries)) = obj.get("servers") {
+        for (id, raw) in entries {
+            if let Ok(cfg) = serde_json::from_value::<CustomLspServerConfig>(raw.clone()) {
+                let command = cfg.command.trim();
+                if !id.trim().is_empty()
+                    && !command.is_empty()
+                    && !command.chars().any(char::is_control)
+                {
+                    servers.insert(
+                        id.trim().to_owned(),
+                        CustomLspServerConfig {
+                            command: command.to_owned(),
+                            args: cfg
+                                .args
+                                .into_iter()
+                                .filter(|a| !a.chars().any(char::is_control))
+                                .collect(),
+                            languages: cfg
+                                .languages
+                                .into_iter()
+                                .map(|l| l.trim().to_ascii_lowercase())
+                                .filter(|l| !l.is_empty())
+                                .collect(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    LspSettings { enabled, servers }
+}
+
+fn parse_edit_history_settings(value: Value) -> EditHistorySettings {
+    let defaults = EditHistorySettings::default();
+    let Value::Object(obj) = value else {
+        return defaults;
+    };
+    EditHistorySettings {
+        enabled: obj
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.enabled),
+    }
 }
 
 const DEFAULT_SEND_TEMPLATE: &str = "{path}:{lines}{at} ";
@@ -197,6 +320,7 @@ pub struct ShortcutSettings {
     pub back: String,
     pub forward: String,
     pub send_to_terminal: String,
+    pub save: String,
 }
 
 impl Default for ShortcutSettings {
@@ -205,6 +329,7 @@ impl Default for ShortcutSettings {
             back: "Alt+ArrowLeft".into(),
             forward: "Alt+ArrowRight".into(),
             send_to_terminal: "Mod+Shift+KeyL".into(),
+            save: "Mod+KeyS".into(),
         }
     }
 }
@@ -391,6 +516,7 @@ pub struct PanelsSettings {
     pub terminal: PanelLayout,
     pub pull_requests: PanelLayout,
     pub project_tree: PanelLayout,
+    pub debug_console: PanelLayout,
 }
 
 impl Default for PanelsSettings {
@@ -425,6 +551,11 @@ impl Default for PanelsSettings {
             pull_requests: PanelLayout {
                 position: Left,
                 slot: 1,
+                visible: false,
+            },
+            debug_console: PanelLayout {
+                position: Bottom,
+                slot: 2,
                 visible: false,
             },
         }
@@ -495,6 +626,7 @@ impl AppSettings {
                 &mut self.shortcuts.send_to_terminal,
                 defaults.send_to_terminal,
             ),
+            (&mut self.shortcuts.save, defaults.save),
         ] {
             if !valid_shortcut(binding) {
                 *binding = default;
@@ -541,6 +673,7 @@ impl AppSettings {
             &mut panels.terminal,
             &mut panels.pull_requests,
             &mut panels.project_tree,
+            &mut panels.debug_console,
         ] {
             panel.slot = panel.slot.clamp(1, 2);
             panel.visible = panel.visible && occupied.insert((panel.position, panel.slot));
@@ -705,6 +838,7 @@ mod tests {
                 back: "Meta+Digit1".into(),
                 forward: defaults.forward,
                 send_to_terminal: "KeyL".into(),
+                save: defaults.save,
             }
         );
     }

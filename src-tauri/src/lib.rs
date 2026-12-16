@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use app::{detect_repositories, NodService};
-use commands::{git_cmds, github_cmds, pty_cmds, root_cmds};
+use commands::{edit_cmds, git_cmds, github_cmds, lsp_cmds, pty_cmds, root_cmds};
 use infra::git_runner::RepoLocation;
+use infra::lsp_client::{LspRuntime, LspRuntimeEvent};
 use infra::pty_manager::PtyManager;
 use nod_core::features::repo::windows::OpenMode;
 use nod_core::AppError;
@@ -29,6 +30,7 @@ pub mod infra;
 pub struct AppState {
     service: NodService,
     pty: PtyManager,
+    lsp: LspRuntime,
     exiting: AtomicBool,
     open_requests: Mutex<()>,
 }
@@ -38,6 +40,7 @@ impl AppState {
         Self {
             service,
             pty,
+            lsp: LspRuntime::default(),
             exiting: AtomicBool::new(false),
             open_requests: Mutex::new(()),
         }
@@ -55,7 +58,12 @@ impl AppState {
         &self.pty
     }
 
+    pub fn lsp(&self) -> &LspRuntime {
+        &self.lsp
+    }
+
     fn shutdown(&self) {
+        self.lsp.shutdown_all();
         if let Err(err) = self.pty.shutdown() {
             eprintln!("nod: {err}");
         }
@@ -150,6 +158,17 @@ fn start_windows(
     }
 
     let state = Arc::new(AppState::new(service, PtyManager::default()));
+    let emit_app = app.clone();
+    state
+        .lsp()
+        .set_event_sink(Arc::new(move |event| match event {
+            LspRuntimeEvent::Diagnostics(payload) => {
+                let _ = emit_app.emit("nod:lsp-diagnostics", payload);
+            }
+            LspRuntimeEvent::DebugLog(entry) => {
+                let _ = emit_app.emit("nod:debug-log", entry);
+            }
+        }));
     app.manage(Arc::clone(&state));
     for label in restored {
         build_window(app, &label).map_err(RunError::Tauri)?;
@@ -251,6 +270,21 @@ pub fn run(
                 root_cmds::get_root_workspace_summary,
                 root_cmds::read_root_markdown_file,
                 root_cmds::open_repository_root,
+                edit_cmds::save_worktree_file,
+                edit_cmds::list_worktree_drafts,
+                edit_cmds::save_worktree_draft,
+                edit_cmds::discard_worktree_draft,
+                edit_cmds::list_manual_edits,
+                lsp_cmds::list_lsp_servers,
+                lsp_cmds::install_lsp_server,
+                lsp_cmds::uninstall_lsp_server,
+                lsp_cmds::lsp_sync_document,
+                lsp_cmds::lsp_goto_definition,
+                lsp_cmds::lsp_hover,
+                lsp_cmds::lsp_get_diagnostics,
+                lsp_cmds::lsp_get_debug_logs,
+                lsp_cmds::lsp_clear_debug_logs,
+                lsp_cmds::lsp_restart_server,
             ])
             .build(tauri::generate_context!())?
             .run_return(move |app, event| {

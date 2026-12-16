@@ -7,11 +7,15 @@ pub mod atomic_fs;
 pub mod browser_opener;
 pub mod clock;
 pub mod console;
+pub mod draft_repo;
 pub mod editor_launcher;
+pub mod file_editor;
 pub mod folder_opener;
 pub mod folder_picker;
 pub mod gh_runner;
 pub mod git_runner;
+pub mod lsp_client;
+pub mod lsp_installer;
 pub mod path_guard;
 #[cfg(test)]
 mod process_test;

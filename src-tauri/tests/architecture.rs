@@ -359,6 +359,21 @@ fn all_ipc_commands_are_registered() {
         "root_cmds::get_root_workspace_summary",
         "root_cmds::read_root_markdown_file",
         "root_cmds::open_repository_root",
+        "edit_cmds::save_worktree_file",
+        "edit_cmds::list_worktree_drafts",
+        "edit_cmds::save_worktree_draft",
+        "edit_cmds::discard_worktree_draft",
+        "edit_cmds::list_manual_edits",
+        "lsp_cmds::list_lsp_servers",
+        "lsp_cmds::install_lsp_server",
+        "lsp_cmds::uninstall_lsp_server",
+        "lsp_cmds::lsp_sync_document",
+        "lsp_cmds::lsp_goto_definition",
+        "lsp_cmds::lsp_hover",
+        "lsp_cmds::lsp_get_diagnostics",
+        "lsp_cmds::lsp_get_debug_logs",
+        "lsp_cmds::lsp_clear_debug_logs",
+        "lsp_cmds::lsp_restart_server",
     ];
     assert_eq!(commands.len(), expected.len());
     assert_eq!(
@@ -371,7 +386,7 @@ fn all_ipc_commands_are_registered() {
 fn frontend_invokes_only_registered_commands() {
     let source = read(&workspace_root().join("ui/app.js"));
     let commands = registered_ipc_commands();
-    assert_eq!(commands.len(), 32);
+    assert_eq!(commands.len(), 47);
     let registered: BTreeSet<_> = commands
         .iter()
         .map(|name| name.rsplit("::").next().expect("command name"))
