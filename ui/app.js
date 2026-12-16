@@ -47,6 +47,24 @@ const state = {
   pullRequests: new Map(),
   pullRequestRange: null,
   worktreeNavigation: 0,
+  editMode: false,
+  savingFile: false,
+  drafts: new Map(),
+  draftTimer: null,
+  draftPending: null,
+  lspSyncTimer: null,
+  lspVersions: new Map(),
+  lspEnabled: true,
+  editHistoryEnabled: true,
+  lspServers: [],
+  lspBusy: false,
+  diagnostics: new Map(),
+  debugLogs: [],
+  manualEdits: [],
+  debugTab: "problems",
+  diagFilter: "all",
+  editorElements: null,
+  pendingJump: null,
 };
 
 function element(tag, text, className) {
@@ -1137,6 +1155,8 @@ function enterProject(project) {
 }
 
 function applySelection(scopeArgs) {
+  void flushDraftNow();
+  state.editMode = false;
   state.commits = null;
   ++state.commitRequest;
   $("base-ref").replaceChildren();
@@ -1147,6 +1167,13 @@ function applySelection(scopeArgs) {
   clearViewer();
   void loadFiles();
   void loadWorktreeFiles();
+  if (state.worktree) {
+    void loadWorktreeDrafts(state.worktree.id);
+    void loadWorktreeDiagnostics(state.worktree.id);
+    void loadManualEdits(state.worktree.id);
+  } else {
+    renderDebugConsole();
+  }
 }
 
 function notifySelectionChanged(previous) {
@@ -1436,6 +1463,7 @@ function renderChanges(args) {
   updateViewedControls();
   updateAllDiffsButton();
   updateFileSelection();
+  updateDirtyIndicators();
   focusedFile?.focus({ preventScroll: true });
 }
 
@@ -1628,12 +1656,16 @@ function renderTree(container, entries, context) {
   }
   container.replaceChildren(fragment);
   updateFileSelection();
+  updateDirtyIndicators();
   if (projectId) updateProjectTreeWorktrees();
   return Promise.all(expanded.map(load => load()));
 }
 
 function clearViewer() {
+  void flushDraftNow();
   ++state.viewRequest;
+  state.editMode = false;
+  state.editorElements = null;
   state.selection = null;
   state.document = null;
   renderViewer();
@@ -1685,7 +1717,8 @@ function navigateHistory(direction) {
   }
 }
 
-async function openFile(kind, path, search = null, record = true, source = null) {
+async function openFile(kind, path, search = null, record = true, source = null, options = null) {
+  await flushDraftNow();
   const args = kind === "diff" ? diffArgs() : source ?? { worktreeId: state.worktree?.id };
   const location = { kind, path, search, args, source };
   if (!args || !locationAvailable(location)) return;
@@ -1701,6 +1734,14 @@ async function openFile(kind, path, search = null, record = true, source = null)
     blame: null, blamePending: false, blameError: null,
   };
   state.selection = selection;
+  state.editorElements = null;
+  if (options?.jump) state.pendingJump = options.jump;
+  if (kind === "file" && args.worktreeId) {
+    const hasDraft = state.drafts.has(draftKey(args.worktreeId, path));
+    state.editMode = Boolean(options?.edit || hasDraft);
+  } else {
+    state.editMode = false;
+  }
   if (record) rememberFile(location);
   state.document = null;
   renderViewer();
@@ -1716,6 +1757,20 @@ async function openFile(kind, path, search = null, record = true, source = null)
     if (request !== state.viewRequest) return;
     state.document = result;
     if (search && result.language === "markdown") state.markdownMode = "source";
+    if (kind === "file" && args.worktreeId && !result.is_binary && !result.image_data_url && !result.truncated) {
+      const draft = state.drafts.get(draftKey(args.worktreeId, path));
+      if (draft) {
+        state.editMode = true;
+        if (draft.content === result.content) {
+          state.drafts.delete(draftKey(args.worktreeId, path));
+          void invoke("discard_worktree_draft", { worktreeId: args.worktreeId, path }).catch(() => {});
+        }
+      }
+      const activeText = draft ? draft.content : result.content;
+      void syncLspDocument(args.worktreeId, path, activeText, false);
+    } else if (kind !== "file") {
+      state.editMode = false;
+    }
     if (kind === "diff" && listRequest === state.listRequest) {
       const index = state.changes.findIndex(file => file.path === path);
       if (index >= 0) {
@@ -2263,8 +2318,13 @@ function renderViewer(keepScroll = false) {
   $("md-preview").setAttribute("aria-pressed", String(preview));
   const readOnlyLabels = { "project-file": "Project file", "root-file": "Repository Root" };
   const readOnly = readOnlyLabels[selection?.kind];
-  $("viewer-path").textContent = readOnly ? `${readOnly} (read-only) · ${selection.path}` : selection?.path ?? "Review";
+  const editing = state.editMode && canEditCurrentFile();
+  const dirty = isCurrentFileDirty();
+  $("viewer-path").textContent = readOnly
+    ? `${readOnly} (read-only) · ${selection.path}`
+    : selection?.path ? `${dirty ? "● " : ""}${selection.path}` : "Review";
   $("viewer-path").title = selection?.path ?? "";
+  updateEditToolbar();
   updateEditorButtons();
   $("diff-modes").hidden = !isDiff;
   $("split").setAttribute("aria-pressed", String(split));
@@ -2275,6 +2335,7 @@ function renderViewer(keepScroll = false) {
   $("collapse-all-diffs").hidden = !allDiffs;
   $("expand-all-diffs").hidden = !allDiffs;
   if (allDiffs) {
+    state.editorElements = null;
     const splitAll = state.diffMode === "split";
     $("diff-modes").hidden = false;
     $("split").setAttribute("aria-pressed", String(splitAll));
@@ -2284,26 +2345,40 @@ function renderViewer(keepScroll = false) {
     return;
   }
   if (!result) {
+    state.editorElements = null;
     note(content, selection ? "Loading preview…" : "Select a file to review.");
     return;
   }
   if (!isDiff && result.image_data_url) {
+    state.editorElements = null;
     content.replaceChildren(renderImage(result, selection.path));
     content.scrollTo(0, 0);
     return;
   }
   if (!isDiff && result.truncated && /\.(?:jpe?g|png|gif|webp)$/i.test(selection.path)) {
+    state.editorElements = null;
     warning.textContent = "Image preview omitted · file exceeds the 5 MiB limit.";
     warning.hidden = false;
     content.replaceChildren();
     return;
   }
   if (isDiff ? result.summary.is_binary : result.is_binary) {
+    state.editorElements = null;
     warning.textContent = "Binary file · text preview unavailable.";
     warning.hidden = false;
     content.replaceChildren();
     return;
   }
+
+  if (editing) {
+    if (dirty) {
+      warning.textContent = "Unsaved changes — persisted as draft automatically until saved (Ctrl+S / ⌘S).";
+      warning.hidden = false;
+    }
+    renderCodeEditor(content, selection, result);
+    return;
+  }
+  state.editorElements = null;
 
   const { patch, splitTruncated } = previewPatch(result.unified_diff, split);
   if (result.truncated || splitTruncated) {
@@ -2319,28 +2394,51 @@ function renderViewer(keepScroll = false) {
     warning.hidden = false;
   }
 
+  const activeText = !isDiff && selection.args.worktreeId
+    ? (state.drafts.get(draftKey(selection.args.worktreeId, selection.path))?.content ?? result.content)
+    : result.content;
+  if (!isDiff && dirty) {
+    warning.textContent = "Unsaved draft active — click Edit to continue or Save (Ctrl+S / ⌘S) to write to disk.";
+    warning.hidden = false;
+  }
+
   const blame = state.annotate && !readOnly ? selection.blame ?? new Map() : null;
   const scroll = keepScroll ? [content.scrollLeft, content.scrollTop] : [0, 0];
   if (preview) {
-    content.replaceChildren(renderMarkdown(lines(result.content.replace(/\r\n/g, "\n")), blame));
+    content.replaceChildren(renderMarkdown(lines(activeText.replace(/\r\n/g, "\n")), blame));
     content.scrollTo(...scroll);
     return;
   }
+  const fileDiags = !isDiff && selection.args.worktreeId
+    ? diagnosticsByLine(selection.args.worktreeId, selection.path)
+    : null;
   const grid = element("div", null, `code-grid ${isDiff ? state.diffMode : "file"}`);
   grid.classList.toggle("annotated", Boolean(blame));
   let matchLine;
   if (isDiff) {
     renderPatch(grid, patch, split, blame);
   } else {
-    const source = lines(markdown ? result.content.replace(/\r\n/g, "\n") : result.content);
+    const source = lines(markdown ? activeText.replace(/\r\n/g, "\n") : activeText);
     const tokens = markdown ? markdownSource(source) : null;
+    const jumpLine = state.pendingJump?.line ?? null;
+    state.pendingJump = null;
     source.forEach((text, index) => {
       const number = index + 1;
-      const matched = number === selection.search?.line;
-      const ranges = matched && text.startsWith(selection.search.snippet)
+      const matched = number === selection.search?.line || number === jumpLine;
+      const ranges = number === selection.search?.line && text.startsWith(selection.search.snippet)
         ? selection.search.ranges : [];
       const syntax = tokens?.next().value;
-      const cell = code(ranges.length || syntax ? "" : text, matched ? "match-line" : "", result.language !== "text");
+      const diagSeverity = fileDiags?.get(number)?.severity ?? null;
+      const diagClass = diagSeverity === "error" ? " diag-line-error"
+        : diagSeverity === "warning" ? " diag-line-warning" : "";
+      const cell = code(
+        ranges.length || syntax ? "" : text,
+        (matched ? "match-line" : "") + diagClass,
+        result.language !== "text",
+      );
+      if (diagSeverity) {
+        cell.title = fileDiags.get(number).messages.join("\n");
+      }
       if (syntax) appendMarkdownSource(cell, syntax, ranges);
       else if (ranges.length) appendSearchHighlights(cell, text, ranges);
       if (blame) grid.append(blameGutter(blame.get(number)));
@@ -3136,16 +3234,31 @@ function setupTerminalPane() {
     }
   }
 
+  function pasteText(text, showTerminal) {
+    const tab = active;
+    if (tab?.phase !== "running") {
+      status("Open a terminal tab first", true);
+      return;
+    }
+    if (pane.hidden) showTerminal();
+    else tab.term.focus();
+    tab.term.paste(text);
+  }
+
   async function closeWorktreeTabs(ids) {
     const matching = tabs.filter(tab => ids.has(tab.worktreeId));
     const closed = await Promise.all(matching.map(closeTab));
     return new Set(matching.filter((_, index) => !closed[index]).map(tab => tab.worktreeId));
   }
-  return { sendLocation, openHere, closeWorktreeTabs };
+  return { sendLocation, pasteText, openHere, closeWorktreeTabs };
 }
 
 const historyShortcutDefaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
-const shortcutDefaults = { ...historyShortcutDefaults, send_to_terminal: "Mod+Shift+KeyL" };
+const shortcutDefaults = {
+  ...historyShortcutDefaults,
+  send_to_terminal: "Mod+Shift+KeyL",
+  save: "Mod+KeyS",
+};
 const shortcutModifiers = ["Ctrl", "Alt", "Shift", "Meta", "Mod"];
 
 function validShortcut(binding) {
@@ -3190,7 +3303,12 @@ function setupShortcuts(loadShortcuts, saveShortcuts) {
   const dialog = $("shortcuts");
   const feedback = $("shortcut-status");
   const instructions = "Select a shortcut, then press a new key combination.";
-  const actionLabels = { back: "Back", forward: "Forward", send_to_terminal: "Send to terminal" };
+  const actionLabels = {
+    back: "Back",
+    forward: "Forward",
+    send_to_terminal: "Send to terminal",
+    save: "Save file",
+  };
   const actions = Object.keys(actionLabels);
   const mod = /Mac/.test(navigator.platform) ? "Meta" : "Ctrl";
   let shortcuts = shortcutDefaults;
@@ -3210,9 +3328,13 @@ function setupShortcuts(loadShortcuts, saveShortcuts) {
       const aria = binding.replace(/(^|\+)Ctrl\+/, "$1Control+").replace(/(Key|Digit)([A-Z0-9])$/, "$2");
       const label = binding.replace(/Arrow(Left|Right)$/, (_, key) => key === "Left" ? "←" : "→")
         .replace(/(Key|Digit)([A-Z0-9])$/, "$2");
-      const control = $(action === "send_to_terminal" ? "send-to-terminal" : `history-${action}`);
-      control.title = `${actionLabels[action]} (${label})`;
-      control.setAttribute("aria-keyshortcuts", aria);
+      const control = action === "send_to_terminal" ? $("send-to-terminal")
+        : action === "save" ? $("save-file")
+        : $(`history-${action}`);
+      if (control) {
+        control.title = `${actionLabels[action]} (${label})`;
+        control.setAttribute("aria-keyshortcuts", aria);
+      }
       $(`bind-${action}`).textContent = recording === action ? "Press keys…" : label;
     }
   }
@@ -3301,7 +3423,13 @@ function setupShortcuts(loadShortcuts, saveShortcuts) {
       return true;
     }
 
-    if ($("search").open || event.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
+    if ($("search").open) return false;
+    if (combo === canonicalBinding(shortcuts.save) && canSaveCurrentFile()) {
+      event.preventDefault();
+      void saveCurrentFile();
+      return true;
+    }
+    if (event.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
     const send = $("send-to-terminal");
     if (!send.disabled && combo === canonicalBinding(shortcuts.send_to_terminal)) {
       event.preventDefault();
@@ -3329,10 +3457,13 @@ function setupLayout(updateShortcuts) {
     terminal: "Terminal",
     pull_requests: "Pull Requests",
     project_tree: "Project Files",
+    debug_console: "Debug Console",
   };
   const defaults = {
     version: 1,
     github: { enabled: true, poll_interval_minutes: DEFAULT_CI_POLL_MINUTES, project_poll_intervals: {} },
+    lsp: { enabled: true, servers: {} },
+    edit_history: { enabled: true },
     shortcuts: shortcutDefaults,
     terminal: { send_template: defaultSendTemplate },
     layout: {
@@ -3345,6 +3476,7 @@ function setupLayout(updateShortcuts) {
         terminal: { position: "bottom", slot: 1, visible: false },
         pull_requests: { position: "left", slot: 1, visible: false },
         project_tree: { position: "left", slot: 2, visible: false },
+        debug_console: { position: "bottom", slot: 2, visible: false },
       },
     },
   };
@@ -3367,7 +3499,8 @@ function setupLayout(updateShortcuts) {
     control.setAttribute("aria-label", label);
     control.setAttribute("aria-controls", node.id);
     if (name === "pull_requests") control.id = "activity-pull-requests";
-    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees, #pull-requests-list") };
+    if (name === "debug_console") control.id = "activity-debug-console";
+    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees, #pull-requests-list, .debug-console-content") };
   });
 
   function slotKey(position, slot) {
@@ -3382,6 +3515,8 @@ function setupLayout(updateShortcuts) {
     state.githubEnabled = githubEnabled;
     state.githubPollInterval = value.github.poll_interval_minutes ?? DEFAULT_CI_POLL_MINUTES;
     state.githubProjectPollIntervals = value.github.project_poll_intervals ?? {};
+    state.lspEnabled = value.lsp?.enabled ?? true;
+    state.editHistoryEnabled = value.edit_history?.enabled ?? true;
     activeSlots = new Map();
     for (const { name } of panels) {
       if (name === "pull_requests" && !state.githubEnabled) continue;
@@ -3542,6 +3677,8 @@ function setupLayout(updateShortcuts) {
     field("bar-size").value = project_bar.size;
     $("github-enabled").checked = settings.github.enabled;
     $("github-poll-interval").value = settings.github.poll_interval_minutes ?? DEFAULT_CI_POLL_MINUTES;
+    $("lsp-enabled").checked = settings.lsp?.enabled ?? true;
+    $("edit-history-enabled").checked = settings.edit_history?.enabled ?? true;
   }
 
   function syncShortcuts(value) {
@@ -3634,9 +3771,11 @@ function setupLayout(updateShortcuts) {
       enabled: $("github-enabled").checked,
       poll_interval_minutes: pollMinutes,
     };
+    const lsp = { enabled: $("lsp-enabled").checked };
+    const edit_history = { enabled: $("edit-history-enabled").checked };
     void runSettings(async () => {
       const previousBackup = recoveryBackup;
-      applySettings(await invoke("save_app_settings", { changes: { github, layout } }));
+      applySettings(await invoke("save_app_settings", { changes: { github, layout, lsp, edit_history } }));
       if (recoveryBackup && recoveryBackup !== previousBackup) settingsStatus();
       else dialog.close();
     });
@@ -3647,19 +3786,1032 @@ function setupLayout(updateShortcuts) {
     applySettings(await invoke("get_app_settings"));
     await migrateHistoryShortcuts(saveShortcuts);
   }).finally(() => { open.disabled = false; });
-  return { ready, loadShortcuts, saveShortcuts, saveGithub, showTerminal: () => togglePanel("terminal") };
+  return {
+    ready,
+    loadShortcuts,
+    saveShortcuts,
+    saveGithub,
+    showTerminal: () => togglePanel("terminal"),
+    showDebugConsole: () => {
+      if ($("panel-debug-console").hidden) togglePanel("debug_console");
+    },
+  };
+}
+
+const DRAFT_SAVE_DEBOUNCE_MS = 350;
+const LSP_SYNC_DEBOUNCE_MS = 450;
+let layoutApi = null;
+let terminalApi = null;
+
+function draftKey(worktreeId, path) {
+  return `${worktreeId}::${path}`;
+}
+
+function canEditCurrentFile() {
+  const { selection, document: result } = state;
+  return Boolean(
+    selection?.kind === "file"
+      && selection.args.worktreeId
+      && result
+      && !result.is_binary
+      && !result.image_data_url
+      && !result.truncated,
+  );
+}
+
+function canToggleEdit() {
+  const { selection, document: result } = state;
+  if (!selection?.args.worktreeId || !result) return false;
+  if (selection.kind === "file") return canEditCurrentFile();
+  if (selection.kind === "diff") return !result.summary.is_binary;
+  return false;
+}
+
+function currentDraft() {
+  const selection = state.selection;
+  if (selection?.kind !== "file" || !selection.args.worktreeId) return null;
+  return state.drafts.get(draftKey(selection.args.worktreeId, selection.path)) ?? null;
+}
+
+function isCurrentFileDirty() {
+  return Boolean(currentDraft());
+}
+
+function canSaveCurrentFile() {
+  return !state.savingFile && canEditCurrentFile() && (state.editMode || isCurrentFileDirty());
+}
+
+function updateEditToolbar() {
+  const toggle = $("toggle-edit");
+  const save = $("save-file");
+  const discard = $("discard-draft");
+  const noteInput = $("edit-note");
+  const badge = $("unsaved-badge");
+  const editing = state.editMode && canEditCurrentFile();
+  const dirty = isCurrentFileDirty();
+
+  toggle.disabled = !canToggleEdit();
+  toggle.setAttribute("aria-pressed", String(editing));
+  toggle.textContent = editing ? "View" : "Edit";
+  toggle.title = editing ? "Switch back to read view" : "Edit this file inside nod";
+
+  save.hidden = !editing && !dirty;
+  save.disabled = !canSaveCurrentFile();
+  save.classList.toggle("has-changes", dirty);
+  discard.hidden = !dirty;
+  discard.disabled = state.savingFile;
+  noteInput.hidden = !editing && !dirty;
+  badge.hidden = !dirty;
+}
+
+function updateDirtyIndicators() {
+  const totalDrafts = state.drafts.size;
+  document.title = totalDrafts > 0 ? `● nod (${totalDrafts} unsaved)` : "nod";
+  updateEditToolbar();
+
+  const selection = state.selection;
+  if (selection?.kind === "file" && selection.args.worktreeId) {
+    const dirty = state.drafts.has(draftKey(selection.args.worktreeId, selection.path));
+    $("viewer-path").textContent = `${dirty ? "● " : ""}${selection.path}`;
+  }
+
+  for (const item of document.querySelectorAll(".file-list button[data-path]")) {
+    const path = item.dataset.path;
+    const worktreeId = item.dataset.worktreeId || state.worktree?.id;
+    const dirty = Boolean(worktreeId && state.drafts.has(draftKey(worktreeId, path)));
+    item.classList.toggle("is-dirty", dirty);
+    const existingDot = item.querySelector(".dirty-dot");
+    if (dirty && !existingDot) {
+      item.prepend(element("span", "●", "dirty-dot"));
+    } else if (!dirty && existingDot) {
+      existingDot.remove();
+    }
+  }
+}
+
+async function loadWorktreeDrafts(worktreeId) {
+  try {
+    const drafts = await invoke("list_worktree_drafts", { worktreeId });
+    for (const key of [...state.drafts.keys()]) {
+      if (key.startsWith(`${worktreeId}::`)) state.drafts.delete(key);
+    }
+    for (const draft of drafts) {
+      state.drafts.set(draftKey(draft.worktree_id, draft.path), draft);
+    }
+    updateDirtyIndicators();
+    if (state.selection?.kind === "file" && state.selection.args.worktreeId === worktreeId) {
+      const draft = state.drafts.get(draftKey(worktreeId, state.selection.path));
+      if (draft && !state.editMode && state.document) {
+        state.editMode = true;
+        renderViewer(true);
+      }
+    } else if (drafts.length > 0 && state.worktree?.id === worktreeId) {
+      status(
+        `${drafts.length} unsaved draft${drafts.length === 1 ? "" : "s"} restored — marked with ● in file lists.`,
+      );
+    }
+  } catch (error) {
+    status(`Could not load unsaved drafts: ${errorMessage(error)}`, true);
+  }
+}
+
+async function flushDraftNow() {
+  if (state.draftTimer) {
+    clearTimeout(state.draftTimer);
+    state.draftTimer = null;
+  }
+  const pending = state.draftPending;
+  state.draftPending = null;
+  if (!pending) return;
+  try {
+    await invoke("save_worktree_draft", {
+      worktreeId: pending.worktreeId,
+      path: pending.path,
+      content: pending.content,
+      baseHash: pending.baseHash,
+    });
+  } catch (error) {
+    status(`Could not persist draft: ${errorMessage(error)}`, true);
+  }
+}
+
+function scheduleDraftSave(worktreeId, path, content, diskContent) {
+  const key = draftKey(worktreeId, path);
+  if (content === diskContent) {
+    state.drafts.delete(key);
+    if (state.draftPending?.worktreeId === worktreeId && state.draftPending?.path === path) {
+      state.draftPending = null;
+    }
+    updateDirtyIndicators();
+    void invoke("discard_worktree_draft", { worktreeId, path }).catch(() => {});
+    return;
+  }
+  const entry = {
+    worktree_id: worktreeId,
+    path,
+    content,
+    base_hash: "",
+    updated_at_unix: Math.floor(Date.now() / 1000),
+  };
+  state.drafts.set(key, entry);
+  state.draftPending = { worktreeId, path, content, baseHash: "" };
+  updateDirtyIndicators();
+  if (state.draftTimer) clearTimeout(state.draftTimer);
+  state.draftTimer = setTimeout(() => {
+    state.draftTimer = null;
+    void flushDraftNow();
+  }, DRAFT_SAVE_DEBOUNCE_MS);
+}
+
+async function saveCurrentFile() {
+  if (!canSaveCurrentFile()) return;
+  const selection = state.selection;
+  const worktreeId = selection.args.worktreeId;
+  const path = selection.path;
+  const content = state.editorElements?.textarea?.value
+    ?? currentDraft()?.content
+    ?? state.document?.content
+    ?? "";
+  const note = $("edit-note").value.trim() || null;
+
+  if (state.draftTimer) {
+    clearTimeout(state.draftTimer);
+    state.draftTimer = null;
+  }
+  state.draftPending = null;
+  state.savingFile = true;
+  updateEditToolbar();
+  try {
+    const saved = await invoke("save_worktree_file", {
+      worktreeId,
+      path,
+      content,
+      note,
+    });
+    state.drafts.delete(draftKey(worktreeId, path));
+    if (state.document && state.selection === selection) {
+      state.document.content = content;
+      state.document.size_bytes = saved.size_bytes;
+    }
+    $("edit-note").value = "";
+    const warning = $("warning");
+    if (warning.textContent.startsWith("Unsaved changes")) warning.hidden = true;
+    updateDirtyIndicators();
+    void syncLspDocument(worktreeId, path, content, true);
+    void refreshRepository();
+    void loadFiles();
+    void loadManualEdits(worktreeId);
+    const logNote = saved.edit_log_path ? ` · AI log saved to ${saved.edit_log_path}` : "";
+    status(`Saved ${path}${logNote}`);
+  } catch (error) {
+    status(`Could not save ${path}: ${errorMessage(error)}`, true);
+  } finally {
+    state.savingFile = false;
+    updateEditToolbar();
+  }
+}
+
+async function discardCurrentDraft() {
+  const selection = state.selection;
+  if (selection?.kind !== "file" || !selection.args.worktreeId) return;
+  const worktreeId = selection.args.worktreeId;
+  const path = selection.path;
+  if (state.draftTimer) {
+    clearTimeout(state.draftTimer);
+    state.draftTimer = null;
+  }
+  state.draftPending = null;
+  try {
+    await invoke("discard_worktree_draft", { worktreeId, path });
+    state.drafts.delete(draftKey(worktreeId, path));
+    updateDirtyIndicators();
+    if (state.document) {
+      void syncLspDocument(worktreeId, path, state.document.content, false);
+    }
+    renderViewer();
+    status(`Discarded unsaved changes for ${path}`);
+  } catch (error) {
+    status(`Could not discard draft: ${errorMessage(error)}`, true);
+  }
+}
+
+function toggleEditMode() {
+  const selection = state.selection;
+  if (!selection || !canToggleEdit()) return;
+  if (selection.kind === "diff") {
+    void openFile("file", selection.path, null, true, { worktreeId: selection.args.worktreeId }, { edit: true });
+    return;
+  }
+  state.editMode = !state.editMode;
+  renderViewer();
+}
+
+function diagnosticsForFile(worktreeId, path) {
+  return state.diagnostics.get(draftKey(worktreeId, path)) ?? [];
+}
+
+function diagnosticsByLine(worktreeId, path) {
+  const map = new Map();
+  for (const diag of diagnosticsForFile(worktreeId, path)) {
+    const existing = map.get(diag.line);
+    if (!existing) {
+      map.set(diag.line, { severity: diag.severity, messages: [diag.message] });
+    } else {
+      if (diag.severity === "error" || (diag.severity === "warning" && existing.severity !== "error")) {
+        existing.severity = diag.severity;
+      }
+      existing.messages.push(diag.message);
+    }
+  }
+  return map;
+}
+
+function nextLspVersion(worktreeId, path) {
+  const key = draftKey(worktreeId, path);
+  const next = (state.lspVersions.get(key) ?? 0) + 1;
+  state.lspVersions.set(key, next);
+  return next;
+}
+
+async function syncLspDocument(worktreeId, path, content, saved) {
+  if (!state.lspEnabled || !worktreeId || !path) return;
+  const version = nextLspVersion(worktreeId, path);
+  try {
+    await invoke("lsp_sync_document", {
+      worktreeId,
+      path,
+      languageId: null,
+      content,
+      version,
+      saved,
+    });
+  } catch (error) {
+    // Server errors are also surfaced in Debug Console logs.
+    void loadDebugLogs();
+  }
+}
+
+function scheduleLspSync(worktreeId, path, content) {
+  if (!state.lspEnabled) return;
+  if (state.lspSyncTimer) clearTimeout(state.lspSyncTimer);
+  state.lspSyncTimer = setTimeout(() => {
+    state.lspSyncTimer = null;
+    void syncLspDocument(worktreeId, path, content, false);
+  }, LSP_SYNC_DEBOUNCE_MS);
+}
+
+function positionFromOffset(text, offset) {
+  const slice = text.slice(0, offset);
+  const parts = slice.split("\n");
+  return { line: parts.length, column: parts.at(-1).length + 1 };
+}
+
+function offsetFromPosition(text, line, column) {
+  const rawLines = text.split("\n");
+  const targetLine = Math.max(1, Math.min(line, rawLines.length));
+  let offset = 0;
+  for (let i = 0; i < targetLine - 1; i++) offset += rawLines[i].length + 1;
+  const col = Math.max(1, Math.min(column, rawLines[targetLine - 1].length + 1));
+  return offset + col - 1;
+}
+
+function renderEditorHighlightAndGutter(text, worktreeId, path, language, highlight, gutter) {
+  const byLine = diagnosticsByLine(worktreeId, path);
+  const rawLines = text.split("\n");
+  const hlFrag = document.createDocumentFragment();
+  const gutterFrag = document.createDocumentFragment();
+  const useKeywords = language !== "text";
+
+  rawLines.forEach((lineText, idx) => {
+    const lineNo = idx + 1;
+    const diag = byLine.get(lineNo);
+
+    const gLine = element("div", null, "editor-gutter-line");
+    if (diag) {
+      gLine.classList.add(diag.severity === "error" ? "has-error" : "has-warning");
+      gLine.title = diag.messages.join("\n");
+      gLine.append(element("span", null, `editor-diag-dot ${diag.severity}`));
+    }
+    gLine.append(element("span", String(lineNo)));
+    gutterFrag.append(gLine);
+
+    const hLine = element("span", null, "editor-highlight-line");
+    if (diag?.severity === "error") hLine.classList.add("diag-error");
+    else if (diag?.severity === "warning") hLine.classList.add("diag-warning");
+    if (!lineText) {
+      hLine.textContent = " ";
+    } else if (!useKeywords) {
+      hLine.textContent = lineText;
+    } else {
+      let offset = 0;
+      for (const match of lineText.matchAll(keywords)) {
+        if (match.index > offset) hLine.append(lineText.slice(offset, match.index));
+        hLine.append(element("span", match[0], "keyword"));
+        offset = match.index + match[0].length;
+      }
+      if (offset < lineText.length) hLine.append(lineText.slice(offset));
+    }
+    hlFrag.append(hLine);
+  });
+
+  gutter.replaceChildren(gutterFrag);
+  highlight.replaceChildren(hlFrag);
+}
+
+function renderCodeEditor(container, selection, result) {
+  const worktreeId = selection.args.worktreeId;
+  const path = selection.path;
+  const draft = state.drafts.get(draftKey(worktreeId, path));
+  const initialText = draft ? draft.content : result.content;
+
+  const shell = element("div", null, "code-editor-shell");
+  const statusStrip = element("div", null, "editor-status-strip");
+  const cursorLabel = element("span", "Ln 1, Col 1");
+  const langLabel = element("span", result.language || "text");
+  const diagSummaryBtn = button("", () => layoutApi?.showDebugConsole(), "editor-lsp-pill");
+  const gotoBtn = button("Go to Def (F12)", () => void triggerGotoDefinition());
+  const hoverBtn = button("Hover", () => void triggerHover());
+  const lspBtn = button("LSP…", () => void openLspDialog());
+
+  statusStrip.append(
+    cursorLabel,
+    langLabel,
+    diagSummaryBtn,
+    element("span", null, "editor-status-spacer"),
+    gotoBtn,
+    hoverBtn,
+    lspBtn,
+  );
+
+  const body = element("div", null, "editor-body");
+  const gutter = element("div", null, "editor-gutter");
+  const surface = element("div", null, "editor-surface");
+  const highlight = element("pre", null, "editor-highlight");
+  highlight.setAttribute("aria-hidden", "true");
+  const textarea = element("textarea", null, "editor-input");
+  textarea.value = initialText;
+  textarea.spellcheck = false;
+  textarea.setAttribute("autocomplete", "off");
+  textarea.setAttribute("autocorrect", "off");
+  textarea.setAttribute("autocapitalize", "off");
+  textarea.setAttribute("aria-label", `Edit ${path}`);
+
+  surface.append(highlight, textarea);
+  body.append(gutter, surface);
+
+  const hoverBox = element("div", null, "editor-hover-box");
+  hoverBox.hidden = true;
+  const hoverText = element("div", null, "editor-hover-text");
+  const hoverClose = button("×", () => { hoverBox.hidden = true; });
+  hoverBox.append(hoverText, hoverClose);
+
+  shell.append(statusStrip, body, hoverBox);
+  container.replaceChildren(shell);
+
+  state.editorElements = {
+    textarea,
+    highlight,
+    gutter,
+    cursorLabel,
+    diagSummaryBtn,
+    hoverBox,
+    hoverText,
+    worktreeId,
+    path,
+    language: result.language,
+  };
+
+  function updateDiagPill() {
+    const items = diagnosticsForFile(worktreeId, path);
+    const errors = items.filter(d => d.severity === "error").length;
+    const warnings = items.filter(d => d.severity === "warning").length;
+    diagSummaryBtn.className = "editor-lsp-pill";
+    if (!state.lspEnabled) {
+      diagSummaryBtn.textContent = "LSP off";
+    } else if (errors > 0) {
+      diagSummaryBtn.classList.add("errors");
+      diagSummaryBtn.textContent = `${errors} err · ${warnings} warn`;
+    } else if (warnings > 0) {
+      diagSummaryBtn.classList.add("warnings");
+      diagSummaryBtn.textContent = `0 err · ${warnings} warn`;
+    } else {
+      diagSummaryBtn.classList.add("active");
+      diagSummaryBtn.textContent = "0 problems";
+    }
+  }
+
+  function updateCursor() {
+    const pos = positionFromOffset(textarea.value, textarea.selectionStart);
+    cursorLabel.textContent = `Ln ${pos.line}, Col ${pos.column}`;
+  }
+
+  function syncScroll() {
+    highlight.scrollTop = textarea.scrollTop;
+    highlight.scrollLeft = textarea.scrollLeft;
+    gutter.scrollTop = textarea.scrollTop;
+  }
+
+  function refreshOverlay() {
+    renderEditorHighlightAndGutter(textarea.value, worktreeId, path, result.language, highlight, gutter);
+    updateDiagPill();
+    syncScroll();
+  }
+
+  textarea.addEventListener("input", () => {
+    const value = textarea.value;
+    scheduleDraftSave(worktreeId, path, value, result.content);
+    scheduleLspSync(worktreeId, path, value);
+    refreshOverlay();
+    updateCursor();
+    const warning = $("warning");
+    if (value !== result.content) {
+      warning.textContent = "Unsaved changes — persisted as draft automatically until saved (Ctrl+S / ⌘S).";
+      warning.hidden = false;
+    } else if (warning.textContent.startsWith("Unsaved changes")) {
+      warning.hidden = true;
+    }
+  });
+
+  textarea.addEventListener("scroll", syncScroll);
+  textarea.addEventListener("click", updateCursor);
+  textarea.addEventListener("keyup", updateCursor);
+
+  textarea.addEventListener("keydown", event => {
+    if (event.isComposing) return;
+    if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      const indent = ["rust", "python", "go"].includes(result.language) ? "    " : "  ";
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      textarea.setRangeText(indent, start, end, "end");
+      textarea.dispatchEvent(new Event("input"));
+      return;
+    }
+    if (event.key === "F12" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      event.preventDefault();
+      void triggerGotoDefinition();
+    }
+  });
+
+  refreshOverlay();
+
+  if (state.pendingJump) {
+    const { line, column } = state.pendingJump;
+    state.pendingJump = null;
+    const offset = offsetFromPosition(textarea.value, line, column || 1);
+    textarea.focus();
+    textarea.setSelectionRange(offset, offset);
+    const lineHeight = 20.8;
+    textarea.scrollTop = Math.max(0, (line - 6) * lineHeight);
+    syncScroll();
+    updateCursor();
+  } else {
+    textarea.focus({ preventScroll: true });
+    updateCursor();
+  }
+}
+
+function refreshActiveEditorDiagnostics() {
+  const ed = state.editorElements;
+  if (!ed) return;
+  renderEditorHighlightAndGutter(
+    ed.textarea.value,
+    ed.worktreeId,
+    ed.path,
+    ed.language,
+    ed.highlight,
+    ed.gutter,
+  );
+  const items = diagnosticsForFile(ed.worktreeId, ed.path);
+  const errors = items.filter(d => d.severity === "error").length;
+  const warnings = items.filter(d => d.severity === "warning").length;
+  ed.diagSummaryBtn.className = "editor-lsp-pill";
+  if (!state.lspEnabled) {
+    ed.diagSummaryBtn.textContent = "LSP off";
+  } else if (errors > 0) {
+    ed.diagSummaryBtn.classList.add("errors");
+    ed.diagSummaryBtn.textContent = `${errors} err · ${warnings} warn`;
+  } else if (warnings > 0) {
+    ed.diagSummaryBtn.classList.add("warnings");
+    ed.diagSummaryBtn.textContent = `0 err · ${warnings} warn`;
+  } else {
+    ed.diagSummaryBtn.classList.add("active");
+    ed.diagSummaryBtn.textContent = "0 problems";
+  }
+}
+
+async function triggerGotoDefinition() {
+  const ed = state.editorElements;
+  if (!ed) return;
+  const pos = positionFromOffset(ed.textarea.value, ed.textarea.selectionStart);
+  try {
+    const locations = await invoke("lsp_goto_definition", {
+      worktreeId: ed.worktreeId,
+      path: ed.path,
+      languageId: null,
+      line: pos.line - 1,
+      character: pos.column - 1,
+    });
+    if (!locations.length) {
+      status("No definition found (ensure the language server is installed in LSP settings).");
+      return;
+    }
+    const target = locations[0];
+    await openFile(
+      "file",
+      target.path,
+      null,
+      true,
+      { worktreeId: target.worktree_id },
+      { edit: true, jump: { line: target.line + 1, column: target.character + 1 } },
+    );
+  } catch (error) {
+    status(`Go to definition failed: ${errorMessage(error)}`, true);
+  }
+}
+
+async function triggerHover() {
+  const ed = state.editorElements;
+  if (!ed) return;
+  const pos = positionFromOffset(ed.textarea.value, ed.textarea.selectionStart);
+  try {
+    const hover = await invoke("lsp_hover", {
+      worktreeId: ed.worktreeId,
+      path: ed.path,
+      languageId: null,
+      line: pos.line - 1,
+      character: pos.column - 1,
+    });
+    if (!hover?.contents) {
+      status("No hover information at cursor.");
+      return;
+    }
+    ed.hoverText.textContent = hover.contents;
+    ed.hoverBox.hidden = false;
+  } catch (error) {
+    status(`Hover failed: ${errorMessage(error)}`, true);
+  }
+}
+
+async function loadWorktreeDiagnostics(worktreeId) {
+  try {
+    const items = await invoke("lsp_get_diagnostics", { worktreeId });
+    for (const key of [...state.diagnostics.keys()]) {
+      if (key.startsWith(`${worktreeId}::`)) state.diagnostics.delete(key);
+    }
+    for (const diag of items) {
+      const key = draftKey(diag.worktree_id, diag.path);
+      if (!state.diagnostics.has(key)) state.diagnostics.set(key, []);
+      state.diagnostics.get(key).push(diag);
+    }
+    renderDebugConsole();
+    refreshActiveEditorDiagnostics();
+  } catch (error) {
+    status(`Could not load diagnostics: ${errorMessage(error)}`, true);
+  }
+}
+
+async function loadDebugLogs() {
+  try {
+    state.debugLogs = await invoke("lsp_get_debug_logs");
+    renderDebugConsole();
+  } catch {
+    // Ignore transient log polling errors.
+  }
+}
+
+async function loadManualEdits(worktreeId) {
+  if (!worktreeId) {
+    state.manualEdits = [];
+    renderDebugConsole();
+    return;
+  }
+  try {
+    state.manualEdits = await invoke("list_manual_edits", { worktreeId });
+    renderDebugConsole();
+  } catch {
+    state.manualEdits = [];
+    renderDebugConsole();
+  }
+}
+
+function activeWorktreeDiagnostics() {
+  const worktreeId = state.worktree?.id;
+  if (!worktreeId) return [];
+  const list = [];
+  for (const [key, items] of state.diagnostics.entries()) {
+    if (key.startsWith(`${worktreeId}::`)) list.push(...items);
+  }
+  const rank = { error: 0, warning: 1, information: 2, hint: 3 };
+  list.sort((a, b) =>
+    (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9)
+    || a.path.localeCompare(b.path)
+    || a.line - b.line
+    || a.column - b.column);
+  return list;
+}
+
+function updateDebugConsoleBadges(allDiags) {
+  const errors = allDiags.filter(d => d.severity === "error").length;
+  const warnings = allDiags.filter(d => d.severity === "warning").length;
+  $("debug-tab-problems").textContent = `Problems (${allDiags.length})`;
+  $("debug-tab-logs").textContent = `Logs (${state.debugLogs.length})`;
+  $("debug-tab-edits").textContent = `AI Edits (.nod/) (${state.manualEdits.length})`;
+  $("diag-filter-error").textContent = `Errors (${errors})`;
+  $("diag-filter-warning").textContent = `Warnings (${warnings})`;
+
+  const activityBtn = $("activity-debug-console");
+  if (!activityBtn) return;
+  let badge = activityBtn.querySelector(".activity-badge");
+  const count = errors > 0 ? errors : warnings;
+  if (count > 0) {
+    if (!badge) {
+      badge = element("span", "", "activity-badge");
+      activityBtn.append(badge);
+    }
+    badge.textContent = count > 99 ? "99+" : String(count);
+    badge.style.background = errors > 0 ? "#c84b53" : "#9e7535";
+  } else if (badge) {
+    badge.remove();
+  }
+}
+
+function renderDiagnosticCard(diag, defaultOpen) {
+  const card = element("details", null, `diag-item diag-${diag.severity}`);
+  card.open = defaultOpen;
+  const summary = element("summary", null, "diag-summary");
+  const sevLabel = diag.severity === "error" ? "ERR"
+    : diag.severity === "warning" ? "WARN"
+    : diag.severity === "information" ? "INFO" : "HINT";
+  summary.append(
+    element("span", sevLabel, `diag-severity ${diag.severity}`),
+    element("span", `${diag.path}:${diag.line}:${diag.column}`, "diag-location"),
+    element("span", diag.message, "diag-message"),
+  );
+  const meta = [diag.source, diag.code].filter(Boolean).join(" ");
+  if (meta) summary.append(element("span", `[${meta}]`, "diag-meta"));
+
+  const body = element("div", null, "diag-body");
+  if (diag.context_lines?.length) {
+    const snippet = element("div", null, "diag-snippet");
+    for (const ctx of diag.context_lines) {
+      const row = element("div", null, `diag-snippet-row${ctx.is_target ? " is-target" : ""}`);
+      row.append(
+        element("span", String(ctx.line), "diag-snippet-line"),
+        element("span", ctx.text),
+      );
+      snippet.append(row);
+      if (ctx.is_target && diag.column > 0) {
+        const spanLen = diag.end_line === diag.line && diag.end_column > diag.column
+          ? Math.min(40, diag.end_column - diag.column) : 1;
+        const pad = " ".repeat(Math.max(0, Math.min(diag.column - 1, 200)));
+        const caretRow = element("div", null, "diag-snippet-row diag-caret-row");
+        caretRow.append(
+          element("span", "", "diag-snippet-line"),
+          element("span", `${pad}${"^".repeat(spanLen)} ${diag.message}`),
+        );
+        snippet.append(caretRow);
+      }
+    }
+    body.append(snippet);
+  }
+
+  const actions = element("div", null, "diag-actions");
+  actions.append(
+    button("Jump to code", () => {
+      void openFile(
+        "file",
+        diag.path,
+        null,
+        true,
+        { worktreeId: diag.worktree_id },
+        { edit: true, jump: { line: diag.line, column: diag.column } },
+      );
+    }),
+    button("Send to terminal", () => {
+      const text = `${diag.path}:${diag.line}:${diag.column} [${sevLabel}] ${diag.message} `;
+      terminalApi?.pasteText(text, layoutApi.showTerminal);
+    }),
+  );
+  body.append(actions);
+  card.append(summary, body);
+  return card;
+}
+
+function renderDebugConsole() {
+  const content = $("debug-console-content");
+  if (!content) return;
+  const allDiags = activeWorktreeDiagnostics();
+  updateDebugConsoleBadges(allDiags);
+
+  $("debug-tab-problems").setAttribute("aria-pressed", String(state.debugTab === "problems"));
+  $("debug-tab-logs").setAttribute("aria-pressed", String(state.debugTab === "logs"));
+  $("debug-tab-edits").setAttribute("aria-pressed", String(state.debugTab === "edits"));
+  $("debug-problems-controls").hidden = state.debugTab !== "problems";
+  $("debug-logs-controls").hidden = state.debugTab !== "logs";
+  $("debug-edits-controls").hidden = state.debugTab !== "edits";
+
+  for (const filter of ["all", "error", "warning"]) {
+    $(`diag-filter-${filter}`).setAttribute("aria-pressed", String(state.diagFilter === filter));
+  }
+
+  if (state.debugTab === "problems") {
+    const filtered = state.diagFilter === "all"
+      ? allDiags
+      : allDiags.filter(d => d.severity === state.diagFilter);
+    if (!filtered.length) {
+      note(content, state.worktree
+        ? "No LSP diagnostics for this worktree. Open a file or install a language server via the LSP button."
+        : "Select a worktree to inspect LSP diagnostics.");
+      return;
+    }
+    const defaultOpen = filtered.length <= 8;
+    const frag = document.createDocumentFragment();
+    for (const diag of filtered) frag.append(renderDiagnosticCard(diag, defaultOpen));
+    content.replaceChildren(frag);
+    return;
+  }
+
+  if (state.debugTab === "logs") {
+    if (!state.debugLogs.length) {
+      note(content, "No console logs yet.");
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const entry of [...state.debugLogs].reverse()) {
+      if (entry.detail) {
+        const item = element("details", null, "log-item");
+        const sum = element("summary", null, "log-summary");
+        sum.append(
+          element("span", entry.level, `log-level ${entry.level}`),
+          element("span", entry.timestamp.slice(11, 19), "log-time"),
+          element("span", entry.source, "log-source"),
+          element("span", entry.message, "diag-message"),
+        );
+        const body = element("pre", entry.detail, "log-detail");
+        item.append(sum, body);
+        frag.append(item);
+      } else {
+        const row = element("div", null, "log-row");
+        row.append(
+          element("span", entry.level, `log-level ${entry.level}`),
+          element("span", entry.timestamp.slice(11, 19), "log-time"),
+          element("span", entry.source, "log-source"),
+          element("span", entry.message, "diag-message"),
+        );
+        frag.append(row);
+      }
+    }
+    content.replaceChildren(frag);
+    return;
+  }
+
+  if (!state.manualEdits.length) {
+    note(content, "No manual edits recorded in .nod/edits/ yet. Edit and save a file in nod to build AI coding context.");
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const rec of state.manualEdits) {
+    const item = element("details", null, "edit-history-item");
+    const sum = element("summary", null, "edit-history-summary");
+    sum.append(
+      element("span", rec.path, "diag-location"),
+      element("span", `+${rec.lines_added} -${rec.lines_removed}`, "diag-meta"),
+      element("span", rec.timestamp.replace("T", " ").replace("Z", " UTC"), "log-time"),
+      rec.note ? element("span", rec.note, "diag-message") : element("span", "", "diag-message"),
+    );
+    const body = element("div", null, "edit-history-body");
+    if (rec.note) body.append(element("p", `Note: ${rec.note}`, "edit-history-note"));
+    body.append(element("pre", rec.unified_diff || "(no diff)", "edit-history-diff"));
+    const actions = element("div", null, "diag-actions");
+    actions.append(
+      button("Open file", () => {
+        if (state.worktree) void openFile("file", rec.path, null, true, { worktreeId: state.worktree.id });
+      }),
+    );
+    body.append(actions);
+    item.append(sum, body);
+    frag.append(item);
+  }
+  content.replaceChildren(frag);
+}
+
+function setAllDebugDetailsOpen(open) {
+  for (const item of $("debug-console-content").querySelectorAll("details")) {
+    item.open = open;
+  }
+}
+
+function setupDebugConsole() {
+  for (const tab of ["problems", "logs", "edits"]) {
+    $(`debug-tab-${tab}`).addEventListener("click", () => {
+      state.debugTab = tab;
+      if (tab === "logs") void loadDebugLogs();
+      if (tab === "edits" && state.worktree) void loadManualEdits(state.worktree.id);
+      renderDebugConsole();
+    });
+  }
+  for (const filter of ["all", "error", "warning"]) {
+    $(`diag-filter-${filter}`).addEventListener("click", () => {
+      state.diagFilter = filter;
+      renderDebugConsole();
+    });
+  }
+  $("debug-collapse-all").addEventListener("click", () => setAllDebugDetailsOpen(false));
+  $("debug-expand-all").addEventListener("click", () => setAllDebugDetailsOpen(true));
+  $("debug-clear-logs").addEventListener("click", async () => {
+    try {
+      await invoke("lsp_clear_debug_logs");
+      state.debugLogs = [];
+      renderDebugConsole();
+    } catch (error) {
+      status(errorMessage(error), true);
+    }
+  });
+  $("debug-refresh-edits").addEventListener("click", () => {
+    if (state.worktree) void loadManualEdits(state.worktree.id);
+  });
+  $("debug-send-latest-md").addEventListener("click", () => {
+    terminalApi?.pasteText(".nod/edits/LATEST.md ", layoutApi.showTerminal);
+  });
+}
+
+async function openLspDialog() {
+  const dialog = $("lsp-dialog");
+  if (!dialog.open) dialog.showModal();
+  await refreshLspServers();
+}
+
+async function refreshLspServers() {
+  const feedback = $("lsp-dialog-status");
+  status("Checking installed language servers…", false, feedback);
+  try {
+    state.lspServers = await invoke("list_lsp_servers");
+    status("", false, feedback);
+    renderLspServerList();
+  } catch (error) {
+    status(errorMessage(error), true, feedback);
+  }
+}
+
+function renderLspServerList() {
+  const list = $("lsp-server-list");
+  const feedback = $("lsp-dialog-status");
+  const frag = document.createDocumentFragment();
+  for (const server of state.lspServers) {
+    const row = element("div", null, "lsp-server-row");
+    const info = element("div", null, "lsp-server-info");
+    const title = element("div", null, "lsp-server-title");
+    title.append(element("span", server.name));
+
+    const badgeText = server.installed
+      ? server.source === "managed" ? "Installed (managed)"
+        : server.source === "custom" ? "Configured (custom)" : "Installed (PATH)"
+      : "Not installed";
+    title.append(element("span", badgeText, `lsp-badge ${server.installed ? "installed" : "missing"}`));
+
+    const runningHere = state.worktree && server.running_worktrees.includes(state.worktree.id);
+    if (runningHere) title.append(element("span", "Running", "lsp-badge running"));
+
+    const meta = element(
+      "div",
+      `${server.languages.join(", ")} · ${server.executable ?? server.install_hint}`,
+      "lsp-server-meta",
+    );
+    info.append(title, meta);
+
+    const actions = element("div", null, "lsp-server-actions");
+    if (server.can_install) {
+      const label = server.source === "managed" ? "Update" : "Download & Install";
+      const installBtn = button(label, async () => {
+        if (state.lspBusy) return;
+        state.lspBusy = true;
+        renderLspServerList();
+        status(`Downloading & installing ${server.id}… (this may take a moment)`, false, feedback);
+        try {
+          await invoke("install_lsp_server", { serverId: server.id });
+          status(`Installed ${server.id}.`, false, feedback);
+          await refreshLspServers();
+          if (state.selection?.kind === "file" && state.selection.args.worktreeId && state.document) {
+            const activeText = state.editorElements?.textarea?.value ?? state.document.content;
+            void syncLspDocument(state.selection.args.worktreeId, state.selection.path, activeText, false);
+          }
+        } catch (error) {
+          status(`Install failed: ${errorMessage(error)}`, true, feedback);
+        } finally {
+          state.lspBusy = false;
+          renderLspServerList();
+        }
+      });
+      installBtn.disabled = state.lspBusy;
+      actions.append(installBtn);
+    }
+    if (server.can_uninstall) {
+      const removeBtn = button("Uninstall", async () => {
+        if (state.lspBusy) return;
+        state.lspBusy = true;
+        renderLspServerList();
+        status(`Removing ${server.id}…`, false, feedback);
+        try {
+          await invoke("uninstall_lsp_server", { serverId: server.id });
+          status(`Removed managed ${server.id}.`, false, feedback);
+          await refreshLspServers();
+        } catch (error) {
+          status(errorMessage(error), true, feedback);
+        } finally {
+          state.lspBusy = false;
+          renderLspServerList();
+        }
+      });
+      removeBtn.disabled = state.lspBusy;
+      actions.append(removeBtn);
+    }
+    if (runningHere) {
+      const restartBtn = button("Restart", async () => {
+        try {
+          await invoke("lsp_restart_server", {
+            worktreeId: state.worktree.id,
+            serverId: server.id,
+          });
+          status(`Restarted ${server.id}.`, false, feedback);
+          await refreshLspServers();
+        } catch (error) {
+          status(errorMessage(error), true, feedback);
+        }
+      });
+      restartBtn.disabled = state.lspBusy;
+      actions.append(restartBtn);
+    }
+
+    row.append(info, actions);
+    frag.append(row);
+  }
+  list.replaceChildren(frag);
+}
+
+function setupLspDialog() {
+  $("open-lsp").addEventListener("click", () => void openLspDialog());
+  $("refresh-lsp").addEventListener("click", () => void refreshLspServers());
+  $("close-lsp").addEventListener("click", () => $("lsp-dialog").close());
+  $("lsp-dialog").addEventListener("cancel", event => {
+    if (state.lspBusy) event.preventDefault();
+  });
 }
 
 function setup() {
   const terminal = setupTerminalPane();
   const shortcuts = setupShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
   const layout = setupLayout(shortcuts.update);
+  terminalApi = terminal;
+  layoutApi = layout;
   if (!invoke) {
     status("Tauri runtime not detected.", true);
     return;
   }
   const settingsReady = layout.ready;
   setupCleanup(terminal.closeWorktreeTabs);
+  setupDebugConsole();
+  setupLspDialog();
   setupViewerSelection((location, path) => terminal.sendLocation(location, path, layout.showTerminal));
   $("root-terminal").addEventListener("click", () => terminal.openHere(layout.showTerminal));
   $("root-editor").addEventListener("click", () => openRepositoryRoot({ editor: $("editor").value }));
@@ -3706,7 +4858,13 @@ function setup() {
   $("pull-requests-poll-default").addEventListener("click", () => {
     void updateProjectPollInterval(null);
   });
-  window.addEventListener("beforeunload", stopAllPullRequestPolling);
+  window.addEventListener("beforeunload", () => {
+    stopAllPullRequestPolling();
+    void flushDraftNow();
+  });
+  $("toggle-edit").addEventListener("click", toggleEditMode);
+  $("save-file").addEventListener("click", () => void saveCurrentFile());
+  $("discard-draft").addEventListener("click", () => void discardCurrentDraft());
   $("refresh-changes").addEventListener("click", refreshChangedFiles);
   $("refresh-project-tree").addEventListener("click", async () => {
     const projectId = state.project?.id;
@@ -3758,7 +4916,7 @@ function setup() {
   });
 
   window.addEventListener("keydown", event => {
-    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open) return;
+    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open || $("lsp-dialog").open) return;
     if (shortcuts.handle(event)) return;
     const mac = /Mac/.test(navigator.platform);
     if (!event.isComposing && !document.querySelector("dialog[open]")
@@ -3813,8 +4971,28 @@ function setup() {
   const workspaceListener = webview.listen("nod:workspace-changed", ({ payload }) => {
     void settingsReady.then(() => refreshRepository(true, payload.select_project_id));
   }).catch(error => status(errorMessage(error), true));
-  void Promise.all([settingsReady, workspaceListener])
-    .then(() => refreshRepository(true, null, { allPullRequests: true }));
+  const diagnosticsListener = webview.listen("nod:lsp-diagnostics", ({ payload }) => {
+    const key = draftKey(payload.worktree_id, payload.path);
+    if (payload.diagnostics?.length) state.diagnostics.set(key, payload.diagnostics);
+    else state.diagnostics.delete(key);
+    renderDebugConsole();
+    refreshActiveEditorDiagnostics();
+    if (!state.editMode && state.selection?.kind === "file"
+      && state.selection.args.worktreeId === payload.worktree_id
+      && state.selection.path === payload.path) {
+      renderViewer(true);
+    }
+  }).catch(error => status(errorMessage(error), true));
+  const debugLogListener = webview.listen("nod:debug-log", ({ payload }) => {
+    state.debugLogs.push(payload);
+    if (state.debugLogs.length > 500) state.debugLogs.shift();
+    renderDebugConsole();
+  }).catch(error => status(errorMessage(error), true));
+  void Promise.all([settingsReady, workspaceListener, diagnosticsListener, debugLogListener])
+    .then(() => {
+      void loadDebugLogs();
+      return refreshRepository(true, null, { allPullRequests: true });
+    });
 }
 
 setup();

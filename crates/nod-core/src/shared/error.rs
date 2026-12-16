@@ -24,6 +24,8 @@ pub enum AppError {
     Pty(String),
     #[error("external editor failed: {0}")]
     ExternalEditorFailed(String),
+    #[error("lsp error: {0}")]
+    Lsp(String),
 }
 
 #[cfg(test)]

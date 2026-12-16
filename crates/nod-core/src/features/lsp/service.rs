@@ -1,8 +1,18 @@
-//! Reserved LSP manager interface (post-MVP). Nothing implements it yet and
-//! no language server process is ever started in the MVP.
+//! Pure LSP protocol framing, built-in server registry, URI helpers, and diagnostic formatting.
 
-use super::model::{LspLocation, LspServerConfig};
+use serde_json::Value;
+
+use super::model::{
+    BuiltinLspSpec, DiagnosticContextLine, DiagnosticSeverity, LspDiagnostic, LspInstallKind,
+    LspLocation, LspServerConfig, DIAGNOSTIC_CONTEXT_RADIUS, MAX_DIAGNOSTIC_LINE_CHARS,
+};
 use crate::shared::error::AppError;
+use crate::shared::rel_path::validate_rel_path;
+
+pub const RUST_ANALYZER_ID: &str = "rust-analyzer";
+pub const TYPESCRIPT_LSP_ID: &str = "typescript-language-server";
+pub const GOPLS_ID: &str = "gopls";
+pub const PYRIGHT_ID: &str = "pyright";
 
 pub trait LspManager: Send + Sync {
     /// Server configuration used for `language_id`, if any.
@@ -13,6 +23,436 @@ pub trait LspManager: Send + Sync {
 
     /// Stops every running server.
     fn shutdown_all(&self);
+}
+
+/// Built-in allowlisted LSP servers that nod can download/install and run.
+pub fn builtin_lsp_servers() -> Vec<BuiltinLspSpec> {
+    vec![
+        BuiltinLspSpec {
+            id: RUST_ANALYZER_ID.into(),
+            name: "rust-analyzer (Rust)".into(),
+            languages: vec!["rust".into()],
+            binary_name: "rust-analyzer".into(),
+            args: Vec::new(),
+            install_kind: LspInstallKind::GithubRelease,
+            install_hint: "Downloads official rust-analyzer binary from GitHub Releases".into(),
+        },
+        BuiltinLspSpec {
+            id: TYPESCRIPT_LSP_ID.into(),
+            name: "typescript-language-server (TS / JS)".into(),
+            languages: vec![
+                "typescript".into(),
+                "typescriptreact".into(),
+                "javascript".into(),
+                "javascriptreact".into(),
+            ],
+            binary_name: "typescript-language-server".into(),
+            args: vec!["--stdio".into()],
+            install_kind: LspInstallKind::NpmPackage,
+            install_hint: "Installs isolated via npm into nod's managed LSP folder".into(),
+        },
+        BuiltinLspSpec {
+            id: GOPLS_ID.into(),
+            name: "gopls (Go)".into(),
+            languages: vec!["go".into()],
+            binary_name: "gopls".into(),
+            args: vec!["serve".into()],
+            install_kind: LspInstallKind::GoInstall,
+            install_hint: "Installs isolated via `go install` into nod's managed LSP folder".into(),
+        },
+        BuiltinLspSpec {
+            id: PYRIGHT_ID.into(),
+            name: "pyright (Python)".into(),
+            languages: vec!["python".into()],
+            binary_name: "pyright-langserver".into(),
+            args: vec!["--stdio".into()],
+            install_kind: LspInstallKind::NpmPackage,
+            install_hint: "Installs isolated via npm into nod's managed LSP folder".into(),
+        },
+    ]
+}
+
+/// Finds a built-in LSP spec by its identifier.
+pub fn find_builtin_server(id: &str) -> Option<BuiltinLspSpec> {
+    builtin_lsp_servers().into_iter().find(|spec| spec.id == id)
+}
+
+/// Maps a worktree-relative file path to an LSP `languageId`.
+pub fn lsp_language_id_for_path(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("typescriptreact"),
+        "js" | "mjs" | "cjs" => Some("javascript"),
+        "jsx" => Some("javascriptreact"),
+        "go" => Some("go"),
+        "py" | "pyi" => Some("python"),
+        "json" | "jsonc" => Some("json"),
+        "c" | "h" => Some("c"),
+        "cc" | "cpp" | "cxx" | "hpp" => Some("cpp"),
+        "lua" => Some("lua"),
+        _ => None,
+    }
+}
+
+/// Returns the built-in server ID handling `language_id`, if any.
+pub fn builtin_server_id_for_language(language_id: &str) -> Option<&'static str> {
+    match language_id {
+        "rust" => Some(RUST_ANALYZER_ID),
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => {
+            Some(TYPESCRIPT_LSP_ID)
+        }
+        "go" => Some(GOPLS_ID),
+        "python" => Some(PYRIGHT_ID),
+        _ => None,
+    }
+}
+
+/// Official GitHub Release asset URL and archive kind for `rust-analyzer`.
+pub fn rust_analyzer_release_asset(
+    os: &str,
+    arch: &str,
+) -> Result<(&'static str, &'static str), AppError> {
+    match (os, arch) {
+        ("windows", "x86_64") => Ok((
+            "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-x86_64-pc-windows-msvc.zip",
+            "zip",
+        )),
+        ("windows", "aarch64") => Ok((
+            "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-aarch64-pc-windows-msvc.zip",
+            "zip",
+        )),
+        ("macos", "aarch64") => Ok((
+            "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-aarch64-apple-darwin.gz",
+            "gz",
+        )),
+        ("macos", "x86_64") => Ok((
+            "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-x86_64-apple-darwin.gz",
+            "gz",
+        )),
+        ("linux", "x86_64") => Ok((
+            "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-x86_64-unknown-linux-gnu.gz",
+            "gz",
+        )),
+        ("linux", "aarch64") => Ok((
+            "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-aarch64-unknown-linux-gnu.gz",
+            "gz",
+        )),
+        _ => Err(AppError::Lsp(format!(
+            "no prebuilt rust-analyzer archive for {os}/{arch}"
+        ))),
+    }
+}
+
+/// Encodes a JSON-RPC payload with the LSP `Content-Length` header.
+pub fn encode_jsonrpc_message(body: &str) -> Vec<u8> {
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let mut out = Vec::with_capacity(header.len() + body.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+/// Attempts to parse one complete LSP JSON-RPC frame from `buffer`.
+///
+/// Returns `Ok(Some((json_body, consumed_bytes)))` when a full frame is present,
+/// or `Ok(None)` when more bytes are needed.
+pub fn decode_jsonrpc_frame(buffer: &[u8]) -> Result<Option<(String, usize)>, AppError> {
+    let Some(header_end) = find_header_end(buffer) else {
+        return Ok(None);
+    };
+    let header_bytes = &buffer[..header_end];
+    let header_str = std::str::from_utf8(header_bytes)
+        .map_err(|_| AppError::Lsp("non-UTF-8 LSP header".into()))?;
+    let mut content_length: Option<usize> = None;
+    for line in header_str.split("\r\n") {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = Some(
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| AppError::Lsp("invalid Content-Length header".into()))?,
+                );
+            }
+        }
+    }
+    let length =
+        content_length.ok_or_else(|| AppError::Lsp("missing Content-Length header".into()))?;
+    let body_start = header_end + 4;
+    let body_end = body_start
+        .checked_add(length)
+        .ok_or_else(|| AppError::Lsp("Content-Length overflow".into()))?;
+    if buffer.len() < body_end {
+        return Ok(None);
+    }
+    let body = String::from_utf8(buffer[body_start..body_end].to_vec())
+        .map_err(|_| AppError::Lsp("non-UTF-8 LSP payload".into()))?;
+    Ok(Some((body, body_end)))
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+/// Converts a normalized absolute path (`C:/foo/bar` or `/foo/bar`) to a `file://` URI.
+pub fn path_to_file_uri(abs_path: &str) -> String {
+    let normalized = abs_path.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    if normalized.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for (idx, byte) in normalized.bytes().enumerate() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~')
+            || (idx == 1 && byte == b':');
+        if keep {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(hex_upper(byte >> 4));
+            encoded.push(hex_upper(byte & 0x0f));
+        }
+    }
+    encoded
+}
+
+/// Converts a `file://` URI into a validated worktree-relative path, or `None` if outside.
+pub fn file_uri_to_rel_path(uri: &str, worktree_root: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let decoded = percent_decode(rest)?;
+    let mut path = decoded.replace('\\', "/");
+    // On Windows, `file:///C:/...` decodes to `/C:/...`.
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        path.remove(0);
+    }
+    let norm_path = normalize_drive_upper(&path);
+    let norm_root = normalize_drive_upper(&worktree_root.replace('\\', "/"))
+        .trim_end_matches('/')
+        .to_owned();
+
+    let rel = if is_windows_drive_path(&norm_root) {
+        let lower_path = norm_path.to_ascii_lowercase();
+        let lower_root = norm_root.to_ascii_lowercase();
+        if !lower_path.starts_with(&lower_root) {
+            return None;
+        }
+        norm_path[norm_root.len()..].strip_prefix('/')?
+    } else {
+        norm_path.strip_prefix(&norm_root)?.strip_prefix('/')?
+    };
+
+    if rel.is_empty() || validate_rel_path(rel).is_err() {
+        return None;
+    }
+    Some(rel.to_owned())
+}
+
+fn normalize_drive_upper(path: &str) -> String {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_lowercase() && b[1] == b':' {
+        let mut out = path[..1].to_ascii_uppercase();
+        out.push_str(&path[1..]);
+        out
+    } else {
+        path.to_owned()
+    }
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn hex_upper(nibble: u8) -> char {
+    char::from(b"0123456789ABCDEF"[usize::from(nibble)])
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = from_hex(bytes[i + 1])?;
+            let lo = from_hex(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn from_hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Extracts surrounding source lines around `target_line` (1-based) with `radius` context lines.
+pub fn extract_context_lines(
+    source: &str,
+    target_line: usize,
+    radius: usize,
+) -> Vec<DiagnosticContextLine> {
+    if source.is_empty() || target_line == 0 {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = source
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let clamped = target_line.min(lines.len());
+    let start = clamped.saturating_sub(radius).max(1);
+    let end = (clamped + radius).min(lines.len());
+    (start..=end)
+        .map(|line_no| {
+            let raw = lines[line_no - 1];
+            let text: String = raw.chars().take(MAX_DIAGNOSTIC_LINE_CHARS).collect();
+            DiagnosticContextLine {
+                line: line_no,
+                text,
+                is_target: line_no == target_line,
+            }
+        })
+        .collect()
+}
+
+/// Parses an LSP `textDocument/publishDiagnostics` params object into `LspDiagnostic` records.
+pub fn parse_publish_diagnostics(
+    params: &Value,
+    worktree_id: &str,
+    worktree_root: &str,
+    source_text: Option<&str>,
+) -> Option<(String, Vec<LspDiagnostic>)> {
+    let uri = params.get("uri")?.as_str()?;
+    let rel_path = file_uri_to_rel_path(uri, worktree_root)?;
+    let items = params.get("diagnostics")?.as_array()?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let range = item.get("range")?;
+        let start = range.get("start")?;
+        let end = range.get("end").unwrap_or(start);
+        let line = start.get("line")?.as_u64()? as usize + 1;
+        let column = start.get("character")?.as_u64()? as usize + 1;
+        let end_line = end.get("line").and_then(Value::as_u64).unwrap_or(0) as usize + 1;
+        let end_column = end.get("character").and_then(Value::as_u64).unwrap_or(0) as usize + 1;
+        let severity = DiagnosticSeverity::from_lsp(item.get("severity").and_then(Value::as_u64));
+        let message = item
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let code = item.get("code").and_then(|c| match c {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let context_lines = source_text
+            .map(|text| extract_context_lines(text, line, DIAGNOSTIC_CONTEXT_RADIUS))
+            .unwrap_or_default();
+        out.push(LspDiagnostic {
+            worktree_id: worktree_id.to_owned(),
+            path: rel_path.clone(),
+            severity,
+            line,
+            column,
+            end_line: end_line.max(line),
+            end_column,
+            code,
+            source,
+            message,
+            context_lines,
+        });
+    }
+    Some((rel_path, out))
+}
+
+/// Parses an LSP `textDocument/definition` response result into `LspLocation` items.
+pub fn parse_definition_locations(
+    result: &Value,
+    worktree_id: &str,
+    worktree_root: &str,
+) -> Vec<LspLocation> {
+    let mut out = Vec::new();
+    match result {
+        Value::Object(_) => {
+            if let Some(loc) = parse_one_location(result, worktree_id, worktree_root) {
+                out.push(loc);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(loc) = parse_one_location(item, worktree_id, worktree_root) {
+                    out.push(loc);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_one_location(item: &Value, worktree_id: &str, worktree_root: &str) -> Option<LspLocation> {
+    let (uri, range) = if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+        (uri, item.get("range")?)
+    } else {
+        // LocationLink format
+        (
+            item.get("targetUri")?.as_str()?,
+            item.get("targetSelectionRange")
+                .or_else(|| item.get("targetRange"))?,
+        )
+    };
+    let path = file_uri_to_rel_path(uri, worktree_root)?;
+    let start = range.get("start")?;
+    Some(LspLocation {
+        worktree_id: worktree_id.to_owned(),
+        path,
+        line: start.get("line")?.as_u64()? as u32,
+        character: start.get("character")?.as_u64()? as u32,
+    })
+}
+
+/// Extracts plain/markdown text from an LSP `textDocument/hover` response.
+pub fn parse_hover_contents(result: &Value) -> Option<String> {
+    let contents = result.get("contents")?;
+    match contents {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(obj) => obj.get("value").and_then(Value::as_str).map(str::to_owned),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Object(obj) => {
+                        obj.get("value").and_then(Value::as_str).map(str::to_owned)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n\n"))
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -60,5 +500,82 @@ mod tests {
             serde_json::from_str::<LspServerConfig>(&json).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn jsonrpc_framing_round_trips_and_handles_partial_reads() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        let encoded = encode_jsonrpc_message(body);
+        assert!(decode_jsonrpc_frame(&encoded[..10]).unwrap().is_none());
+        assert!(decode_jsonrpc_frame(&encoded[..encoded.len() - 1])
+            .unwrap()
+            .is_none());
+        let (decoded, consumed) = decode_jsonrpc_frame(&encoded).unwrap().unwrap();
+        assert_eq!(decoded, body);
+        assert_eq!(consumed, encoded.len());
+    }
+
+    #[test]
+    fn file_uri_converts_windows_and_unix_paths_with_spaces() {
+        assert_eq!(
+            path_to_file_uri("C:/Users/me/my app/src/main.rs"),
+            "file:///C:/Users/me/my%20app/src/main.rs"
+        );
+        assert_eq!(
+            file_uri_to_rel_path(
+                "file:///c%3A/Users/me/my%20app/src/main.rs",
+                "C:/Users/me/my app"
+            )
+            .as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            file_uri_to_rel_path("file:///repo/src/lib.rs", "/repo").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert!(file_uri_to_rel_path("file:///other/lib.rs", "/repo").is_none());
+    }
+
+    #[test]
+    fn parses_publish_diagnostics_with_surrounding_code_context() {
+        let source = "fn a() {}\nfn b() {\n    let x: i32 = \"bad\";\n    println!(\"{x}\");\n}\n";
+        let params = serde_json::json!({
+            "uri": "file:///C:/repo/src/main.rs",
+            "diagnostics": [{
+                "range": {
+                    "start": { "line": 2, "character": 19 },
+                    "end": { "line": 2, "character": 24 }
+                },
+                "severity": 1,
+                "code": "E0308",
+                "source": "rustc",
+                "message": "mismatched types"
+            }]
+        });
+        let (path, diags) =
+            parse_publish_diagnostics(&params, "a1b2c3d4e5f60708", "C:/repo", Some(source))
+                .unwrap();
+        assert_eq!(path, "src/main.rs");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].line, 3);
+        assert_eq!(diags[0].column, 20);
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(diags[0].code.as_deref(), Some("E0308"));
+        assert!(diags[0]
+            .context_lines
+            .iter()
+            .any(|l| l.line == 3 && l.is_target && l.text.contains("let x")));
+    }
+
+    #[test]
+    fn builtin_catalog_covers_four_major_languages() {
+        assert_eq!(builtin_lsp_servers().len(), 4);
+        assert_eq!(lsp_language_id_for_path("src/main.rs"), Some("rust"));
+        assert_eq!(
+            lsp_language_id_for_path("web/app.tsx"),
+            Some("typescriptreact")
+        );
+        assert_eq!(lsp_language_id_for_path("cmd/main.go"), Some("go"));
+        assert_eq!(lsp_language_id_for_path("script.py"), Some("python"));
     }
 }

@@ -297,7 +297,10 @@ fn render_template(settings: &AppSettings) -> Result<String, AppError> {
             "\"project_poll_intervals\"" => Some("Per-project CI polling interval overrides in minutes (keyed by normalized root_dir)."),
             "\"shortcuts\"" => Some("Keyboard shortcuts: modifiers (Ctrl, Alt, Shift, Meta, Mod = Ctrl or Cmd) + KeyboardEvent.code."),
             "\"send_to_terminal\"" => Some("Shortcut for sending the selected line location to the terminal."),
+            "\"save\"" => Some("Shortcut for saving the current edited file (default Mod+KeyS = Ctrl+S / Cmd+S)."),
             "\"send_template\"" => Some("Terminal paste format: {path} is required; {start}, {end}, {lines} and {at} are optional."),
+            "\"lsp\"" => Some("Language Server Protocol support. Built-in servers can be installed from the LSP dialog; custom servers can be added under servers."),
+            "\"edit_history\"" => Some("Records manual edits saved in nod into <worktree>/.nod/edits/ for AI coding context."),
             _ => None,
         });
         if let Some(comment) = comment {
@@ -433,6 +436,7 @@ mod tests {
     "back" : "Alt+ArrowLeft", // back
     "forward": "Alt+ArrowRight",
     "send_to_terminal": "Mod+Shift+KeyL",
+    "save": "Mod+KeyS",
     "custom": [1, 2,],
   },
   "unknown": {"answer": 42},
@@ -525,10 +529,12 @@ mod tests {
         let layout = serde_json::to_string(&defaults["layout"]).unwrap();
         let terminal = serde_json::to_string(&defaults["terminal"]).unwrap();
         let cleanup = serde_json::to_string(&defaults["worktree_cleanup"]).unwrap();
+        let lsp = serde_json::to_string(&defaults["lsp"]).unwrap();
+        let edit_history = serde_json::to_string(&defaults["edit_history"]).unwrap();
         let original = SETTINGS
             .replace(
                 "  \"github\": {\"enabled\": true},",
-                &format!("  \"worktree_cleanup\": {cleanup},\n  \"github\": {github},"),
+                &format!("  \"worktree_cleanup\": {cleanup},\n  \"lsp\": {lsp},\n  \"edit_history\": {edit_history},\n  \"github\": {github},"),
             )
             .replace(
                 "  \"version\": 1,",

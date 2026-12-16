@@ -9,6 +9,8 @@ use super::settings_repo::{utf8_without_bom, write_template, SETTINGS_FILE};
 
 pub(super) const PROJECTS_FILE: &str = "projects.json";
 pub(crate) const STATE_DIR: &str = "state";
+pub(crate) const DRAFTS_DIR: &str = "drafts";
+pub(crate) const LSP_DIR: &str = "lsp";
 const LEGACY_SETTINGS: &str = "settings.json";
 
 pub fn config_dir() -> Result<PathBuf, AppError> {

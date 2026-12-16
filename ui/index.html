@@ -17,6 +17,7 @@
     <div class="toolbar">
       <button id="find-file" type="button">Find file <kbd>⌘/Ctrl P</kbd></button>
       <button id="find-text" type="button">Find in files <kbd>⌘/Ctrl ⇧ F</kbd></button>
+      <button id="open-lsp" type="button" title="Manage and install Language Servers (LSP)">LSP</button>
       <button id="open-shortcuts" class="icon-button" type="button" aria-label="Shortcuts" title="Shortcuts" aria-expanded="false" aria-controls="shortcuts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h1m4 0h1m4 0h1M6 12h1m4 0h1m4 0h1M7 15h10"/></svg></button>
       <button id="open-settings" class="icon-button" type="button" aria-label="Settings" title="Settings" aria-expanded="false" aria-controls="settings-dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--surface)"/><circle cx="15" cy="12" r="2" fill="var(--surface)"/><circle cx="10" cy="18" r="2" fill="var(--surface)"/></svg></button>
     </div>
@@ -61,7 +62,12 @@
             <button id="history-forward" type="button" aria-label="Forward" disabled>→</button>
           </div>
           <div id="viewer-path">Review</div>
+          <span id="unsaved-badge" class="unsaved-badge" hidden>Unsaved</span>
           <div class="toolbar">
+            <button id="toggle-edit" type="button" aria-pressed="false" disabled>Edit</button>
+            <input id="edit-note" type="text" maxlength="500" placeholder="Note for .nod/ AI log…" aria-label="Optional note for .nod manual edit log" hidden>
+            <button id="save-file" type="button" hidden>Save</button>
+            <button id="discard-draft" type="button" hidden>Discard</button>
             <button id="toggle-blame" type="button" aria-pressed="false" disabled>Annotate</button>
             <div id="md-modes" class="segments" role="group" aria-label="Markdown view" hidden>
               <button id="md-source" type="button" aria-pressed="true">Source</button>
@@ -174,6 +180,35 @@
       </div>
       <div id="terminal-status" role="status"></div>
     </section>
+    <section id="panel-debug-console" class="panel" aria-labelledby="debug-console-title" hidden>
+      <header class="section-bar debug-console-bar">
+        <div class="toolbar">
+          <h2 id="debug-console-title">Debug Console</h2>
+          <div class="segments" role="group" aria-label="Debug console view">
+            <button id="debug-tab-problems" type="button" aria-pressed="true">Problems (0)</button>
+            <button id="debug-tab-logs" type="button" aria-pressed="false">Logs (0)</button>
+            <button id="debug-tab-edits" type="button" aria-pressed="false">AI Edits (.nod/)</button>
+          </div>
+        </div>
+        <div class="toolbar" id="debug-problems-controls">
+          <div class="segments" role="group" aria-label="Diagnostic severity filter">
+            <button id="diag-filter-all" type="button" aria-pressed="true">All</button>
+            <button id="diag-filter-error" type="button" aria-pressed="false">Errors</button>
+            <button id="diag-filter-warning" type="button" aria-pressed="false">Warnings</button>
+          </div>
+          <button id="debug-collapse-all" type="button">Collapse all</button>
+          <button id="debug-expand-all" type="button">Expand all</button>
+        </div>
+        <div class="toolbar" id="debug-logs-controls" hidden>
+          <button id="debug-clear-logs" type="button">Clear</button>
+        </div>
+        <div class="toolbar" id="debug-edits-controls" hidden>
+          <button id="debug-refresh-edits" type="button">Refresh</button>
+          <button id="debug-send-latest-md" type="button" title="Paste .nod/edits/LATEST.md path into terminal for AI coding">Send .nod/edits/LATEST.md</button>
+        </div>
+      </header>
+      <div id="debug-console-content" class="debug-console-content"></div>
+    </section>
   </div>
   <footer id="status" role="status">Loading repository…</footer>
   <template id="panel-icons">
@@ -183,6 +218,7 @@
     <span data-icon="project-tree"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h6l2 2h6v5H3zM6 11v9h6m-6-5h6m2-1h6v3h-6zm0 5h6v3h-6z"/></svg></span>
     <span data-icon="terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span>
     <span data-icon="pull-requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17v-6a6 6 0 0 0-6-6m2-2-2 2 2 2"/></svg></span>
+    <span data-icon="debug-console"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></span>
   </template>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
@@ -207,6 +243,13 @@
         <div id="settings-github">
           <label><input id="github-enabled" type="checkbox"> GitHub integration (gh CLI)</label>
           <label>CI polling interval (min, 0 = off) <input id="github-poll-interval" type="number" min="0" max="60" step="1" required></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Editor &amp; LSP</legend>
+        <div id="settings-editor-lsp">
+          <label><input id="lsp-enabled" type="checkbox"> Enable LSP diagnostics &amp; navigation</label>
+          <label><input id="edit-history-enabled" type="checkbox"> Record manual edits to .nod/edits/ for AI coding</label>
         </div>
       </fieldset>
       <div class="toolbar settings-actions">
@@ -255,6 +298,8 @@
       <button id="bind-forward" type="button" aria-label="Change Forward shortcut"></button>
       <span>Send to terminal</span>
       <button id="bind-send_to_terminal" type="button" aria-label="Change Send to terminal shortcut"></button>
+      <span>Save file</span>
+      <button id="bind-save" type="button" aria-label="Change Save file shortcut"></button>
     </div>
     <p id="shortcut-status" role="status">Select a shortcut, then press a new key combination.</p>
     <button id="reset-shortcuts" type="button">Reset defaults</button>
@@ -279,6 +324,18 @@
       <button id="terminal-rename-cancel" type="button">Cancel</button>
       <button type="submit">Save</button>
     </form>
+  </dialog>
+  <dialog id="lsp-dialog" aria-labelledby="lsp-dialog-title">
+    <header class="section-bar">
+      <h2 id="lsp-dialog-title">Language Servers (LSP)</h2>
+      <div class="toolbar">
+        <button id="refresh-lsp" type="button">Refresh</button>
+        <button id="close-lsp" type="button">Close</button>
+      </div>
+    </header>
+    <p id="lsp-dialog-status" role="status"></p>
+    <div id="lsp-server-list"></div>
+    <p class="lsp-hint">Custom language servers can also be configured under <code>lsp.servers</code> in <code>settings.jsonc</code>.</p>
   </dialog>
 </body>
 </html>

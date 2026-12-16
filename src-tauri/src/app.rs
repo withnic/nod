@@ -13,6 +13,8 @@ use nod_core::features::diff::model::{
     TreeEntry,
 };
 use nod_core::features::diff::service::DiffService;
+use nod_core::features::edit::model::{DraftEntry, EditSaveResult, ManualEditRecord};
+use nod_core::features::edit::service::EditService;
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort, service::EditorService};
 use nod_core::features::github::model::{PullRequestCheckoutResult, PullRequestListResponse};
 use nod_core::features::github::service::GithubService;
@@ -43,7 +45,9 @@ use nod_core::AppError;
 use crate::infra::app_dirs;
 use crate::infra::browser_opener::BrowserOpener;
 use crate::infra::clock::SystemClock;
+use crate::infra::draft_repo::DraftRepo;
 use crate::infra::editor_launcher::EditorLauncher;
+use crate::infra::file_editor::WorktreeFileEditor;
 use crate::infra::folder_opener::FolderOpener;
 use crate::infra::folder_picker::{FolderPicker, NativeFolderPicker};
 use crate::infra::gh_runner::GhRunner;
@@ -62,17 +66,29 @@ struct Project {
     cleanup: CleanupService,
     diff: Arc<DiffService>,
     viewed: Arc<ViewedService>,
+    edit: EditService,
     root: RootService,
 }
 
 impl Project {
-    fn new(location: RepoLocation, state_dir: &Path, clock: Arc<dyn Clock>) -> Self {
+    fn new(
+        location: RepoLocation,
+        state_dir: &Path,
+        drafts_dir: &Path,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let git = Arc::new(GitRunner::new(&location.git_dir));
         let viewed = Arc::new(ViewedService::new(
             Arc::new(ViewedRepo::with_state_dir(state_dir, &location.root_dir)),
             clock.clone(),
             &location.root_dir,
         ));
+        let edit = EditService::new(
+            Arc::new(DraftRepo::with_drafts_dir(drafts_dir, &location.root_dir)),
+            Arc::new(WorktreeFileEditor::new()),
+            clock.clone(),
+            &location.root_dir,
+        );
         let fs = Arc::new(WorktreeFs::new());
         let diff = Arc::new(DiffService::new(git.clone(), fs.clone(), viewed.clone()));
         let root = RootService::new(fs, Arc::new(RootConfig));
@@ -91,6 +107,7 @@ impl Project {
             cleanup,
             diff,
             viewed,
+            edit,
             root,
         }
     }
@@ -180,6 +197,7 @@ pub struct NodService {
     projects_store: Arc<dyn ProjectsStore>,
     folder_picker: Arc<dyn FolderPicker>,
     state_dir: PathBuf,
+    drafts_dir: PathBuf,
     clock: Arc<dyn Clock>,
     search: SearchService,
     editor: EditorService,
@@ -209,7 +227,11 @@ impl NodService {
         let store = Arc::new(ProjectsRepo::with_base_dir(&data_dir));
         Self::load_workspace(
             &[],
-            (&data_dir.join(app_dirs::STATE_DIR), &config_dir),
+            (
+                &data_dir.join(app_dirs::STATE_DIR),
+                &data_dir.join(app_dirs::DRAFTS_DIR),
+                &config_dir,
+            ),
             store,
             Arc::new(SystemClock),
             Arc::new(EditorLauncher),
@@ -244,9 +266,10 @@ impl NodService {
         folder_picker: Arc<dyn FolderPicker>,
     ) -> Result<Self, AppError> {
         let locations = detect_repositories(paths)?;
+        let drafts_dir = state_dir.join(app_dirs::DRAFTS_DIR);
         Self::load_workspace(
             &locations,
-            (state_dir, state_dir),
+            (state_dir, &drafts_dir, state_dir),
             projects_store,
             clock,
             editor,
@@ -257,7 +280,7 @@ impl NodService {
 
     fn load_workspace(
         initial: &[RepoLocation],
-        (state_dir, config_dir): (&Path, &Path),
+        (state_dir, drafts_dir, config_dir): (&Path, &Path, &Path),
         projects_store: Arc<dyn ProjectsStore>,
         clock: Arc<dyn Clock>,
         editor: Arc<dyn EditorPort>,
@@ -287,6 +310,7 @@ impl NodService {
             projects_store,
             folder_picker,
             state_dir: state_dir.to_path_buf(),
+            drafts_dir: drafts_dir.to_path_buf(),
             clock,
             search: SearchService::new(Arc::new(Searcher)),
             editor: EditorService::new(editor, Arc::new(FolderOpener)),
@@ -356,7 +380,12 @@ impl NodService {
             return project;
         }
         let root = location.root_dir.clone();
-        let project = Arc::new(Project::new(location, &self.state_dir, self.clock.clone()));
+        let project = Arc::new(Project::new(
+            location,
+            &self.state_dir,
+            &self.drafts_dir,
+            self.clock.clone(),
+        ));
         projects.insert(root, Arc::downgrade(&project));
         project
     }
@@ -1022,5 +1051,74 @@ impl NodService {
     ) -> Result<(), AppError> {
         let (_, wt) = self.resolve_worktree(label, worktree_id)?;
         self.editor.open(&wt.path, path, editor)
+    }
+
+    pub fn worktree_info(&self, label: &str, worktree_id: &str) -> Result<WorktreeInfo, AppError> {
+        Ok(self.resolve_worktree(label, worktree_id)?.1)
+    }
+
+    pub fn save_worktree_file(
+        &self,
+        label: &str,
+        worktree_id: &str,
+        path: &str,
+        content: &str,
+        note: Option<&str>,
+    ) -> Result<EditSaveResult, AppError> {
+        let (project, wt) = self.resolve_worktree(label, worktree_id)?;
+        let record_history = self
+            .settings
+            .load()
+            .map(|s| s.edit_history.enabled)
+            .unwrap_or(true);
+        project.edit.save_file(
+            &wt.id,
+            &wt.path,
+            &wt.branch,
+            path,
+            content,
+            note,
+            record_history,
+        )
+    }
+
+    pub fn list_worktree_drafts(
+        &self,
+        label: &str,
+        worktree_id: &str,
+    ) -> Result<Vec<DraftEntry>, AppError> {
+        let (project, wt) = self.resolve_worktree(label, worktree_id)?;
+        project.edit.list_drafts(&wt.id)
+    }
+
+    pub fn save_worktree_draft(
+        &self,
+        label: &str,
+        worktree_id: &str,
+        path: &str,
+        content: String,
+        base_hash: String,
+    ) -> Result<DraftEntry, AppError> {
+        let (project, wt) = self.resolve_worktree(label, worktree_id)?;
+        project.edit.save_draft(&wt.id, path, content, base_hash)
+    }
+
+    pub fn discard_worktree_draft(
+        &self,
+        label: &str,
+        worktree_id: &str,
+        path: &str,
+    ) -> Result<(), AppError> {
+        let (project, wt) = self.resolve_worktree(label, worktree_id)?;
+        project.edit.discard_draft(&wt.id, path)
+    }
+
+    pub fn list_manual_edits(
+        &self,
+        label: &str,
+        worktree_id: &str,
+    ) -> Result<Vec<ManualEditRecord>, AppError> {
+        let (project, wt) = self.resolve_worktree(label, worktree_id)?;
+        project.edit.list_manual_edits(&wt.path)
     }
 }
