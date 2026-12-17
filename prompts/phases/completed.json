@@ -160,6 +160,16 @@
       "status": "completed",
       "at": "2026-12-17T04:05:28Z",
       "source": "manual"
+    },
+    "24_worktree_terminal_ci_logs_and_inline_batch_prompt": {
+      "status": "completed",
+      "at": "2026-12-17T14:17:41Z",
+      "source": "manual"
+    },
+    "25_worktree_push": {
+      "status": "completed",
+      "at": "2026-12-17T14:41:04Z",
+      "source": "manual"
     }
   }
 }

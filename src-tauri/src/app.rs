@@ -16,10 +16,13 @@ use nod_core::features::diff::service::DiffService;
 use nod_core::features::edit::model::{DraftEntry, EditSaveResult, ManualEditRecord};
 use nod_core::features::edit::service::EditService;
 use nod_core::features::editor::{model::ExternalEditor, port::EditorPort, service::EditorService};
-use nod_core::features::github::model::{PullRequestCheckoutResult, PullRequestListResponse};
+use nod_core::features::github::model::{
+    CiFailureLogResult, PullRequestCheckoutResult, PullRequestListResponse,
+};
 use nod_core::features::github::service::GithubService;
 use nod_core::features::repo::model::{
-    project_tree_worktrees, CommitInfo, ProjectContext, RepoContext, WorkspaceContext, WorktreeInfo,
+    project_tree_worktrees, CommitInfo, ProjectContext, RepoContext, WorkspaceContext,
+    WorktreeInfo, WorktreePushResult,
 };
 use nod_core::features::repo::port::ProjectsStore;
 use nod_core::features::repo::projects::{
@@ -802,6 +805,38 @@ impl NodService {
 
     pub fn open_github_url(&self, url: &str) -> Result<(), AppError> {
         self.github.open_github_url(url)
+    }
+
+    pub fn get_ci_failure_log(
+        &self,
+        label: &str,
+        project_id: &str,
+        run_id: u64,
+        workflow_name: Option<String>,
+        check_names: Vec<String>,
+    ) -> Result<CiFailureLogResult, AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        self.github
+            .get_ci_failure_log(&project.repo, run_id, workflow_name, check_names)
+    }
+
+    pub fn rerun_failed_ci(
+        &self,
+        label: &str,
+        project_id: &str,
+        run_id: u64,
+    ) -> Result<(), AppError> {
+        let project = self.resolve_project(label, project_id)?;
+        self.github.rerun_failed_ci(&project.repo, run_id)
+    }
+
+    pub fn push_worktree(
+        &self,
+        label: &str,
+        worktree_id: &str,
+    ) -> Result<WorktreePushResult, AppError> {
+        let (project, _) = self.resolve_worktree(label, worktree_id)?;
+        project.repo.push_worktree(worktree_id)
     }
 
     /// `target_id` is a `worktree_id` (`Worktree`) or a `project_id`

@@ -58,6 +58,14 @@ pub struct WorktreeInfo {
     pub base_commit_sha: String, // default_branch との merge-base ハッシュ（未解決時は空文字）
     pub is_main: bool,
     pub is_locked: bool,
+    #[serde(default)]
+    pub is_detached: bool,       // detached HEAD のとき true
+    #[serde(default)]
+    pub has_upstream: bool,      // 追跡先があり [gone] でないとき true
+    #[serde(default)]
+    pub ahead_count: usize,      // 追跡先より先行しているコミット数
+    #[serde(default)]
+    pub behind_count: usize,     // 追跡先より遅れているコミット数
     pub dirty_count: usize,      // 未コミット変更ファイル数（Staged+Unstaged+Untracked）
     pub viewed_count: usize,     // Uncommitted スコープでの viewed 済みファイル数
     pub updated_at: String,      // RFC3339 (UTC)
@@ -311,6 +319,7 @@ pub struct LspServerConfig {
 * `add_project_via_dialog() -> Result<Option<ProjectContext>, AppError>`（OS ネイティブフォルダ選択ダイアログ経由でプロジェクトを追加・永続化。キャンセル時は `None`）
 * `remove_project(project_id: String) -> Result<(), AppError>`（登録済みプロジェクトを取り外して永続化）
 * `list_worktree_commits(worktree_id: String) -> Result<Vec<CommitInfo>, AppError>`
+* `push_worktree(worktree_id: String) -> Result<WorktreePushResult, AppError>`（仕様 017。`--force` なし・フック無効で対象 worktree のブランチを push。upstream 未設定時は `origin` または単一リモートへ `--set-upstream`）
 * `list_worktree_diff(worktree_id: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<Vec<DiffFileSummary>, AppError>`
 * `get_diff_file_detail(worktree_id: String, path: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<DiffDetail, AppError>`
 * `get_file_blame(worktree_id: String, path: String, scope: DiffScopeType, target_ref: Option<String>) -> Result<Vec<BlameLine>, AppError>`（オンデマンド `git blame --porcelain`）
@@ -322,10 +331,12 @@ pub struct LspServerConfig {
 * `get_app_settings() -> Result<SettingsResponse, AppError>`
 * `save_app_settings(settings: Option<AppSettings>, changes: Option<SettingsChanges>) -> Result<SettingsResponse, AppError>`。`settings` または `changes` のどちらかを指定する。ダイアログ・パネルは変更対象の `layout`・`github`（`GithubChanges` による部分更新、プロジェクト別上書きの削除は `null`）・`shortcuts` を `changes` で渡し、Core が読み込みから保存までを直列化する。`SettingsResponse` は `AppSettings` の各フィールドと復旧時の `recovery_backup`（退避ファイル名）を持つ。
 * `open_settings_in_editor(editor: ExternalEditor) -> Result<Option<String>, AppError>`（復旧時は退避ファイル名を返す）
-* **GitHub PR IPC**（すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
+* **GitHub PR / CI IPC**（すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
   * `list_pull_requests(project_id: String) -> Result<PullRequestListResponse, AppError>`（`gh` がない・未ログイン・GitHub のリポジトリでない・worktree がない場合はエラーにせず `status` で返す）
   * `checkout_pull_request(project_id: String, number: u64) -> Result<PullRequestCheckoutResult, AppError>`（対応する worktree があればそれを返し、なければ取り込む）
   * `update_pull_request_worktree(worktree_id: String) -> Result<(), AppError>`（`pr/<番号>` の worktree のみ。未コミットの変更があれば `InvalidInput`、fast-forward できなければ `GitCommandFailed`）
+  * `get_ci_failure_log(project_id: String, run_id: u64) -> Result<CiFailureLogResult, AppError>`（仕様 016。`gh run view <run_id> --log-failed` の出力からエラー行と前後文脈のみを上限付きで抽出して返す）
+  * `rerun_failed_ci(project_id: String, run_id: u64) -> Result<(), AppError>`（仕様 016。`gh run rerun <run_id> --failed` で失敗ジョブのみを再実行する）
 * **片付け IPC**（仕様 012。すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
   * `list_cleanup_candidates(project_id: String, fetch: bool) -> Result<CleanupPlan, AppError>`（`fetch` が真なら先に `git fetch --all --prune`。fetch・`gh` の失敗はエラーにせず `CleanupPlan.fetch` / `github` で返す）
   * `delete_cleanup_items(project_id: String, targets: Vec<CleanupTarget>) -> Result<CleanupResult, AppError>`（`targets` は 1〜200 件。Core が分類を取り直し、`Selectable` のものだけを消す。対象ごとの結果は `Deleted` / `Skipped` / `Failed` と分類済みの理由で返す）
@@ -365,12 +376,30 @@ pub enum GithubStatus { Ok, GhNotFound, NotAuthenticated, NotGithubRepo, NoWorkt
 pub enum ReviewDecision { Approved, ChangesRequested, ReviewRequired, None }          // snake_case
 pub enum CiState { Success, Failure, Pending, None }                                   // snake_case
 
+pub struct FailedCiCheck {
+    pub name: String,
+    pub workflow_name: String,
+    pub url: Option<String>,
+    pub run_id: Option<u64>,
+    pub job_id: Option<u64>,
+}
+
+pub struct CiFailureLogResult {
+    pub run_id: u64,
+    pub excerpt: String,                   // ANSI・タイムスタンプ除去済みエラー抜粋（最大 120 行 / 6KB）
+    pub total_lines: usize,
+    pub excerpt_lines: usize,
+    pub truncated: bool,
+}
+
 pub struct PullRequestSummary {
     pub number: u64,
     pub title: String,
     pub author: String,                    // login（取得できなければ空文字）
     pub url: String,
     pub ci_url: Option<String>,            // 失敗→実行中のチェックの github.com の URL、なければ <url>/checks。ci_state == none なら None
+    #[serde(default)]
+    pub failed_checks: Vec<FailedCiCheck>, // 失敗したチェック一覧（Actions の run_id / job_id を含む）
     pub head_ref: String,
     pub head_sha: String,
     pub base_ref: String,

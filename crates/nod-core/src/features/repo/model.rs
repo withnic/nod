@@ -53,6 +53,18 @@ pub struct WorktreeInfo {
     /// True when the worktree has the default branch checked out.
     pub is_main: bool,
     pub is_locked: bool,
+    /// True when the worktree is on a detached HEAD.
+    #[serde(default)]
+    pub is_detached: bool,
+    /// True when the local branch tracks an existing remote upstream.
+    #[serde(default)]
+    pub has_upstream: bool,
+    /// Commits ahead of the configured upstream (`0` when no upstream).
+    #[serde(default)]
+    pub ahead_count: usize,
+    /// Commits behind the configured upstream (`0` when no upstream).
+    #[serde(default)]
+    pub behind_count: usize,
     /// Staged + unstaged + untracked file count (untracked capped at [`MAX_UNTRACKED_FILES`]).
     pub dirty_count: usize,
     /// Viewed files in the uncommitted scope.
@@ -70,6 +82,48 @@ pub struct CommitInfo {
     /// RFC3339 (UTC).
     pub authored_at: String,
     pub is_merge: bool,
+}
+
+/// Tracking metadata for a local branch (`refs/heads/<name>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchTrackInfo {
+    pub name: String,
+    pub upstream_remote: Option<String>,
+    pub upstream_ref: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub upstream_gone: bool,
+}
+
+/// Result of pushing a worktree branch to its remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreePushResult {
+    pub worktree_id: String,
+    pub branch: String,
+    pub remote: String,
+    pub set_upstream: bool,
+}
+
+/// Parses `git for-each-ref` `%(upstream:track)` into `(ahead, behind, gone)`.
+pub fn parse_upstream_track(track: &str) -> (usize, usize, bool) {
+    let trimmed = track.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return (0, 0, false);
+    };
+    if inner == "gone" {
+        return (0, 0, true);
+    }
+    let mut ahead = 0;
+    let mut behind = 0;
+    for part in inner.split(',') {
+        let token = part.trim();
+        if let Some(rest) = token.strip_prefix("ahead ") {
+            ahead = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = token.strip_prefix("behind ") {
+            behind = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind, false)
 }
 
 /// One record of `git worktree list --porcelain`.
