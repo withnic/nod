@@ -1726,6 +1726,7 @@ async function openFile(kind, path, search = null, record = true, source = null,
     state.allDiffs = null;
     updateAllDiffsButton();
   }
+  layoutApi?.showViewer();
   const worktree = projectForWorktree(args.worktreeId)?.repo.worktrees.find(tree => tree.id === args.worktreeId);
   const request = ++state.viewRequest;
   const listRequest = state.listRequest;
@@ -2481,6 +2482,7 @@ function toggleAllDiffs() {
 
 // Shows every file of state.changes in the viewer; diffs fill in as they load.
 function openAllDiffs() {
+  layoutApi?.showViewer();
   const args = diffArgs();
   const request = ++state.viewRequest;
   state.allDiffs = { request, results: new Map(), collapsed: new Set(), current: null };
@@ -2750,12 +2752,6 @@ async function search(event) {
 }
 
 function setupTerminalPane() {
-  const pane = $("panel-terminal");
-  const newTab = $("terminal-new");
-  const tabList = $("terminal-tabs");
-  const viewport = $("terminal-content");
-  const body = viewport.parentElement;
-  const feedback = $("terminal-status");
   const renameDialog = $("terminal-rename");
   const titleInput = $("terminal-title-input");
   const encoder = new TextEncoder();
@@ -2769,13 +2765,23 @@ function setupTerminalPane() {
     ["#f0de93", "#2b281b"],
     ["#c0c7fe", "#20243a"],
   ];
-  const tabs = [];
-  let active = null;
+  const panes = new Map();
+  let focusedPane = null;
   let renaming = null;
   let nextTab = 0;
+  let nextTabId = 0;
+  let nextPaneId = 0;
   let sentMessageTimer;
 
   const isWindows = /Win/.test(navigator.platform) || /Windows/.test(navigator.userAgent);
+
+  function notifyTerminalsChanged() {
+    window.dispatchEvent(new Event("nod:terminals-changed"));
+  }
+
+  function isPaneVisible(pane) {
+    return Boolean(pane && !pane.element.hidden && pane.element.isConnected);
+  }
 
   function setTabVisibility(tab, isActive) {
     tab.output.classList.toggle("is-inactive", !isActive);
@@ -2783,42 +2789,57 @@ function setupTerminalPane() {
     tab.output.setAttribute("aria-hidden", String(!isActive));
   }
 
-  function updateControls(focus = false) {
-    newTab.disabled = !invoke || !terminalTarget();
-    body.style.backgroundColor = active?.background ?? "";
-    for (const tab of tabs) {
-      tab.select.setAttribute("aria-pressed", String(tab === active));
-      setTabVisibility(tab, tab === active);
+  function updatePaneControls(pane, focus = false) {
+    pane.newTab.disabled = !invoke || !terminalTarget();
+    pane.body.style.backgroundColor = pane.active?.background ?? "";
+    for (const tab of pane.tabs) {
+      tab.select.setAttribute("aria-pressed", String(tab === pane.active));
+      setTabVisibility(tab, tab === pane.active);
       tab.close.disabled = tab.phase === "closing";
     }
-    const message = active?.message || (!active
+    const message = pane.active?.message || (!pane.active
       ? (state.root ? "Open a terminal tab in the Repository Root."
         : state.worktree ? "Open a terminal tab for the selected worktree." : "Select a worktree to open a terminal.")
       : "");
-    status(message, active?.isError ?? false, feedback);
-    if (focus && !pane.hidden) {
-      if (active?.phase === "starting" || active?.phase === "running") active.term.focus();
-      else if (active) active.select.focus({ preventScroll: true });
-      else if (!newTab.disabled) newTab.focus({ preventScroll: true });
+    status(message, pane.active?.isError ?? false, pane.feedback);
+    if (focus && isPaneVisible(pane)) {
+      if (pane.active?.phase === "starting" || pane.active?.phase === "running") pane.active.term.focus();
+      else if (pane.active) pane.active.select.focus({ preventScroll: true });
+      else if (!pane.newTab.disabled) pane.newTab.focus({ preventScroll: true });
     }
   }
 
-  function selectTab(tab) {
-    active = tab;
-    updateControls(true);
+  function updateAllPanes() {
+    for (const pane of panes.values()) updatePaneControls(pane);
+  }
+
+  function selectTab(pane, tab, focus = true) {
+    pane.active = tab;
+    if (focus) focusedPane = pane;
+    updatePaneControls(pane, focus);
     if (tab) {
-      void resizeTab(tab);
-      if (!pane.hidden) tab.term.refresh(0, tab.term.rows - 1);
+      void resizeTab(pane, tab);
+      if (isPaneVisible(pane)) tab.term.refresh(0, tab.term.rows - 1);
     }
+    notifyTerminalsChanged();
   }
 
   function setTitle(tab, title) {
+    tab.title = title;
     tab.select.textContent = title;
     tab.select.title = title + " · " + tab.worktreePath;
     tab.rename.setAttribute("aria-label", "Rename " + title);
     tab.close.setAttribute("aria-label", "Close " + title);
     tab.term.textarea?.setAttribute("aria-label", title + " terminal input");
     tab.output.setAttribute("aria-label", title + " shell output");
+    notifyTerminalsChanged();
+  }
+
+  function openRenameDialog(tab) {
+    renaming = tab;
+    titleInput.value = tab.title || tab.select.textContent;
+    renameDialog.showModal();
+    titleInput.select();
   }
 
   $("terminal-rename-form").addEventListener("submit", event => {
@@ -2834,7 +2855,7 @@ function setupTerminalPane() {
   function tabStatus(tab, message, isError = false) {
     tab.message = message;
     tab.isError = isError;
-    if (tab === active) updateControls();
+    if (tab.pane && tab === tab.pane.active) updatePaneControls(tab.pane);
   }
 
   function endTab(tab) {
@@ -2842,6 +2863,7 @@ function setupTerminalPane() {
     tab.phase = "ended";
     tab.term.options.disableStdin = true;
     tabStatus(tab, "Shell exited.");
+    notifyTerminalsChanged();
   }
 
   function reportOperationError(tab, error) {
@@ -2893,12 +2915,14 @@ function setupTerminalPane() {
       if (tab.phase !== "starting") return;
       tab.phase = "running";
       tabStatus(tab, "");
-      void resizeTab(tab);
+      if (tab.pane) void resizeTab(tab.pane, tab);
+      notifyTerminalsChanged();
     } catch (error) {
       if (tab.phase === "closing") return;
       tab.phase = "ended";
       tab.term.options.disableStdin = true;
       tabStatus(tab, errorMessage(error), true);
+      notifyTerminalsChanged();
     }
   }
 
@@ -2918,23 +2942,29 @@ function setupTerminalPane() {
       tab.phase = "ended";
       tab.closing = null;
       tabStatus(tab, errorMessage(error), true);
+      notifyTerminalsChanged();
       return false;
     }
-    const index = tabs.indexOf(tab);
-    tabs.splice(index, 1);
-    tab.select.parentElement.remove();
-    observer.unobserve(tab.output);
+    const pane = tab.pane;
+    const index = pane ? pane.tabs.indexOf(tab) : -1;
+    if (pane && index !== -1) pane.tabs.splice(index, 1);
+    tab.controls.remove();
+    pane?.observer.unobserve(tab.output);
     tab.term.dispose();
     tab.output.remove();
-    if (active === tab) selectTab(tabs[index] ?? tabs.at(-1) ?? null);
-    else updateControls();
+    if (pane) {
+      if (pane.active === tab) selectTab(pane, pane.tabs[index] ?? pane.tabs.at(-1) ?? null, false);
+      else updatePaneControls(pane);
+    }
+    notifyTerminalsChanged();
     return true;
   }
 
-  function openTab() {
+  function openTab(pane = focusedPane ?? primaryPane) {
+    if (!pane) return null;
     const target = terminalTarget();
-    if (newTab.disabled || !target
-      || (target.kind === "worktree" && state.cleanup?.deletingWorktreeIds?.has(target.id))) return;
+    if (pane.newTab.disabled || !target
+      || (target.kind === "worktree" && state.cleanup?.deletingWorktreeIds?.has(target.id))) return null;
     const [accent, background] = palette[nextTab % palette.length];
     const worktreeLabel = target.label;
     const label = worktreeLabel + " · " + ++nextTab;
@@ -2951,19 +2981,18 @@ function setupTerminalPane() {
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     const tab = {
-      output, term, fit, background, worktreeId: target.kind === "worktree" ? target.id : null,
+      id: "term-tab-" + ++nextTabId,
+      pane,
+      output, term, fit, accent, background,
+      title: label,
+      worktreeId: target.kind === "worktree" ? target.id : null,
       worktreePath: target.path, worktreeLabel,
       phase: "starting",
       message: "Starting shell…",
       writes: Promise.resolve(),
     };
-    tab.select = button(label, () => selectTab(tab), "terminal-tab-title");
-    tab.rename = button("✎", () => {
-      renaming = tab;
-      titleInput.value = tab.select.textContent;
-      renameDialog.showModal();
-      titleInput.select();
-    }, "terminal-tab-rename");
+    tab.select = button(label, () => selectTab(tab.pane, tab, true), "terminal-tab-title");
+    tab.rename = button("✎", () => openRenameDialog(tab), "terminal-tab-rename");
     tab.rename.title = "Rename terminal";
     tab.close = button("×", () => void closeTab(tab), "terminal-tab-close");
     tab.close.title = "Close terminal";
@@ -2973,28 +3002,29 @@ function setupTerminalPane() {
     controls.append(tab.select, tab.rename, tab.close);
     tab.controls = controls;
     setupTabReorder(tab);
-    tabList.append(controls);
-    viewport.append(output);
-    if (active) setTabVisibility(active, false);
+    pane.tabList.append(controls);
+    pane.viewport.append(output);
+    if (pane.active) setTabVisibility(pane.active, false);
     term.open(output);
     term.onData(text => sendText(tab, text));
     setupClipboard(tab);
     term.onBinary(text => sendInput(tab, Array.from(text, char => char.charCodeAt(0))));
+    pane.tabs.push(tab);
     setTitle(tab, label);
-    tabs.push(tab);
     tab.size = dimensions(tab);
     term.resize(tab.size.cols, tab.size.rows);
     tab.starting = startTab(tab, target);
-    selectTab(tab);
-    observer.observe(output);
+    selectTab(pane, tab, true);
+    pane.observer.observe(output);
     controls.scrollIntoView({ block: "nearest", inline: "nearest" });
+    return tab;
   }
 
-  async function resizeTab(tab) {
-    if (tab.resizing || tab !== active || tab.phase !== "running" || pane.hidden) return;
+  async function resizeTab(pane, tab) {
+    if (tab.resizing || tab !== pane.active || tab.phase !== "running" || !isPaneVisible(pane)) return;
     tab.resizing = true;
     try {
-      while (tab === active && tab.phase === "running" && !pane.hidden) {
+      while (tab === pane.active && tab.phase === "running" && isPaneVisible(pane)) {
         const size = dimensions(tab);
         if (size.cols === tab.size.cols && size.rows === tab.size.rows) break;
         tab.size = size;
@@ -3053,26 +3083,29 @@ function setupTerminalPane() {
 
     controls.addEventListener("pointermove", event => {
       if (!drag || event.pointerId !== drag.pointerId) return;
+      const pane = tab.pane;
+      if (!pane) return;
       if (!drag.active) {
         if (Math.abs(event.clientX - drag.startX) < 6) return;
         drag.active = true;
         controls.setPointerCapture(event.pointerId);
         controls.classList.add("is-dragging");
-        tabList.classList.add("is-reordering");
+        pane.tabList.classList.add("is-reordering");
       }
-      const currentIndex = tabs.indexOf(tab);
+      const currentIndex = pane.tabs.indexOf(tab);
       if (currentIndex === -1) return;
       let targetIndex = 0;
-      for (const other of tabs) {
+      for (const other of pane.tabs) {
         if (other === tab) continue;
         const rect = other.controls.getBoundingClientRect();
         if (event.clientX > rect.left + rect.width / 2) targetIndex += 1;
       }
       if (targetIndex !== currentIndex) {
-        tabs.splice(currentIndex, 1);
-        tabs.splice(targetIndex, 0, tab);
-        const nextSibling = tabs[targetIndex + 1]?.controls ?? null;
-        tabList.insertBefore(controls, nextSibling);
+        pane.tabs.splice(currentIndex, 1);
+        pane.tabs.splice(targetIndex, 0, tab);
+        const nextSibling = pane.tabs[targetIndex + 1]?.controls ?? null;
+        pane.tabList.insertBefore(controls, nextSibling);
+        notifyTerminalsChanged();
       }
     });
 
@@ -3085,7 +3118,7 @@ function setupTerminalPane() {
           controls.releasePointerCapture(event.pointerId);
         }
         controls.classList.remove("is-dragging");
-        tabList.classList.remove("is-reordering");
+        tab.pane?.tabList.classList.remove("is-reordering");
         suppressClick = true;
         setTimeout(() => { suppressClick = false; }, 0);
       }
@@ -3101,18 +3134,174 @@ function setupTerminalPane() {
     }, { capture: true });
   }
 
-  newTab.addEventListener("click", openTab);
-  window.addEventListener("nod:worktree-changed", () => updateControls());
-  const observer = new ResizeObserver(() => {
-    if (active) void resizeTab(active);
-  });
-  observer.observe(viewport);
-  updateControls();
+  function registerPane({ element: paneEl, bar, newTab, tabList, viewport, feedback, isPrimary }) {
+    const id = "terminal-" + ++nextPaneId;
+    const body = viewport.parentElement;
+    const pane = {
+      id,
+      isPrimary,
+      element: paneEl,
+      bar,
+      newTab,
+      tabList,
+      viewport,
+      body,
+      feedback,
+      tabs: [],
+      active: null,
+      observer: null,
+    };
+    pane.observer = new ResizeObserver(() => {
+      if (pane.active) void resizeTab(pane, pane.active);
+    });
+    pane.observer.observe(viewport);
+    newTab.addEventListener("click", () => openTab(pane));
+    const markFocused = () => {
+      if (focusedPane !== pane) {
+        focusedPane = pane;
+        notifyTerminalsChanged();
+      }
+    };
+    paneEl.addEventListener("pointerdown", markFocused, { capture: true });
+    paneEl.addEventListener("focusin", markFocused);
+    paneEl.addEventListener("nod:terminal-shown", () => {
+      notifyPaneShown(id, true);
+    });
+    panes.set(id, pane);
+    if (!focusedPane) focusedPane = pane;
+    updatePaneControls(pane);
+    return pane;
+  }
 
-  pane.addEventListener("nod:terminal-shown", () => {
-    if (!tabs.length && !newTab.disabled) openTab();
-    else selectTab(active);
+  const primaryPane = registerPane({
+    element: $("panel-terminal"),
+    bar: $("panel-terminal").querySelector(".terminal-bar"),
+    newTab: $("terminal-new"),
+    tabList: $("terminal-tabs"),
+    viewport: $("terminal-content"),
+    feedback: $("terminal-status"),
+    isPrimary: true,
   });
+
+  function createSplitPane() {
+    const paneEl = element("section", null, "panel terminal-pane");
+    paneEl.setAttribute("aria-label", "Terminal");
+    const bar = element("div", null, "terminal-bar");
+    const newTab = element("button", null, "icon-button terminal-new");
+    newTab.type = "button";
+    newTab.setAttribute("aria-label", "New tab");
+    newTab.title = "New tab";
+    const plusSvg = $("terminal-new").querySelector("svg");
+    if (plusSvg) newTab.append(plusSvg.cloneNode(true));
+    const tabList = element("div", null, "terminal-tabs");
+    tabList.setAttribute("role", "group");
+    tabList.setAttribute("aria-label", "Terminal sessions");
+    bar.append(newTab, tabList);
+    const body = element("div", null, "terminal-body");
+    const viewport = element("div", null, "terminal-content");
+    body.append(viewport);
+    const feedback = element("div", null, "terminal-status");
+    feedback.setAttribute("role", "status");
+    paneEl.append(bar, body, feedback);
+    const pane = registerPane({ element: paneEl, bar, newTab, tabList, viewport, feedback, isPrimary: false });
+    notifyTerminalsChanged();
+    return pane.id;
+  }
+
+  function transferTabs(sourcePane, targetPane) {
+    if (!sourcePane || !targetPane || sourcePane === targetPane) return;
+    const moved = sourcePane.tabs.splice(0);
+    const previousActive = sourcePane.active;
+    sourcePane.active = null;
+    for (const tab of moved) {
+      sourcePane.observer.unobserve(tab.output);
+      tab.pane = targetPane;
+      targetPane.tabs.push(tab);
+      targetPane.tabList.append(tab.controls);
+      targetPane.viewport.append(tab.output);
+      targetPane.observer.observe(tab.output);
+      setTabVisibility(tab, false);
+    }
+    if (!targetPane.active && moved.length) {
+      targetPane.active = previousActive ?? moved[0];
+    }
+    updatePaneControls(sourcePane);
+    updatePaneControls(targetPane);
+    if (targetPane.active && isPaneVisible(targetPane)) {
+      void resizeTab(targetPane, targetPane.active);
+      targetPane.active.term.refresh(0, targetPane.active.term.rows - 1);
+    }
+  }
+
+  function removeSplitPane(paneId, fallbackPaneId = primaryPane.id) {
+    const pane = panes.get(paneId);
+    if (!pane || pane.isPrimary) return;
+    const target = panes.get(fallbackPaneId) ?? primaryPane;
+    if (pane.tabs.length) transferTabs(pane, target);
+    pane.observer.disconnect();
+    pane.element.remove();
+    panes.delete(paneId);
+    if (focusedPane === pane) focusedPane = target;
+    notifyTerminalsChanged();
+  }
+
+  function notifyPaneShown(paneId, autoOpen = true) {
+    const pane = panes.get(paneId);
+    if (!pane) return;
+    updatePaneControls(pane);
+    if (autoOpen && !pane.tabs.length && !pane.newTab.disabled) openTab(pane);
+    else selectTab(pane, pane.active, true);
+  }
+
+  function refreshVisiblePanes() {
+    for (const pane of panes.values()) {
+      if (!isPaneVisible(pane)) continue;
+      updatePaneControls(pane);
+      if (pane.active) {
+        void resizeTab(pane, pane.active);
+        pane.active.term.refresh(0, pane.active.term.rows - 1);
+      }
+    }
+  }
+
+  function findTabById(tabId) {
+    for (const pane of panes.values()) {
+      const tab = pane.tabs.find(item => item.id === tabId);
+      if (tab) return { pane, tab };
+    }
+    return null;
+  }
+
+  function activeTab() {
+    if (focusedPane?.active) return focusedPane.active;
+    for (const pane of panes.values()) {
+      if (isPaneVisible(pane) && pane.active) return pane.active;
+    }
+    for (const pane of panes.values()) {
+      if (pane.active) return pane.active;
+    }
+    return null;
+  }
+
+  function getSnapshot() {
+    return [...panes.values()].map(pane => ({
+      paneId: pane.id,
+      isPrimary: pane.isPrimary,
+      visible: isPaneVisible(pane),
+      isFocused: pane === focusedPane,
+      tabs: pane.tabs.map(tab => ({
+        id: tab.id,
+        title: tab.title,
+        accent: tab.accent,
+        worktreeLabel: tab.worktreeLabel,
+        worktreePath: tab.worktreePath,
+        phase: tab.phase,
+        isActive: tab === pane.active,
+      })),
+    }));
+  }
+
+  window.addEventListener("nod:worktree-changed", updateAllPanes);
 
   function sendText(tab, text) {
     if (text) sendInput(tab, Array.from(encoder.encode(text)));
@@ -3201,17 +3390,18 @@ function setupTerminalPane() {
 
   // "Terminal here": always a new tab for the current selection, showing the pane first.
   function openHere(showTerminal) {
-    if (newTab.disabled) return;
-    if (pane.hidden) {
-      const count = tabs.length;
+    const targetPane = (focusedPane && isPaneVisible(focusedPane)) ? focusedPane : primaryPane;
+    if (targetPane.newTab.disabled) return;
+    if (!isPaneVisible(targetPane)) {
+      const count = targetPane.tabs.length;
       showTerminal(); // opens the first tab itself when there was none
-      if (tabs.length > count) return;
+      if (targetPane.tabs.length > count) return;
     }
-    openTab();
+    openTab(targetPane);
   }
 
   function sendLocation(location, worktreePath, showTerminal) {
-    const tab = active;
+    const tab = activeTab();
     clearTimeout(sentMessageTimer);
     if (tab?.phase !== "running") {
       status("Open a terminal tab first", true);
@@ -3222,7 +3412,7 @@ function setupTerminalPane() {
       status("This path contains control characters and cannot be sent", true);
       return;
     }
-    if (pane.hidden) showTerminal();
+    if (!isPaneVisible(tab.pane)) showTerminal(tab.pane.id);
     else tab.term.focus();
     tab.term.paste(text);
     const message = absolute ? `Sent as an absolute path to a tab in ${tab.worktreeLabel}` : "";
@@ -3235,22 +3425,50 @@ function setupTerminalPane() {
   }
 
   function pasteText(text, showTerminal) {
-    const tab = active;
+    const tab = activeTab();
     if (tab?.phase !== "running") {
       status("Open a terminal tab first", true);
       return;
     }
-    if (pane.hidden) showTerminal();
+    if (!isPaneVisible(tab.pane)) showTerminal(tab.pane.id);
     else tab.term.focus();
     tab.term.paste(text);
   }
 
   async function closeWorktreeTabs(ids) {
-    const matching = tabs.filter(tab => ids.has(tab.worktreeId));
+    const matching = [...panes.values()].flatMap(pane => pane.tabs.filter(tab => ids.has(tab.worktreeId)));
     const closed = await Promise.all(matching.map(closeTab));
     return new Set(matching.filter((_, index) => !closed[index]).map(tab => tab.worktreeId));
   }
-  return { sendLocation, pasteText, openHere, closeWorktreeTabs };
+
+  return {
+    primaryPaneId: primaryPane.id,
+    getPaneElement: paneId => panes.get(paneId)?.element ?? null,
+    getPaneBar: paneId => panes.get(paneId)?.bar ?? null,
+    createSplitPane,
+    removeSplitPane,
+    transferTabsById: (fromId, toId) => transferTabs(panes.get(fromId), panes.get(toId)),
+    notifyPaneShown,
+    refreshVisiblePanes,
+    getSnapshot,
+    openTabInPane: paneId => openTab(panes.get(paneId) ?? primaryPane),
+    focusTab: tabId => {
+      const found = findTabById(tabId);
+      if (found) selectTab(found.pane, found.tab, true);
+    },
+    renameTab: tabId => {
+      const found = findTabById(tabId);
+      if (found) openRenameDialog(found.tab);
+    },
+    closeTabById: tabId => {
+      const found = findTabById(tabId);
+      if (found) void closeTab(found.tab);
+    },
+    sendLocation,
+    pasteText,
+    openHere,
+    closeWorktreeTabs,
+  };
 }
 
 const historyShortcutDefaults = { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" };
@@ -3448,8 +3666,20 @@ function setupShortcuts(loadShortcuts, saveShortcuts) {
   return { update, handle };
 }
 
-function setupLayout(updateShortcuts) {
+function setupLayout(updateShortcuts, terminal) {
   const sides = ["left", "right", "top", "bottom"];
+  const groupOrder = ["top", "left", "bottom", "right"];
+  const sideLabels = { top: "Top", left: "Left", bottom: "Bottom", right: "Right" };
+  const MIN_HORIZONTAL_DOCK_SIZE = 120;
+  const MIN_VERTICAL_DOCK_SIZE = 80;
+  const MAX_DOCK_SIZE = 10000;
+  const MAX_SIDE_SLOTS = 4;
+  const MAX_EDGE_SLOTS = 2;
+  const DOCK_DRAG_MARGIN_PX = 24;
+  const MIN_SPLIT_RATIO = 0.1;
+  const MAX_SPLIT_RATIO = 0.9;
+  const SPLIT_KEY_STEP = 0.05;
+  const maxSlotForSide = side => (side === "left" || side === "right" ? MAX_SIDE_SLOTS : MAX_EDGE_SLOTS);
   const names = {
     projects: "Projects",
     diff_files: "Changed Files",
@@ -3458,6 +3688,7 @@ function setupLayout(updateShortcuts) {
     pull_requests: "Pull Requests",
     project_tree: "Project Files",
     debug_console: "Debug Console",
+    panel_manager: "Panel Manager",
   };
   const defaults = {
     version: 1,
@@ -3467,6 +3698,7 @@ function setupLayout(updateShortcuts) {
     shortcuts: shortcutDefaults,
     terminal: { send_template: defaultSendTemplate },
     layout: {
+      viewer_visible: true,
       project_bar: { position: "top", size: 44 },
       docks: { left: { size: 300 }, right: { size: 300 }, top: { size: 240 }, bottom: { size: 260 } },
       panels: {
@@ -3477,39 +3709,346 @@ function setupLayout(updateShortcuts) {
         pull_requests: { position: "left", slot: 1, visible: false },
         project_tree: { position: "left", slot: 2, visible: false },
         debug_console: { position: "bottom", slot: 2, visible: false },
+        panel_manager: { position: "right", slot: 1, visible: false },
       },
     },
   };
   const workspace = $("workspace");
+  const dockFrame = $("dock-frame");
+  const viewerPane = $("viewer-pane");
+  const maximizedHost = $("maximized-host");
+  const viewerMaximizeBtn = $("viewer-maximize");
+  const viewerCloseBtn = $("viewer-close");
+  const viewerToggleBtn = $("activity-viewer");
   const dialog = $("settings-dialog");
   const form = $("settings-form");
   const feedback = $("settings-status");
-  const icons = $("panel-icons").content;
+  const panelIcons = $("panel-icons").content;
+  const controlIcons = $("pane-control-icons").content;
   const dockSizes = {};
+  const lastAutoCols = { left: 0, right: 0 };
+  const dockTrees = { left: null, right: null, top: null, bottom: null };
+  const savedPanelSplits = new Map();
+  let savedTerminalGroups = [];
+  const collapsedPmGroups = new Set();
   let settings;
   let recoveryBackup;
   let busy = false;
-  let activeSlots;
+  let viewerVisible = true;
+  let maximizedTarget = null; // null | { type: "viewer" } | { type: "leaf", side, leafId }
+  let nextLeafId = 0;
+  let nextSplitId = 0;
+
+  function clonePanelIcon(panelName) {
+    const id = panelName.replaceAll("_", "-");
+    const svg = panelIcons.querySelector('[data-icon="' + id + '"] svg');
+    return svg ? svg.cloneNode(true) : null;
+  }
+
+  function cloneControlIcon(iconName) {
+    const svg = controlIcons.querySelector('[data-icon="' + iconName + '"] svg');
+    return svg ? svg.cloneNode(true) : null;
+  }
+
   const panels = Object.entries(names).map(([name, label]) => {
-    const id = name.replace("_", "-");
+    const id = name.replaceAll("_", "-");
     const node = $("panel-" + id);
     const control = button(null, () => togglePanel(name), "icon-button");
-    control.append(icons.querySelector('[data-icon="' + id + '"] svg').cloneNode(true));
+    const icon = clonePanelIcon(name);
+    if (icon) control.append(icon);
     control.title = label;
     control.setAttribute("aria-label", label);
     control.setAttribute("aria-controls", node.id);
     if (name === "pull_requests") control.id = "activity-pull-requests";
     if (name === "debug_console") control.id = "activity-debug-console";
-    return { name, node, control, scroll: node.querySelector(".file-list, #worktrees, #pull-requests-list, .debug-console-content") };
+    return {
+      name,
+      label,
+      node,
+      control,
+      scroll: node.querySelector(".file-list, #worktrees, #pull-requests-list, .debug-console-content"),
+    };
   });
+  const panelByName = new Map(panels.map(panel => [panel.name, panel]));
 
-  function slotKey(position, slot) {
-    return position + "-" + slot;
+  function defaultDirection() {
+    return "row";
+  }
+
+  function slotDisplayOrder(side) {
+    const maxSlot = maxSlotForSide(side);
+    return side === "right"
+      ? Array.from({ length: maxSlot }, (_, idx) => maxSlot - idx)
+      : Array.from({ length: maxSlot }, (_, idx) => idx + 1);
+  }
+
+  function horizontalColumnCount(node) {
+    if (!node) return 0;
+    if (node.type === "leaf") return 1;
+    if (node.direction === "row") {
+      return horizontalColumnCount(node.first) + horizontalColumnCount(node.second);
+    }
+    return Math.max(horizontalColumnCount(node.first), horizontalColumnCount(node.second));
+  }
+
+  function createLeaf(kind, panelName, slot = null, terminalPaneId = null) {
+    return {
+      type: "leaf",
+      id: "leaf-" + ++nextLeafId,
+      kind,
+      panelName,
+      slot,
+      terminalPaneId,
+    };
+  }
+
+  function allLeaves(node, out = []) {
+    if (!node) return out;
+    if (node.type === "leaf") {
+      out.push(node);
+    } else {
+      allLeaves(node.first, out);
+      allLeaves(node.second, out);
+    }
+    return out;
+  }
+
+  function findLeaf(node, predicate) {
+    if (!node) return null;
+    if (node.type === "leaf") return predicate(node) ? node : null;
+    return findLeaf(node.first, predicate) ?? findLeaf(node.second, predicate);
+  }
+
+  function findLeafLocation(predicate) {
+    for (const side of sides) {
+      const leaf = findLeaf(dockTrees[side], predicate);
+      if (leaf) return { side, leaf };
+    }
+    return null;
+  }
+
+  function allTerminalLeaves() {
+    const out = [];
+    for (const side of sides) {
+      for (const leaf of allLeaves(dockTrees[side])) {
+        if (leaf.kind === "terminal") out.push({ side, leaf });
+      }
+    }
+    return out;
+  }
+
+  function isPanelOpen(name) {
+    if (name === "terminal") return allTerminalLeaves().length > 0;
+    return Boolean(findLeafLocation(leaf => leaf.kind === "panel" && leaf.panelName === name));
+  }
+
+  function replaceNode(root, targetId, replacement) {
+    if (!root) return null;
+    if (root.id === targetId) return replacement;
+    if (root.type === "split") {
+      const nextFirst = replaceNode(root.first, targetId, replacement);
+      const nextSecond = replaceNode(root.second, targetId, replacement);
+      if (nextFirst !== root.first || nextSecond !== root.second) {
+        return { ...root, first: nextFirst, second: nextSecond };
+      }
+    }
+    return root;
+  }
+
+  function removeLeafFromTree(root, leafId) {
+    if (!root) return null;
+    if (root.type === "leaf") return root.id === leafId ? null : root;
+    const nextFirst = removeLeafFromTree(root.first, leafId);
+    const nextSecond = removeLeafFromTree(root.second, leafId);
+    if (!nextFirst) return nextSecond;
+    if (!nextSecond) return nextFirst;
+    if (nextFirst !== root.first || nextSecond !== root.second) {
+      return { ...root, first: nextFirst, second: nextSecond };
+    }
+    return root;
+  }
+
+  function cloneTree(node) {
+    if (!node) return null;
+    if (node.type === "leaf") return { ...node };
+    return { ...node, first: cloneTree(node.first), second: cloneTree(node.second) };
+  }
+
+  function findParentSplit(root, targetId, parent = null, positionInSplit = null) {
+    if (!root) return null;
+    if (root.id === targetId) return parent ? { parent, positionInSplit } : null;
+    if (root.type === "split") {
+      return findParentSplit(root.first, targetId, root, "first")
+        ?? findParentSplit(root.second, targetId, root, "second");
+    }
+    return null;
+  }
+
+  function hasAnyAnchor(node, anchorSet) {
+    if (!node) return false;
+    if (node.type === "leaf") return anchorSet.has(node.id);
+    return hasAnyAnchor(node.first, anchorSet) || hasAnyAnchor(node.second, anchorSet);
+  }
+
+  function findSubtreeForAnchors(root, anchorSet) {
+    if (!root || !anchorSet.size || !hasAnyAnchor(root, anchorSet)) return null;
+    if (root.type === "leaf") return root;
+    const inFirst = hasAnyAnchor(root.first, anchorSet);
+    const inSecond = hasAnyAnchor(root.second, anchorSet);
+    if (inFirst && inSecond) return root;
+    return inFirst ? findSubtreeForAnchors(root.first, anchorSet) : findSubtreeForAnchors(root.second, anchorSet);
+  }
+
+  function isPureTerminalTree(node) {
+    if (!node) return false;
+    if (node.type === "leaf") return node.kind === "terminal";
+    return isPureTerminalTree(node.first) && isPureTerminalTree(node.second);
+  }
+
+  function collectMaximalTerminalSubtrees(side, node, parent = null, posInParent = null, out = []) {
+    if (!node) return out;
+    if (isPureTerminalTree(node)) {
+      let attachment = null;
+      if (parent && posInParent) {
+        const sibling = posInParent === "first" ? parent.second : parent.first;
+        const anchorIds = allLeaves(sibling).filter(leaf => leaf.kind !== "terminal").map(leaf => leaf.id);
+        if (anchorIds.length) {
+          attachment = {
+            side,
+            anchorIds,
+            direction: parent.direction,
+            ratio: parent.ratio,
+            positionInSplit: posInParent,
+          };
+        }
+      }
+      out.push({ side, subtree: cloneTree(node), attachment });
+      return out;
+    }
+    if (node.type === "split") {
+      collectMaximalTerminalSubtrees(side, node.first, node, "first", out);
+      collectMaximalTerminalSubtrees(side, node.second, node, "second", out);
+    }
+    return out;
+  }
+
+  function pruneMissingTerminalLeaves(node) {
+    if (!node) return null;
+    if (node.type === "leaf") {
+      return terminal.getPaneElement(node.terminalPaneId) ? { ...node } : null;
+    }
+    const first = pruneMissingTerminalLeaves(node.first);
+    const second = pruneMissingTerminalLeaves(node.second);
+    if (!first) return second;
+    if (!second) return first;
+    return { ...node, first, second };
+  }
+
+  function insertNodeWithAttachment(side, nodeToInsert, attachment, fallbackSlot = null) {
+    if (attachment?.anchorIds?.length) {
+      const target = findSubtreeForAnchors(dockTrees[attachment.side], new Set(attachment.anchorIds));
+      if (target) {
+        const isFirst = attachment.positionInSplit === "first";
+        dockTrees[attachment.side] = replaceNode(dockTrees[attachment.side], target.id, {
+          type: "split",
+          id: "split-" + ++nextSplitId,
+          direction: attachment.direction,
+          ratio: attachment.ratio,
+          first: isFirst ? nodeToInsert : target,
+          second: isFirst ? target : nodeToInsert,
+        });
+        return true;
+      }
+    }
+    const root = dockTrees[side];
+    if (!root) {
+      dockTrees[side] = nodeToInsert;
+      return true;
+    }
+    const existingLeaves = allLeaves(root);
+    if (fallbackSlot != null) {
+      const order = slotDisplayOrder(side);
+      const rank = value => order.indexOf(value);
+      const nextAfter = existingLeaves.find(leaf => leaf.slot != null && rank(leaf.slot) > rank(fallbackSlot));
+      if (nextAfter) {
+        dockTrees[side] = replaceNode(root, nextAfter.id, {
+          type: "split",
+          id: "split-" + ++nextSplitId,
+          direction: defaultDirection(side),
+          ratio: 0.5,
+          first: nodeToInsert,
+          second: nextAfter,
+        });
+        return true;
+      }
+    }
+    const ratio = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, existingLeaves.length / (existingLeaves.length + 1)));
+    dockTrees[side] = {
+      type: "split",
+      id: "split-" + ++nextSplitId,
+      direction: defaultDirection(side),
+      ratio,
+      first: root,
+      second: nodeToInsert,
+    };
+    return true;
+  }
+
+  function releaseSplitTerminalsOutsideTrees() {
+    const mountedIds = new Set(allTerminalLeaves().map(({ leaf }) => leaf.terminalPaneId));
+    for (const pane of terminal.getSnapshot()) {
+      if (!pane.isPrimary && !mountedIds.has(pane.paneId)) {
+        terminal.removeSplitPane(pane.paneId);
+      }
+    }
+  }
+
+  function buildBalancedSplitTree(leaves, direction) {
+    if (!leaves.length) return null;
+    if (leaves.length === 1) return leaves[0];
+    const mid = Math.floor(leaves.length / 2);
+    return {
+      type: "split",
+      id: "split-" + ++nextSplitId,
+      direction,
+      ratio: mid / leaves.length,
+      first: buildBalancedSplitTree(leaves.slice(0, mid), direction),
+      second: buildBalancedSplitTree(leaves.slice(mid), direction),
+    };
+  }
+
+  function rebuildTreesFromSettings() {
+    maximizedTarget = null;
+    savedPanelSplits.clear();
+    savedTerminalGroups = [];
+    const activeBySlot = new Map();
+    for (const { name } of panels) {
+      if (name === "pull_requests" && !state.githubEnabled) continue;
+      const cfg = settings.layout.panels[name];
+      if (!cfg) continue;
+      const slot = Math.min(maxSlotForSide(cfg.position), Math.max(1, cfg.slot));
+      const key = cfg.position + "-" + slot;
+      if (cfg.visible && !activeBySlot.has(key)) activeBySlot.set(key, name);
+    }
+    for (const side of sides) {
+      const makePanelLeaf = (name, slot) => name === "terminal"
+        ? createLeaf("terminal", "terminal", slot, terminal.primaryPaneId)
+        : createLeaf("panel", name, slot, null);
+      const leaves = [];
+      for (const slot of slotDisplayOrder(side)) {
+        const name = activeBySlot.get(side + "-" + slot);
+        if (name) leaves.push(makePanelLeaf(name, slot));
+      }
+      dockTrees[side] = buildBalancedSplitTree(leaves, defaultDirection(side));
+    }
+    lastAutoCols.left = 0;
+    lastAutoCols.right = 0;
+    releaseSplitTerminalsOutsideTrees();
   }
 
   function applySettings(value, githubEnabled = value.github.enabled) {
     const wasEnabled = state.githubEnabled;
-    const wasOpen = !$("panel-pull-requests").hidden;
+    const wasOpen = isPanelOpen("pull_requests");
     settings = value;
     syncShortcuts(value);
     state.githubEnabled = githubEnabled;
@@ -3517,13 +4056,8 @@ function setupLayout(updateShortcuts) {
     state.githubProjectPollIntervals = value.github.project_poll_intervals ?? {};
     state.lspEnabled = value.lsp?.enabled ?? true;
     state.editHistoryEnabled = value.edit_history?.enabled ?? true;
-    activeSlots = new Map();
-    for (const { name } of panels) {
-      if (name === "pull_requests" && !state.githubEnabled) continue;
-      const { position, slot, visible } = settings.layout.panels[name];
-      const key = slotKey(position, slot);
-      if (visible && !activeSlots.has(key)) activeSlots.set(key, name);
-    }
+    viewerVisible = value.layout.viewer_visible ?? true;
+    rebuildTreesFromSettings();
     const bar = settings.layout.project_bar;
     workspace.dataset.projectBar = bar.position;
     workspace.style.setProperty("--project-bar-size", bar.size + "px");
@@ -3537,56 +4071,928 @@ function setupLayout(updateShortcuts) {
       renderWorktrees();
       if (state.githubEnabled) refreshAllPullRequests();
       else ++state.worktreeNavigation;
-    } else if (!wasOpen && !$("panel-pull-requests").hidden) {
+    } else if (!wasOpen && isPanelOpen("pull_requests")) {
       void refreshPullRequests();
     }
   }
 
-  function renderLayout() {
+  function isLeafMaximized(side, leafId) {
+    return maximizedTarget?.type === "leaf"
+      && maximizedTarget.side === side
+      && maximizedTarget.leafId === leafId;
+  }
+
+  function clearMaximize() {
+    if (!maximizedTarget) return;
+    maximizedTarget = null;
+    renderLayout();
+  }
+
+  function toggleMaximizeLeaf(side, leafId) {
+    if (isLeafMaximized(side, leafId)) maximizedTarget = null;
+    else maximizedTarget = { type: "leaf", side, leafId };
+    renderLayout();
+  }
+
+  function toggleMaximizeViewer() {
+    if (!viewerVisible) viewerVisible = true;
+    if (maximizedTarget?.type === "viewer") maximizedTarget = null;
+    else maximizedTarget = { type: "viewer" };
+    renderLayout();
+  }
+
+  function showViewer() {
+    const needsRender = !viewerVisible || (maximizedTarget && maximizedTarget.type !== "viewer");
+    viewerVisible = true;
+    if (maximizedTarget && maximizedTarget.type !== "viewer") maximizedTarget = null;
+    if (needsRender) renderLayout();
+  }
+
+  function hideViewer() {
+    if (!viewerVisible) return;
+    viewerVisible = false;
+    if (maximizedTarget?.type === "viewer") maximizedTarget = null;
+    renderLayout();
+  }
+
+  function toggleViewer() {
+    if (viewerVisible) {
+      if (maximizedTarget && maximizedTarget.type !== "viewer") {
+        maximizedTarget = null;
+        renderLayout();
+        return;
+      }
+      hideViewer();
+    } else {
+      showViewer();
+    }
+  }
+
+  function mountWindowControls(header, side, leaf) {
+    if (!header) return;
+    header.querySelector(":scope > .panel-window-controls")?.remove();
+    const controls = element("div", null, "panel-window-controls");
+    const maximized = isLeafMaximized(side, leaf.id);
+
+    const splitH = button(null, () => splitLeaf(side, leaf.id, "row"), "icon-button pane-control-btn");
+    splitH.append(cloneControlIcon("split-h"));
+    splitH.title = "Split side by side";
+    splitH.setAttribute("aria-label", "Split side by side");
+
+    const splitV = button(null, () => splitLeaf(side, leaf.id, "column"), "icon-button pane-control-btn");
+    splitV.append(cloneControlIcon("split-v"));
+    splitV.title = "Split top and bottom";
+    splitV.setAttribute("aria-label", "Split top and bottom");
+
+    const maxBtn = button(null, () => toggleMaximizeLeaf(side, leaf.id), "icon-button pane-control-btn");
+    maxBtn.append(cloneControlIcon(maximized ? "restore" : "maximize"));
+    maxBtn.title = maximized ? "Restore panel" : "Maximize panel";
+    maxBtn.setAttribute("aria-label", maxBtn.title);
+    maxBtn.setAttribute("aria-pressed", String(maximized));
+
+    const closeBtn = button(null, () => closeLeaf(side, leaf.id), "icon-button pane-control-btn");
+    closeBtn.append(cloneControlIcon("close"));
+    closeBtn.title = "Close panel";
+    closeBtn.setAttribute("aria-label", "Close panel");
+
+    controls.append(splitH, splitV, maxBtn, closeBtn);
+    header.append(controls);
+  }
+
+  function buildPickerElement(side, leaf) {
+    const picker = element("section", null, "panel panel-picker");
+    picker.setAttribute("aria-label", "Select panel for split");
+    const header = element("header", null, "section-bar");
+    header.append(element("h2", "Select panel"));
+    const closeBtn = button(null, () => closeLeaf(side, leaf.id), "icon-button pane-control-btn");
+    closeBtn.append(cloneControlIcon("close"));
+    closeBtn.title = "Close split";
+    closeBtn.setAttribute("aria-label", "Close split");
+    const controls = element("div", null, "panel-window-controls");
+    controls.append(closeBtn);
+    header.append(controls);
+
+    const list = element("div", null, "panel-picker-list");
+    const closedPanels = [];
+    const openPanels = [];
     for (const panel of panels) {
-      const { name, node, control, scroll } = panel;
-      const { position, slot } = settings.layout.panels[name];
-      const key = slotKey(position, slot);
-      const host = $("slot-" + key);
-      control.hidden = name === "pull_requests" && !state.githubEnabled;
-      const visible = !control.hidden && activeSlots.get(key) === name;
-      const activity = $("activity-" + position);
-      if (name === "project_tree") saveProjectTreeScroll();
-      else if (!node.hidden && scroll) panel.scrollTop = scroll.scrollTop;
-      if (control.parentElement !== activity) activity.append(control);
-      if (node.parentElement !== host) host.append(node);
-      node.hidden = !visible;
-      control.setAttribute("aria-pressed", String(visible));
+      if (panel.name === "pull_requests" && !state.githubEnabled) continue;
+      if (panel.name === "terminal") continue;
+      if (isPanelOpen(panel.name)) openPanels.push(panel);
+      else closedPanels.push(panel);
     }
+
+    const terminalSection = element("div", null, "panel-picker-section");
+    terminalSection.append(element("div", "Terminal", "panel-picker-heading"));
+    const terminalGrid = element("div", null, "panel-picker-grid");
+    const termBtn = button(null, () => assignPickerLeaf(side, leaf.id, "terminal"), "panel-picker-item");
+    const termIcon = clonePanelIcon("terminal");
+    if (termIcon) termBtn.append(termIcon);
+    termBtn.append(element("span", isPanelOpen("terminal") ? "New Split Terminal" : "Terminal"));
+    terminalGrid.append(termBtn);
+    terminalSection.append(terminalGrid);
+    list.append(terminalSection);
+
+    if (closedPanels.length) {
+      const section = element("div", null, "panel-picker-section");
+      section.append(element("div", "Open panel", "panel-picker-heading"));
+      const grid = element("div", null, "panel-picker-grid");
+      for (const panel of closedPanels) {
+        const item = button(null, () => assignPickerLeaf(side, leaf.id, panel.name), "panel-picker-item");
+        const icon = clonePanelIcon(panel.name);
+        if (icon) item.append(icon);
+        item.append(element("span", panel.label));
+        grid.append(item);
+      }
+      section.append(grid);
+      list.append(section);
+    }
+
+    if (openPanels.length) {
+      const section = element("div", null, "panel-picker-section");
+      section.append(element("div", "Move open panel here", "panel-picker-heading"));
+      const grid = element("div", null, "panel-picker-grid");
+      for (const panel of openPanels) {
+        const item = button(null, () => assignPickerLeaf(side, leaf.id, panel.name), "panel-picker-item");
+        const icon = clonePanelIcon(panel.name);
+        if (icon) item.append(icon);
+        item.append(element("span", panel.label));
+        grid.append(item);
+      }
+      section.append(grid);
+      list.append(section);
+    }
+
+    picker.append(header, list);
+    return picker;
+  }
+
+  function renderSplitNode(side, node) {
+    if (node.type === "leaf") {
+      const leafHost = element("div", null, "dock-leaf");
+      if (isLeafMaximized(side, node.id)) return leafHost;
+      leafHost.dataset.leafId = node.id;
+      leafHost.dataset.side = side;
+      mountLeafContent(leafHost, side, node);
+      return leafHost;
+    }
+
+    const container = element("div", null, "split-container");
+    container.dataset.direction = node.direction;
+    const isRow = node.direction === "row";
+
+    const firstWrap = element("div", null, "split-child");
+    firstWrap.style.flex = `${node.ratio} 1 0`;
+    firstWrap.append(renderSplitNode(side, node.first));
+
+    const resizer = element("div", null, "split-resizer");
+    resizer.setAttribute("role", "separator");
+    resizer.setAttribute("aria-orientation", isRow ? "vertical" : "horizontal");
+    resizer.setAttribute("aria-label", isRow ? "Resize horizontal split" : "Resize vertical split");
+    resizer.setAttribute("aria-valuemin", String(Math.round(MIN_SPLIT_RATIO * 100)));
+    resizer.setAttribute("aria-valuemax", String(Math.round(MAX_SPLIT_RATIO * 100)));
+    resizer.setAttribute("aria-valuenow", String(Math.round(node.ratio * 100)));
+    resizer.tabIndex = 0;
+
+    const secondWrap = element("div", null, "split-child");
+    secondWrap.style.flex = `${1 - node.ratio} 1 0`;
+    secondWrap.append(renderSplitNode(side, node.second));
+
+    const applyRatio = requested => {
+      const ratio = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, requested));
+      node.ratio = ratio;
+      firstWrap.style.flex = `${ratio} 1 0`;
+      secondWrap.style.flex = `${1 - ratio} 1 0`;
+      resizer.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    };
+
+    let drag = null;
+    resizer.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      const rect = container.getBoundingClientRect();
+      const total = isRow ? rect.width : rect.height;
+      if (total <= 0) return;
+      drag = {
+        id: event.pointerId,
+        start: isRow ? event.clientX : event.clientY,
+        startRatio: node.ratio,
+        total,
+      };
+      resizer.setPointerCapture(drag.id);
+    });
+    resizer.addEventListener("pointermove", event => {
+      if (!drag || drag.id !== event.pointerId) return;
+      const delta = (isRow ? event.clientX : event.clientY) - drag.start;
+      applyRatio(drag.startRatio + delta / drag.total);
+    });
+    resizer.addEventListener("lostpointercapture", () => {
+      if (!drag) return;
+      drag = null;
+      requestAnimationFrame(() => terminal.refreshVisiblePanes());
+    });
+    resizer.addEventListener("keydown", event => {
+      const forward = isRow ? "ArrowRight" : "ArrowDown";
+      const backward = isRow ? "ArrowLeft" : "ArrowUp";
+      if (event.key !== forward && event.key !== backward) return;
+      event.preventDefault();
+      applyRatio(node.ratio + (event.key === forward ? SPLIT_KEY_STEP : -SPLIT_KEY_STEP));
+      requestAnimationFrame(() => terminal.refreshVisiblePanes());
+    });
+
+    container.append(firstWrap, resizer, secondWrap);
+    return container;
+  }
+
+  function mountLeafContent(host, side, leaf) {
+    if (leaf.kind === "panel") {
+      const panel = panelByName.get(leaf.panelName);
+      if (!panel) return;
+      panel.node.hidden = false;
+      host.append(panel.node);
+      const header = panel.node.querySelector(":scope > header.section-bar");
+      mountWindowControls(header, side, leaf);
+    } else if (leaf.kind === "terminal") {
+      const paneEl = terminal.getPaneElement(leaf.terminalPaneId);
+      if (!paneEl) return;
+      paneEl.hidden = false;
+      host.append(paneEl);
+      mountWindowControls(terminal.getPaneBar(leaf.terminalPaneId), side, leaf);
+    } else if (leaf.kind === "picker") {
+      host.append(buildPickerElement(side, leaf));
+    }
+  }
+
+  function renderActivityBars() {
     for (const side of sides) {
-      $("activity-" + side).hidden = !panels.some(({ name, control }) =>
-        !control.hidden && settings.layout.panels[name].position === side);
-      const first = $("slot-" + slotKey(side, 1));
-      const second = $("slot-" + slotKey(side, 2));
-      first.hidden = !activeSlots.has(slotKey(side, 1));
-      second.hidden = !activeSlots.has(slotKey(side, 2));
-      $("dock-" + side).hidden = first.hidden && second.hidden;
+      const bar = $("activity-" + side);
+      const maxSlot = maxSlotForSide(side);
+      const bySlot = new Map();
+      for (const panel of panels) {
+        const cfg = settings.layout.panels[panel.name];
+        panel.control.hidden = panel.name === "pull_requests" && !state.githubEnabled;
+        if (panel.control.hidden || cfg.position !== side) continue;
+        const slot = Math.min(maxSlot, Math.max(1, cfg.slot));
+        const open = isPanelOpen(panel.name);
+        panel.control.setAttribute("aria-pressed", String(open));
+        if (!(panel.name === "pull_requests" && panel.control.classList.contains("pr-unavailable"))) {
+          panel.control.title = `${panel.label} (${sideLabels[side]} · ${slot})`;
+        }
+        if (!bySlot.has(slot)) bySlot.set(slot, []);
+        bySlot.get(slot).push(panel.control);
+      }
+      const slotOrder = slotDisplayOrder(side);
+      const items = [];
+      for (const slot of slotOrder) {
+        const group = bySlot.get(slot);
+        if (!group?.length) continue;
+        if (items.length) items.push(element("span", null, "activity-slot-divider"));
+        // Bottom-right: keep primary Right slot 1 button at the far right edge.
+        if (side === "right" && slot === 1) items.push(...group.slice().reverse());
+        else items.push(...group);
+      }
+      bar.replaceChildren(...items);
+      bar.hidden = items.length === 0;
     }
+    if (viewerToggleBtn) {
+      viewerToggleBtn.setAttribute("aria-pressed", String(viewerVisible));
+      viewerToggleBtn.title = viewerVisible ? "Viewer (click to hide)" : "Viewer (click to show)";
+    }
+  }
+
+  function renderLayout() {
+    // Save scroll positions before remounting nodes.
+    for (const panel of panels) {
+      if (panel.name === "project_tree") saveProjectTreeScroll();
+      else if (!panel.node.hidden && panel.scroll) panel.scrollTop = panel.scroll.scrollTop;
+    }
+
+    // Validate maximizedTarget still exists.
+    if (maximizedTarget?.type === "leaf") {
+      const found = findLeaf(dockTrees[maximizedTarget.side], leaf => leaf.id === maximizedTarget.leafId);
+      if (!found) maximizedTarget = null;
+    }
+
+    // Detach singleton panels and terminal panes to staging before rebuilding trees.
+    for (const panel of panels) {
+      if (panel.name === "terminal") continue;
+      panel.node.hidden = true;
+      if (panel.node.parentElement !== workspace) workspace.append(panel.node);
+    }
+    for (const pane of terminal.getSnapshot()) {
+      const paneEl = terminal.getPaneElement(pane.paneId);
+      if (!paneEl) continue;
+      paneEl.hidden = true;
+      if (paneEl.parentElement !== workspace) workspace.append(paneEl);
+    }
+
+    for (const side of sides) {
+      const treeHost = $("dock-tree-" + side);
+      const root = dockTrees[side];
+      if (root) {
+        treeHost.replaceChildren(renderSplitNode(side, root));
+        $("dock-" + side).hidden = false;
+      } else {
+        treeHost.replaceChildren();
+        $("dock-" + side).hidden = true;
+      }
+    }
+
+    // Handle viewer visibility, maximized host, and viewer maximize state.
+    if (!viewerVisible && maximizedTarget?.type === "viewer") maximizedTarget = null;
+    if (viewerPane) viewerPane.hidden = !viewerVisible;
+    dockFrame.classList.toggle("viewer-hidden", !viewerVisible);
+    dockFrame.classList.toggle("viewer-maximized", viewerVisible && maximizedTarget?.type === "viewer");
+    if (viewerMaximizeBtn) {
+      const viewerMax = maximizedTarget?.type === "viewer";
+      viewerMaximizeBtn.setAttribute("aria-pressed", String(viewerMax));
+      viewerMaximizeBtn.title = viewerMax ? "Restore viewer" : "Maximize viewer";
+      viewerMaximizeBtn.setAttribute("aria-label", viewerMaximizeBtn.title);
+      viewerMaximizeBtn.replaceChildren(cloneControlIcon(viewerMax ? "restore" : "maximize"));
+    }
+
+    if (maximizedTarget?.type === "leaf") {
+      const leaf = findLeaf(dockTrees[maximizedTarget.side], item => item.id === maximizedTarget.leafId);
+      maximizedHost.replaceChildren();
+      if (leaf) {
+        const wrap = element("div", null, "dock-leaf");
+        wrap.dataset.leafId = leaf.id;
+        wrap.dataset.side = maximizedTarget.side;
+        mountLeafContent(wrap, maximizedTarget.side, leaf);
+        maximizedHost.append(wrap);
+        maximizedHost.hidden = false;
+      } else {
+        maximizedHost.hidden = true;
+      }
+    } else {
+      maximizedHost.replaceChildren();
+      maximizedHost.hidden = true;
+    }
+
+    for (const side of ["left", "right"]) {
+      const cols = horizontalColumnCount(dockTrees[side]);
+      if (cols !== lastAutoCols[side]) {
+        lastAutoCols[side] = cols;
+        if (cols > 0) {
+          const base = settings.layout.docks[side].size;
+          if (cols === 1) {
+            setDockSize(side, base);
+          } else {
+            const perCol = Math.min(base, 260);
+            const frameWidth = dockFrame.clientWidth || window.innerWidth || 1280;
+            const cap = viewerVisible
+              ? Math.max(base, Math.round(frameWidth * 0.72))
+              : Math.max(base, frameWidth - DOCK_DRAG_MARGIN_PX);
+            setDockSize(side, Math.min(cols * perCol, cap));
+          }
+        }
+      }
+    }
+
+    renderActivityBars();
+
+    // Restore scroll positions for visible panels.
     for (const { name, node, scroll, scrollTop } of panels) {
       const top = name === "project_tree" ? state.displayedProjectTree?.view.scrollTop : scrollTop;
       if (!node.hidden && scroll && top !== undefined) scroll.scrollTop = top;
     }
+
+    renderPanelManager();
+    requestAnimationFrame(() => terminal.refreshVisiblePanes());
+  }
+
+  function openPanelInConfiguredDock(name, preservedLeafId = null) {
+    const { position } = settings.layout.panels[name];
+    const slot = Math.min(maxSlotForSide(position), Math.max(1, settings.layout.panels[name].slot));
+    const makeLeaf = () => {
+      const leaf = name === "terminal"
+        ? createLeaf("terminal", "terminal", slot, terminal.primaryPaneId)
+        : createLeaf("panel", name, slot, null);
+      if (preservedLeafId) leaf.id = preservedLeafId;
+      return leaf;
+    };
+    const root = dockTrees[position];
+    if (!root) {
+      dockTrees[position] = makeLeaf();
+      return;
+    }
+    const existingSameSlot = findLeaf(root, leaf => leaf.slot === slot);
+    if (existingSameSlot) {
+      if (existingSameSlot.kind === "terminal" && existingSameSlot.terminalPaneId !== terminal.primaryPaneId) {
+        terminal.removeSplitPane(existingSameSlot.terminalPaneId);
+      }
+      dockTrees[position] = replaceNode(root, existingSameSlot.id, makeLeaf());
+      return;
+    }
+    insertNodeWithAttachment(position, makeLeaf(), null, slot);
+  }
+
+  function restoreSavedTerminalGroups() {
+    if (!savedTerminalGroups.length) return false;
+    const groups = savedTerminalGroups;
+    savedTerminalGroups = [];
+    let restoredAny = false;
+    const configuredSlot = Math.min(
+      maxSlotForSide(settings.layout.panels.terminal.position),
+      Math.max(1, settings.layout.panels.terminal.slot),
+    );
+    for (const group of groups) {
+      const subtree = pruneMissingTerminalLeaves(group.subtree);
+      if (!subtree) continue;
+      const fallbackSlot = group.side === settings.layout.panels.terminal.position ? configuredSlot : null;
+      insertNodeWithAttachment(group.side, subtree, group.attachment, fallbackSlot);
+      restoredAny = true;
+    }
+    return restoredAny;
   }
 
   function togglePanel(name) {
     if (name === "pull_requests" && !state.githubEnabled) return;
-    const { position, slot } = settings.layout.panels[name];
-    const key = slotKey(position, slot);
-    if (activeSlots.get(key) === name) activeSlots.delete(key);
-    else activeSlots.set(key, name);
+    if (name === "terminal") {
+      const openTerminals = allTerminalLeaves();
+      if (openTerminals.length) {
+        if (maximizedTarget) {
+          const isMaxTerminal = maximizedTarget.type === "leaf"
+            && openTerminals.some(item => item.leaf.id === maximizedTarget.leafId);
+          maximizedTarget = null;
+          if (!isMaxTerminal) {
+            renderLayout();
+            terminal.notifyPaneShown(openTerminals[0].leaf.terminalPaneId, false);
+            return;
+          }
+        }
+        const groups = [];
+        for (const side of sides) {
+          collectMaximalTerminalSubtrees(side, dockTrees[side], null, null, groups);
+        }
+        savedTerminalGroups = groups;
+        for (const { side, leaf } of openTerminals) {
+          dockTrees[side] = removeLeafFromTree(dockTrees[side], leaf.id);
+        }
+        renderLayout();
+        return;
+      }
+      maximizedTarget = null;
+      const restored = restoreSavedTerminalGroups();
+      if (!restored) openPanelInConfiguredDock("terminal");
+      renderLayout();
+      const reopened = allTerminalLeaves();
+      if (restored && reopened.length) {
+        for (const { leaf } of reopened) terminal.notifyPaneShown(leaf.terminalPaneId, false);
+      } else {
+        terminal.notifyPaneShown(terminal.primaryPaneId, true);
+      }
+      return;
+    }
+
+    const existing = findLeafLocation(leaf => leaf.kind === "panel" && leaf.panelName === name);
+    if (existing) {
+      if (maximizedTarget) {
+        const isSelfMax = isLeafMaximized(existing.side, existing.leaf.id);
+        maximizedTarget = null;
+        if (!isSelfMax) {
+          renderLayout();
+          flashLeaf(existing.leaf.id);
+          return;
+        }
+      }
+      const parentInfo = findParentSplit(dockTrees[existing.side], existing.leaf.id);
+      let attachment = null;
+      if (parentInfo) {
+        const sibling = parentInfo.positionInSplit === "first" ? parentInfo.parent.second : parentInfo.parent.first;
+        const anchorIds = allLeaves(sibling).map(leaf => leaf.id);
+        if (anchorIds.length) {
+          attachment = {
+            side: existing.side,
+            anchorIds,
+            direction: parentInfo.parent.direction,
+            ratio: parentInfo.parent.ratio,
+            positionInSplit: parentInfo.positionInSplit,
+          };
+        }
+      }
+      savedPanelSplits.set(name, {
+        side: existing.side,
+        leafId: existing.leaf.id,
+        slot: existing.leaf.slot,
+        attachment,
+      });
+      dockTrees[existing.side] = removeLeafFromTree(dockTrees[existing.side], existing.leaf.id);
+      renderLayout();
+      return;
+    }
+
+    maximizedTarget = null;
+    const saved = savedPanelSplits.get(name);
+    if (saved) {
+      savedPanelSplits.delete(name);
+      const restoredLeaf = createLeaf("panel", name, saved.slot, null);
+      restoredLeaf.id = saved.leafId;
+      if (saved.attachment?.anchorIds?.length
+        && findSubtreeForAnchors(dockTrees[saved.attachment.side], new Set(saved.attachment.anchorIds))) {
+        insertNodeWithAttachment(saved.side, restoredLeaf, saved.attachment, saved.slot);
+      } else {
+        openPanelInConfiguredDock(name, saved.leafId);
+      }
+    } else {
+      openPanelInConfiguredDock(name);
+    }
     renderLayout();
-    const terminal = $("panel-terminal");
-    if (name === "terminal" && !terminal.hidden) terminal.dispatchEvent(new Event("nod:terminal-shown"));
-    if (name === "pull_requests" && !$("panel-pull-requests").hidden) void refreshPullRequests();
+    if (name === "pull_requests") void refreshPullRequests();
+  }
+
+  function ensureTerminalVisible(paneId = null) {
+    const openTerminals = allTerminalLeaves();
+    if (paneId) {
+      const match = openTerminals.find(item => item.leaf.terminalPaneId === paneId);
+      if (match) {
+        if (maximizedTarget && !isLeafMaximized(match.side, match.leaf.id)) maximizedTarget = null;
+        renderLayout();
+        terminal.notifyPaneShown(paneId, false);
+        return;
+      }
+    }
+    if (openTerminals.length) {
+      const target = openTerminals[0];
+      if (maximizedTarget && !isLeafMaximized(target.side, target.leaf.id)) maximizedTarget = null;
+      renderLayout();
+      terminal.notifyPaneShown(target.leaf.terminalPaneId, false);
+      return;
+    }
+    maximizedTarget = null;
+    const restored = restoreSavedTerminalGroups();
+    if (!restored) openPanelInConfiguredDock("terminal");
+    renderLayout();
+    const reopened = allTerminalLeaves();
+    const targetPaneId = (paneId && reopened.some(item => item.leaf.terminalPaneId === paneId))
+      ? paneId
+      : (reopened[0]?.leaf.terminalPaneId ?? terminal.primaryPaneId);
+    terminal.notifyPaneShown(targetPaneId, !restored);
+  }
+
+  function splitLeaf(side, leafId, direction) {
+    const leaf = findLeaf(dockTrees[side], item => item.id === leafId);
+    if (!leaf) return;
+    if (maximizedTarget) maximizedTarget = null;
+    if (leaf.kind === "terminal") {
+      const newPaneId = terminal.createSplitPane();
+      const second = createLeaf("terminal", "terminal", null, newPaneId);
+      dockTrees[side] = replaceNode(dockTrees[side], leaf.id, {
+        type: "split",
+        id: "split-" + ++nextSplitId,
+        direction,
+        ratio: 0.5,
+        first: leaf,
+        second,
+      });
+      renderLayout();
+      terminal.notifyPaneShown(newPaneId, true);
+      return;
+    }
+    const second = createLeaf("picker", null, null, null);
+    dockTrees[side] = replaceNode(dockTrees[side], leaf.id, {
+      type: "split",
+      id: "split-" + ++nextSplitId,
+      direction,
+      ratio: 0.5,
+      first: leaf,
+      second,
+    });
+    renderLayout();
+  }
+
+  function assignPickerLeaf(side, leafId, choice) {
+    const leaf = findLeaf(dockTrees[side], item => item.id === leafId);
+    if (!leaf) return;
+    if (choice === "terminal") {
+      savedTerminalGroups = [];
+      const primaryMounted = allTerminalLeaves().some(item => item.leaf.terminalPaneId === terminal.primaryPaneId);
+      const paneId = primaryMounted ? terminal.createSplitPane() : terminal.primaryPaneId;
+      dockTrees[side] = replaceNode(dockTrees[side], leafId, createLeaf("terminal", "terminal", null, paneId));
+      renderLayout();
+      terminal.notifyPaneShown(paneId, true);
+      return;
+    }
+    savedPanelSplits.delete(choice);
+    const existing = findLeafLocation(item => item.kind === "panel" && item.panelName === choice);
+    if (existing && existing.leaf.id !== leafId) {
+      if (isLeafMaximized(existing.side, existing.leaf.id)) maximizedTarget = null;
+      dockTrees[existing.side] = removeLeafFromTree(dockTrees[existing.side], existing.leaf.id);
+    }
+    dockTrees[side] = replaceNode(dockTrees[side], leafId, createLeaf("panel", choice, null, null));
+    renderLayout();
+    if (choice === "pull_requests") void refreshPullRequests();
+  }
+
+  function closeLeaf(side, leafId) {
+    const leaf = findLeaf(dockTrees[side], item => item.id === leafId);
+    if (!leaf) return;
+    if (isLeafMaximized(side, leafId)) maximizedTarget = null;
+    if (leaf.kind === "terminal") {
+      const others = allTerminalLeaves().filter(item => item.leaf.id !== leafId);
+      if (leaf.terminalPaneId !== terminal.primaryPaneId) {
+        const fallbackId = others[0]?.leaf.terminalPaneId ?? terminal.primaryPaneId;
+        terminal.removeSplitPane(leaf.terminalPaneId, fallbackId);
+      } else if (others.length) {
+        terminal.transferTabsById(terminal.primaryPaneId, others[0].leaf.terminalPaneId);
+      }
+    } else if (leaf.kind === "panel" && leaf.panelName) {
+      savedPanelSplits.delete(leaf.panelName);
+    }
+    dockTrees[side] = removeLeafFromTree(dockTrees[side], leafId);
+    renderLayout();
+  }
+
+  function flashLeaf(leafId) {
+    const host = dockFrame.querySelector(`.dock-leaf[data-leaf-id="${leafId}"]`);
+    if (!host) return;
+    host.classList.remove("is-focus-flash");
+    void host.offsetWidth;
+    host.classList.add("is-focus-flash");
+    setTimeout(() => host.classList.remove("is-focus-flash"), 450);
+  }
+
+  function focusLeaf(side, leafId) {
+    const leaf = findLeaf(dockTrees[side], item => item.id === leafId);
+    if (!leaf) return;
+    if (maximizedTarget && !isLeafMaximized(side, leafId)) {
+      maximizedTarget = null;
+      renderLayout();
+    }
+    flashLeaf(leafId);
+    if (leaf.kind === "panel") {
+      const panel = panelByName.get(leaf.panelName);
+      panel?.scroll?.focus?.({ preventScroll: true });
+    } else if (leaf.kind === "terminal") {
+      terminal.notifyPaneShown(leaf.terminalPaneId, false);
+    }
+  }
+
+  function renderPanelManager() {
+    const container = $("panel-manager-list");
+    if (!container) return;
+    const snapshot = terminal.getSnapshot();
+    const paneById = new Map(snapshot.map(item => [item.paneId, item]));
+    const openTerminalLeaves = allTerminalLeaves();
+    const multiTerminal = openTerminalLeaves.length > 1;
+    let terminalOrdinal = 0;
+
+    const fragment = document.createDocumentFragment();
+    let totalOpen = 0;
+
+    if (viewerVisible) {
+      totalOpen += 1;
+      const groupKey = "dock:viewer";
+      const details = element("details", null, "directory pm-group");
+      details.open = !collapsedPmGroups.has(groupKey);
+      details.addEventListener("toggle", () => {
+        if (details.open) collapsedPmGroups.delete(groupKey);
+        else collapsedPmGroups.add(groupKey);
+      });
+      const summary = element("summary");
+      summary.append(element("span", "Viewer"), element("span", "(1)", "pm-group-count"));
+      details.append(summary);
+
+      const row = element("div", null, "pm-row pm-node");
+      const isMax = maximizedTarget?.type === "viewer";
+      const currentTitle = $("viewer-path")?.textContent?.trim() || "Review";
+      const selectBtn = button(null, () => {
+        showViewer();
+        $("viewer-content")?.focus({ preventScroll: true });
+      }, "pm-select");
+      const icon = clonePanelIcon("viewer");
+      if (icon) selectBtn.append(icon);
+      selectBtn.append(element("span", currentTitle, "pm-label"));
+      if (isMax) selectBtn.append(element("span", "Max", "pm-badge"));
+
+      const actions = element("div", null, "pm-actions");
+      const maxBtn = button(null, () => toggleMaximizeViewer(), "pm-action-btn");
+      maxBtn.append(cloneControlIcon(isMax ? "restore" : "maximize"));
+      maxBtn.title = isMax ? "Restore viewer" : "Maximize viewer";
+      maxBtn.setAttribute("aria-label", maxBtn.title);
+
+      const closeBtn = button(null, () => hideViewer(), "pm-action-btn");
+      closeBtn.append(cloneControlIcon("close"));
+      closeBtn.title = "Hide viewer";
+      closeBtn.setAttribute("aria-label", "Hide viewer");
+
+      actions.append(maxBtn, closeBtn);
+      row.append(selectBtn, actions);
+      details.append(row);
+      fragment.append(details);
+    }
+
+    for (const side of groupOrder) {
+      const leaves = allLeaves(dockTrees[side]);
+      if (!leaves.length) continue;
+      totalOpen += leaves.length;
+
+      const groupKey = "dock:" + side;
+      const details = element("details", null, "directory pm-group");
+      details.open = !collapsedPmGroups.has(groupKey);
+      details.addEventListener("toggle", () => {
+        if (details.open) collapsedPmGroups.delete(groupKey);
+        else collapsedPmGroups.add(groupKey);
+      });
+
+      const summary = element("summary");
+      summary.append(element("span", sideLabels[side]), element("span", `(${leaves.length})`, "pm-group-count"));
+      details.append(summary);
+
+      for (const leaf of leaves) {
+        if (leaf.kind === "terminal") {
+          terminalOrdinal += 1;
+          const paneInfo = paneById.get(leaf.terminalPaneId);
+          const tabs = paneInfo?.tabs ?? [];
+          const termKey = "term:" + leaf.terminalPaneId;
+          const termNode = element("details", null, "directory pm-node pm-terminal-node");
+          termNode.open = !collapsedPmGroups.has(termKey);
+          termNode.addEventListener("toggle", () => {
+            if (termNode.open) collapsedPmGroups.delete(termKey);
+            else collapsedPmGroups.add(termKey);
+          });
+
+          const termSummary = element("summary");
+          const main = element("span", null, "pm-terminal-summary-main");
+          const icon = clonePanelIcon("terminal");
+          if (icon) main.append(icon);
+          const title = multiTerminal ? `Terminal #${terminalOrdinal}` : "Terminal";
+          main.append(element("span", title, "pm-label"), element("span", `(${tabs.length})`, "pm-group-count"));
+          if (isLeafMaximized(side, leaf.id)) main.append(element("span", "Max", "pm-badge"));
+          termSummary.append(main);
+
+          const actions = element("div", null, "pm-actions");
+          const addBtn = button("+", event => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (maximizedTarget && !isLeafMaximized(side, leaf.id)) {
+              maximizedTarget = null;
+              renderLayout();
+            }
+            terminal.openTabInPane(leaf.terminalPaneId);
+          }, "pm-action-btn");
+          addBtn.title = "New terminal tab";
+          addBtn.setAttribute("aria-label", "New terminal tab");
+
+          const maxBtn = button(null, event => {
+            event.preventDefault();
+            event.stopPropagation();
+            toggleMaximizeLeaf(side, leaf.id);
+          }, "pm-action-btn");
+          const isMax = isLeafMaximized(side, leaf.id);
+          maxBtn.append(cloneControlIcon(isMax ? "restore" : "maximize"));
+          maxBtn.title = isMax ? "Restore panel" : "Maximize panel";
+          maxBtn.setAttribute("aria-label", maxBtn.title);
+
+          const closeBtn = button(null, event => {
+            event.preventDefault();
+            event.stopPropagation();
+            closeLeaf(side, leaf.id);
+          }, "pm-action-btn");
+          closeBtn.append(cloneControlIcon("close"));
+          closeBtn.title = "Close terminal pane";
+          closeBtn.setAttribute("aria-label", "Close terminal pane");
+
+          actions.append(addBtn, maxBtn, closeBtn);
+          termSummary.append(actions);
+          termNode.append(termSummary);
+
+          const tabListEl = element("div", null, "pm-terminal-tabs");
+          if (!tabs.length) {
+            tabListEl.append(element("div", "No tabs", "project-empty"));
+          } else {
+            for (const tab of tabs) {
+              const row = element("div", null, "pm-row");
+              if (tab.isActive && paneInfo?.isFocused) row.setAttribute("aria-current", "true");
+              const selectBtn = button(null, () => {
+                if (maximizedTarget && !isLeafMaximized(side, leaf.id)) {
+                  maximizedTarget = null;
+                  renderLayout();
+                }
+                terminal.focusTab(tab.id);
+                flashLeaf(leaf.id);
+              }, "pm-select");
+              selectBtn.title = tab.title + " · " + tab.worktreePath;
+              selectBtn.addEventListener("dblclick", () => terminal.renameTab(tab.id));
+              const dot = element("span", null, "pm-dot");
+              dot.style.backgroundColor = tab.accent;
+              selectBtn.append(dot, element("span", tab.title, "pm-label"));
+              if (tab.phase === "ended") selectBtn.append(element("span", "exited", "pm-badge is-muted"));
+
+              const tabActions = element("div", null, "pm-actions");
+              const renameBtn = button("✎", () => terminal.renameTab(tab.id), "pm-action-btn");
+              renameBtn.title = "Rename " + tab.title;
+              renameBtn.setAttribute("aria-label", renameBtn.title);
+              const closeTabBtn = button("×", () => terminal.closeTabById(tab.id), "pm-action-btn");
+              closeTabBtn.title = "Close " + tab.title;
+              closeTabBtn.setAttribute("aria-label", closeTabBtn.title);
+              tabActions.append(renameBtn, closeTabBtn);
+
+              row.append(selectBtn, tabActions);
+              tabListEl.append(row);
+            }
+          }
+          termNode.append(tabListEl);
+          details.append(termNode);
+          continue;
+        }
+
+        if (leaf.kind === "panel") {
+          const panel = panelByName.get(leaf.panelName);
+          if (!panel) continue;
+          const row = element("div", null, "pm-row pm-node");
+          const isMax = isLeafMaximized(side, leaf.id);
+          const selectBtn = button(null, () => focusLeaf(side, leaf.id), "pm-select");
+          const icon = clonePanelIcon(panel.name);
+          if (icon) selectBtn.append(icon);
+          selectBtn.append(element("span", panel.label, "pm-label"));
+          if (isMax) selectBtn.append(element("span", "Max", "pm-badge"));
+
+          const actions = element("div", null, "pm-actions");
+          const maxBtn = button(null, () => toggleMaximizeLeaf(side, leaf.id), "pm-action-btn");
+          maxBtn.append(cloneControlIcon(isMax ? "restore" : "maximize"));
+          maxBtn.title = isMax ? "Restore panel" : "Maximize panel";
+          maxBtn.setAttribute("aria-label", maxBtn.title);
+
+          const closeBtn = button(null, () => closeLeaf(side, leaf.id), "pm-action-btn");
+          closeBtn.append(cloneControlIcon("close"));
+          closeBtn.title = "Close " + panel.label;
+          closeBtn.setAttribute("aria-label", closeBtn.title);
+
+          actions.append(maxBtn, closeBtn);
+          row.append(selectBtn, actions);
+          details.append(row);
+          continue;
+        }
+
+        const row = element("div", null, "pm-row pm-node");
+        const selectBtn = button(null, () => focusLeaf(side, leaf.id), "pm-select");
+        selectBtn.append(element("span", "Empty split", "pm-label"));
+        const closeBtn = button(null, () => closeLeaf(side, leaf.id), "pm-action-btn");
+        closeBtn.append(cloneControlIcon("close"));
+        closeBtn.title = "Close split";
+        closeBtn.setAttribute("aria-label", "Close split");
+        row.append(selectBtn, closeBtn);
+        details.append(row);
+      }
+
+      fragment.append(details);
+    }
+
+    // Show hidden/background running terminals if Terminal panel is closed while shells remain active.
+    const mountedTermIds = new Set(openTerminalLeaves.map(item => item.leaf.terminalPaneId));
+    const hiddenTabs = snapshot
+      .filter(pane => !mountedTermIds.has(pane.paneId))
+      .flatMap(pane => pane.tabs.map(tab => ({ paneId: pane.paneId, tab })));
+    if (hiddenTabs.length) {
+      totalOpen += hiddenTabs.length;
+      const groupKey = "dock:background-terminals";
+      const details = element("details", null, "directory pm-group");
+      details.open = !collapsedPmGroups.has(groupKey);
+      details.addEventListener("toggle", () => {
+        if (details.open) collapsedPmGroups.delete(groupKey);
+        else collapsedPmGroups.add(groupKey);
+      });
+      const summary = element("summary");
+      summary.append(element("span", "Background Terminals"), element("span", `(${hiddenTabs.length})`, "pm-group-count"));
+      details.append(summary);
+      for (const { paneId, tab } of hiddenTabs) {
+        const row = element("div", null, "pm-row pm-node");
+        const selectBtn = button(null, () => {
+          ensureTerminalVisible(paneId);
+          terminal.focusTab(tab.id);
+        }, "pm-select");
+        selectBtn.title = tab.title + " · " + tab.worktreePath;
+        selectBtn.addEventListener("dblclick", () => terminal.renameTab(tab.id));
+        const dot = element("span", null, "pm-dot");
+        dot.style.backgroundColor = tab.accent;
+        selectBtn.append(dot, element("span", tab.title, "pm-label"));
+        if (tab.phase === "ended") selectBtn.append(element("span", "exited", "pm-badge is-muted"));
+
+        const actions = element("div", null, "pm-actions");
+        const renameBtn = button("✎", () => terminal.renameTab(tab.id), "pm-action-btn");
+        renameBtn.title = "Rename " + tab.title;
+        renameBtn.setAttribute("aria-label", renameBtn.title);
+        const closeTabBtn = button("×", () => terminal.closeTabById(tab.id), "pm-action-btn");
+        closeTabBtn.title = "Close " + tab.title;
+        closeTabBtn.setAttribute("aria-label", closeTabBtn.title);
+        actions.append(renameBtn, closeTabBtn);
+        row.append(selectBtn, actions);
+        details.append(row);
+      }
+      fragment.append(details);
+    }
+
+    if (!totalOpen) {
+      note(container, "No open panels.");
+      return;
+    }
+    container.replaceChildren(fragment);
   }
 
   function sizeRange(side) {
-    return side === "left" || side === "right" ? [180, 600] : [120, 700];
+    return side === "left" || side === "right"
+      ? [MIN_HORIZONTAL_DOCK_SIZE, MAX_DOCK_SIZE]
+      : [MIN_VERTICAL_DOCK_SIZE, MAX_DOCK_SIZE];
   }
 
   function setDockSize(side, requested) {
@@ -3596,6 +5002,21 @@ function setupLayout(updateShortcuts) {
     workspace.style.setProperty("--" + side + "-size", size + "px");
     const handle = $("dock-" + side).querySelector(".dock-resize");
     handle.setAttribute("aria-valuenow", String(size));
+  }
+
+  function applyInteractiveDockResize(side, requested) {
+    const horizontal = side === "left" || side === "right";
+    const [min] = sizeRange(side);
+    const activityHeight = $("activity-dock")?.offsetHeight ?? 0;
+    const available = horizontal
+      ? Math.max(min, dockFrame.clientWidth - DOCK_DRAG_MARGIN_PX)
+      : Math.max(min, dockFrame.clientHeight - activityHeight - DOCK_DRAG_MARGIN_PX);
+    const clamped = Math.min(available, Math.max(min, Math.round(requested)));
+    setDockSize(side, clamped);
+    const opposite = side === "left" ? "right" : side === "right" ? "left" : side === "top" ? "bottom" : "top";
+    if (!$("dock-" + opposite).hidden && clamped + dockSizes[opposite] > available) {
+      setDockSize(opposite, Math.max(min, available - clamped));
+    }
   }
 
   for (const side of sides) {
@@ -3615,17 +5036,48 @@ function setupLayout(updateShortcuts) {
       handle.setPointerCapture(drag.id);
     });
     handle.addEventListener("pointermove", event => {
-      if (drag?.id === event.pointerId) setDockSize(side, drag.size + direction * (coordinate(event) - drag.start));
+      if (drag?.id === event.pointerId) {
+        applyInteractiveDockResize(side, drag.size + direction * (coordinate(event) - drag.start));
+      }
     });
-    handle.addEventListener("lostpointercapture", () => { drag = null; });
+    handle.addEventListener("lostpointercapture", () => {
+      if (!drag) return;
+      drag = null;
+      requestAnimationFrame(() => terminal.refreshVisiblePanes());
+    });
     handle.addEventListener("keydown", event => {
       const forward = horizontal ? "ArrowRight" : "ArrowDown";
       const backward = horizontal ? "ArrowLeft" : "ArrowUp";
       if (event.key !== forward && event.key !== backward) return;
       event.preventDefault();
-      setDockSize(side, dockSizes[side] + direction * (event.key === forward ? 16 : -16));
+      applyInteractiveDockResize(side, dockSizes[side] + direction * (event.key === forward ? 16 : -16));
+      requestAnimationFrame(() => terminal.refreshVisiblePanes());
     });
   }
+
+  viewerMaximizeBtn?.addEventListener("click", toggleMaximizeViewer);
+  viewerCloseBtn?.addEventListener("click", hideViewer);
+  viewerToggleBtn?.addEventListener("click", toggleViewer);
+  window.addEventListener("nod:terminals-changed", renderPanelManager);
+  if ($("viewer-path")) {
+    new MutationObserver(renderPanelManager).observe($("viewer-path"), { childList: true, characterData: true, subtree: true });
+  }
+  window.addEventListener("resize", () => {
+    const activityHeight = $("activity-dock")?.offsetHeight ?? 0;
+    const maxW = Math.max(MIN_HORIZONTAL_DOCK_SIZE, dockFrame.clientWidth - DOCK_DRAG_MARGIN_PX);
+    const maxH = Math.max(MIN_VERTICAL_DOCK_SIZE, dockFrame.clientHeight - activityHeight - DOCK_DRAG_MARGIN_PX);
+    if (!$("dock-left").hidden && !$("dock-right").hidden && dockSizes.left + dockSizes.right > maxW) {
+      const scale = maxW / (dockSizes.left + dockSizes.right);
+      setDockSize("left", dockSizes.left * scale);
+      setDockSize("right", dockSizes.right * scale);
+    }
+    if (!$("dock-top").hidden && !$("dock-bottom").hidden && dockSizes.top + dockSizes.bottom > maxH) {
+      const scale = maxH / (dockSizes.top + dockSizes.bottom);
+      setDockSize("top", dockSizes.top * scale);
+      setDockSize("bottom", dockSizes.bottom * scale);
+    }
+    requestAnimationFrame(() => terminal.refreshVisiblePanes());
+  });
 
   function selectField(values) {
     const field = element("select");
@@ -3649,11 +5101,21 @@ function setupLayout(updateShortcuts) {
     container.append(wrapper);
   }
 
+  function syncSlotOptions(slotField, side, preferredSlot = Number(slotField.value) || 1) {
+    const maxSlot = maxSlotForSide(side);
+    const values = Array.from({ length: maxSlot }, (_, idx) => idx + 1);
+    slotField.replaceChildren(...values.map(value => option(String(value), value)));
+    slotField.value = String(Math.min(maxSlot, Math.max(1, preferredSlot)));
+  }
+
   for (const [name, label] of Object.entries(names)) {
     const row = element("fieldset", null, "settings-panel-row");
     row.append(element("legend", label));
-    addField(row, name + "-position", "Side", selectField(sides));
-    addField(row, name + "-slot", "Slot", selectField([1, 2]));
+    const positionSelect = selectField(sides);
+    const slotSelect = selectField([1, 2, 3, 4]);
+    positionSelect.addEventListener("change", () => syncSlotOptions(slotSelect, positionSelect.value));
+    addField(row, name + "-position", "Side", positionSelect);
+    addField(row, name + "-slot", "Slot", slotSelect);
     const visible = element("input");
     visible.type = "checkbox";
     addField(row, name + "-visible", "Initially visible", visible);
@@ -3666,15 +5128,17 @@ function setupLayout(updateShortcuts) {
   const field = name => form.elements.namedItem(name);
 
   function populateSettings() {
-    const { project_bar, docks, panels } = settings.layout;
+    const { project_bar, docks, panels, viewer_visible } = settings.layout;
     for (const [name, panel] of Object.entries(panels)) {
+      if (!field(name + "-position")) continue;
       field(name + "-position").value = panel.position;
-      field(name + "-slot").value = panel.slot;
+      syncSlotOptions(field(name + "-slot"), panel.position, panel.slot);
       field(name + "-visible").checked = panel.visible;
     }
     for (const side of sides) field(side).value = docks[side].size;
     field("bar-position").value = project_bar.position;
     field("bar-size").value = project_bar.size;
+    if ($("viewer-visible")) $("viewer-visible").checked = viewer_visible ?? true;
     $("github-enabled").checked = settings.github.enabled;
     $("github-poll-interval").value = settings.github.poll_interval_minutes ?? DEFAULT_CI_POLL_MINUTES;
     $("lsp-enabled").checked = settings.lsp?.enabled ?? true;
@@ -3732,7 +5196,21 @@ function setupLayout(updateShortcuts) {
   }
 
   applySettings(defaults, false);
-  if (!invoke) return;
+  if (!invoke) {
+    return {
+      ready: Promise.resolve(),
+      loadShortcuts,
+      saveShortcuts,
+      saveGithub,
+      showViewer,
+      showTerminal: ensureTerminalVisible,
+      showDebugConsole: () => {
+        if (!isPanelOpen("debug_console")) togglePanel("debug_console");
+      },
+      clearMaximize,
+      isMaximized: () => Boolean(maximizedTarget),
+    };
+  }
   const open = $("open-settings");
   open.addEventListener("click", () => {
     populateSettings();
@@ -3756,6 +5234,7 @@ function setupLayout(updateShortcuts) {
   form.addEventListener("submit", event => {
     event.preventDefault();
     const layout = {
+      viewer_visible: $("viewer-visible")?.checked ?? true,
       project_bar: { position: field("bar-position").value, size: field("bar-size").valueAsNumber },
       docks: Object.fromEntries(sides.map(side => [side, { size: field(side).valueAsNumber }])),
       panels: Object.fromEntries(Object.keys(names).map(name => [name, {
@@ -3791,10 +5270,13 @@ function setupLayout(updateShortcuts) {
     loadShortcuts,
     saveShortcuts,
     saveGithub,
-    showTerminal: () => togglePanel("terminal"),
+    showViewer,
+    showTerminal: ensureTerminalVisible,
     showDebugConsole: () => {
-      if ($("panel-debug-console").hidden) togglePanel("debug_console");
+      if (!isPanelOpen("debug_console")) togglePanel("debug_console");
     },
+    clearMaximize,
+    isMaximized: () => Boolean(maximizedTarget),
   };
 }
 
@@ -4801,7 +6283,7 @@ function setupLspDialog() {
 function setup() {
   const terminal = setupTerminalPane();
   const shortcuts = setupShortcuts(() => layout.loadShortcuts(), changes => layout.saveShortcuts(changes));
-  const layout = setupLayout(shortcuts.update);
+  const layout = setupLayout(shortcuts.update, terminal);
   terminalApi = terminal;
   layoutApi = layout;
   if (!invoke) {
@@ -4917,13 +6399,20 @@ function setup() {
 
   window.addEventListener("keydown", event => {
     if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open || $("lsp-dialog").open) return;
+    if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey
+      && !document.querySelector("dialog[open]") && layout.isMaximized()
+      && !event.target?.closest?.("input, textarea, select, [contenteditable], #panel-terminal, .terminal-pane")) {
+      event.preventDefault();
+      layout.clearMaximize();
+      return;
+    }
     if (shortcuts.handle(event)) return;
     const mac = /Mac/.test(navigator.platform);
     if (!event.isComposing && !document.querySelector("dialog[open]")
       && ((!mac && event.ctrlKey && !event.metaKey) || (mac && event.metaKey && !event.ctrlKey))
       && !event.altKey && !event.shiftKey && event.code === "KeyA") {
       const isExcluded = node => Boolean(
-        node?.closest?.("input, textarea, select, [contenteditable], #panel-terminal"),
+        node?.closest?.("input, textarea, select, [contenteditable], #panel-terminal, .terminal-pane"),
       );
       if (!isExcluded(event.target) && !isExcluded(document.activeElement)) {
         const target = $("viewer-content").querySelector(".code-grid, .markdown-preview");

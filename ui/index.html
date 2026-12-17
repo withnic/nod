@@ -24,38 +24,28 @@
   </header>
   <div class="workspace" id="workspace">
     <div id="project-bar"><span id="repo-path"></span></div>
-    <div class="dock-frame">
-      <div class="activity-strip">
-        <div class="activity-bar" id="activity-top" role="group" aria-label="top panels" hidden></div>
-        <div class="activity-bar" id="activity-left" role="group" aria-label="left panels" hidden></div>
-      </div>
+    <div class="dock-frame" id="dock-frame">
       <div class="dock" id="dock-top" hidden>
-        <div class="dock-slot" id="slot-top-1" hidden></div>
-        <div class="dock-slot" id="slot-top-2" hidden></div>
+        <div class="dock-tree" id="dock-tree-top"></div>
         <div class="dock-resize" role="separator" aria-label="Resize top dock"
           aria-orientation="horizontal" tabindex="0"></div>
       </div>
       <div class="dock" id="dock-left" hidden>
-        <div class="dock-slot" id="slot-left-1" hidden></div>
-        <div class="dock-slot" id="slot-left-2" hidden></div>
+        <div class="dock-tree" id="dock-tree-left"></div>
         <div class="dock-resize" role="separator" aria-label="Resize left dock"
           aria-orientation="vertical" tabindex="0"></div>
       </div>
-      <div class="activity-bar" id="activity-right" role="group" aria-label="right panels" hidden></div>
       <div class="dock" id="dock-right" hidden>
-        <div class="dock-slot" id="slot-right-1" hidden></div>
-        <div class="dock-slot" id="slot-right-2" hidden></div>
+        <div class="dock-tree" id="dock-tree-right"></div>
         <div class="dock-resize" role="separator" aria-label="Resize right dock"
           aria-orientation="vertical" tabindex="0"></div>
       </div>
-      <div class="activity-bar" id="activity-bottom" role="group" aria-label="bottom panels" hidden></div>
       <div class="dock" id="dock-bottom" hidden>
-        <div class="dock-slot" id="slot-bottom-1" hidden></div>
-        <div class="dock-slot" id="slot-bottom-2" hidden></div>
+        <div class="dock-tree" id="dock-tree-bottom"></div>
         <div class="dock-resize" role="separator" aria-label="Resize bottom dock"
           aria-orientation="horizontal" tabindex="0"></div>
       </div>
-      <main class="viewer">
+      <main class="viewer" id="viewer-pane">
         <header class="viewer-bar">
           <div class="segments" role="group" aria-label="File history">
             <button id="history-back" type="button" aria-label="Back" disabled>←</button>
@@ -88,11 +78,29 @@
             <button id="open-editor" type="button" title="Open current file" disabled>Open file</button>
             <button id="open-dir-editor" type="button" title="Open selected directory in editor" disabled>Open dir</button>
             <button id="send-to-terminal" class="icon-button" type="button" aria-label="Send to terminal" title="Send to terminal" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M6 12h9m-4-4 4 4-4 4m5 0h2"/></svg></button>
+            <button id="viewer-maximize" class="icon-button pane-control-btn" type="button" aria-label="Maximize viewer" title="Maximize viewer" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
+            <button id="viewer-close" class="icon-button pane-control-btn" type="button" aria-label="Hide viewer" title="Hide viewer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
           </div>
         </header>
         <div id="warning" class="warning" role="status" hidden></div>
         <div id="viewer-content" class="viewer-content" tabindex="-1"><p class="empty">Select a file to review.</p></div>
       </main>
+      <div id="maximized-host" class="maximized-host" hidden></div>
+      <div class="activity-dock" id="activity-dock" role="toolbar" aria-label="Panels">
+        <div class="activity-region activity-region-left">
+          <div class="activity-bar" id="activity-top" role="group" aria-label="top panels" hidden></div>
+          <div class="activity-bar" id="activity-left" role="group" aria-label="left panels" hidden></div>
+        </div>
+        <div class="activity-region activity-region-center">
+          <div class="activity-bar" id="activity-bottom" role="group" aria-label="bottom panels" hidden></div>
+          <div class="activity-bar" id="activity-viewer-bar" role="group" aria-label="viewer">
+            <button id="activity-viewer" class="icon-button" type="button" aria-label="Viewer" title="Viewer (show / hide)" aria-controls="viewer-pane" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h10M7 17h6"/></svg></button>
+          </div>
+        </div>
+        <div class="activity-region activity-region-right">
+          <div class="activity-bar" id="activity-right" role="group" aria-label="right panels" hidden></div>
+        </div>
+      </div>
     </div>
     <section id="panel-projects" class="panel" aria-labelledby="projects-title" hidden>
       <header class="section-bar">
@@ -209,6 +217,12 @@
       </header>
       <div id="debug-console-content" class="debug-console-content"></div>
     </section>
+    <section id="panel-panel-manager" class="panel" aria-labelledby="panel-manager-title" hidden>
+      <header class="section-bar">
+        <h2 id="panel-manager-title">Panel Manager</h2>
+      </header>
+      <div id="panel-manager-list" class="file-list panel-manager-list" role="tree" aria-label="Open panels" tabindex="0"></div>
+    </section>
   </div>
   <footer id="status" role="status">Loading repository…</footer>
   <template id="panel-icons">
@@ -219,6 +233,15 @@
     <span data-icon="terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></span>
     <span data-icon="pull-requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17v-6a6 6 0 0 0-6-6m2-2-2 2 2 2"/></svg></span>
     <span data-icon="debug-console"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></span>
+    <span data-icon="panel-manager"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M9 12h12"/></svg></span>
+    <span data-icon="viewer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h10M7 17h6"/></svg></span>
+  </template>
+  <template id="pane-control-icons">
+    <span data-icon="split-h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg></span>
+    <span data-icon="split-v"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/></svg></span>
+    <span data-icon="maximize"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span>
+    <span data-icon="restore"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg></span>
+    <span data-icon="close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></span>
   </template>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
@@ -235,8 +258,10 @@
         <div id="settings-docks"></div>
       </fieldset>
       <fieldset>
-        <legend>Project path bar</legend>
-        <div id="settings-project-bar"></div>
+        <legend>Project path bar &amp; viewer</legend>
+        <div id="settings-project-bar">
+          <label><input id="viewer-visible" type="checkbox"> Show viewer initially</label>
+        </div>
       </fieldset>
       <fieldset>
         <legend>GitHub</legend>

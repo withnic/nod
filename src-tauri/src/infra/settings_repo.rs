@@ -291,7 +291,7 @@ fn render_template(settings: &AppSettings) -> Result<String, AppError> {
     for line in json.lines() {
         let comment = line.trim_start().split_once(':').and_then(|(key, _)| match key {
             "\"protected_branches\"" => Some("Branch patterns protected from Clean up. * matches any text, including /. The default branch, main, master and develop are always protected."),
-            "\"layout\"" => Some("Panel placement: position is left, right, top or bottom; slot is 1 or 2."),
+            "\"layout\"" => Some("Panel placement: position is left, right, top or bottom; slot is 1..4 for left/right and 1..2 for top/bottom."),
             "\"github\"" => Some("GitHub pull requests and CI status from the GitHub CLI (gh)."),
             "\"poll_interval_minutes\"" => Some("Auto-polling interval in minutes while CI is pending (default 3, 0 to disable, max 60)."),
             "\"project_poll_intervals\"" => Some("Per-project CI polling interval overrides in minutes (keyed by normalized root_dir)."),
