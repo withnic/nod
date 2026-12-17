@@ -45,6 +45,7 @@ impl CloseReport {
 
 struct Session {
     owner: String,
+    worktree_id: Option<String>,
     child: Box<dyn Child + Send + Sync>,
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Writer>,
@@ -207,6 +208,21 @@ impl PtyManager {
         on_output: impl Fn(&str, Vec<u8>) + Send + 'static,
         on_exit: impl FnOnce(&str) + Send + 'static,
     ) -> Result<String, AppError> {
+        self.spawn_for_worktree(owner, None, cwd, cols, rows, on_output, on_exit)
+    }
+
+    /// Spawns a terminal session associated with an optional `worktree_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_for_worktree(
+        &self,
+        owner: &str,
+        worktree_id: Option<&str>,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        on_output: impl Fn(&str, Vec<u8>) + Send + 'static,
+        on_exit: impl FnOnce(&str) + Send + 'static,
+    ) -> Result<String, AppError> {
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.shutting_down {
             return Err(pty_error("terminal manager is shutting down"));
@@ -279,6 +295,7 @@ impl PtyManager {
             id.clone(),
             Session {
                 owner: owner.to_owned(),
+                worktree_id: worktree_id.map(str::to_owned),
                 child,
                 master: Some(pair.master),
                 writer: Some(Arc::new(Mutex::new(writer))),
@@ -325,7 +342,12 @@ impl PtyManager {
     /// Requests the shell to exit, waits up to `timeout_ms`, then kills it.
     /// `timeout_ms` is already clamped by the caller (`clamp_close_timeout`).
     pub fn close(&self, owner: &str, id: &str, timeout_ms: u64) -> Result<CloseReport, AppError> {
-        self.close_where(Some(owner), Some(id), Duration::from_millis(timeout_ms))
+        self.close_where(
+            Some(owner),
+            Some(id),
+            None,
+            Duration::from_millis(timeout_ms),
+        )
     }
 
     /// Stops new sessions for the window label without closing existing ones.
@@ -339,11 +361,49 @@ impl PtyManager {
 
     pub fn close_window(&self, owner: &str) -> Result<CloseReport, AppError> {
         self.mark_window_closed(owner);
-        self.close_where(Some(owner), None, self.close_timeout)
+        self.close_where(Some(owner), None, None, self.close_timeout)
     }
 
     pub fn close_all(&self) -> Result<CloseReport, AppError> {
-        self.close_where(None, None, self.close_timeout)
+        self.close_where(None, None, None, self.close_timeout)
+    }
+
+    /// Counts live sessions bound to each worktree: `(current_window, other_windows)`.
+    pub fn worktree_session_counts(
+        &self,
+        worktree_ids: &[String],
+        current_owner: &str,
+    ) -> HashMap<String, (usize, usize)> {
+        let wanted: HashSet<&str> = worktree_ids.iter().map(String::as_str).collect();
+        let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+        let sessions = self.sessions.lock().unwrap();
+        for session in sessions.entries.values() {
+            if session.closing {
+                continue;
+            }
+            let Some(wt_id) = session.worktree_id.as_deref() else {
+                continue;
+            };
+            if !wanted.contains(wt_id) {
+                continue;
+            }
+            let entry = counts.entry(wt_id.to_owned()).or_insert((0, 0));
+            if session.owner == current_owner {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+        counts
+    }
+
+    /// Closes every session bound to any of `worktree_ids` across all windows.
+    pub fn close_worktrees(&self, worktree_ids: &[String]) -> Result<CloseReport, AppError> {
+        if worktree_ids.is_empty() {
+            return Ok(CloseReport::default());
+        }
+        let wanted: HashSet<&str> = worktree_ids.iter().map(String::as_str).collect();
+        self.close_where(None, None, Some(&wanted), self.close_timeout)
     }
 
     /// Sends every matching session its close request first, then waits for
@@ -353,6 +413,7 @@ impl PtyManager {
         &self,
         owner: Option<&str>,
         id: Option<&str>,
+        worktree_ids: Option<&HashSet<&str>>,
         timeout: Duration,
     ) -> Result<CloseReport, AppError> {
         let deadline = Instant::now() + timeout;
@@ -363,6 +424,12 @@ impl PtyManager {
             for (sid, session) in sessions.entries.iter_mut() {
                 if id.is_some_and(|wanted| wanted != sid)
                     || owner.is_some_and(|label| session.owner != label)
+                    || worktree_ids.is_some_and(|ids| {
+                        session
+                            .worktree_id
+                            .as_deref()
+                            .map_or(true, |wt_id| !ids.contains(wt_id))
+                    })
                 {
                     continue;
                 }

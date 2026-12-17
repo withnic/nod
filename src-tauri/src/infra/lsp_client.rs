@@ -515,6 +515,57 @@ impl LspRuntime {
         }
     }
 
+    pub fn active_servers_for_worktrees(
+        &self,
+        worktree_ids: &[String],
+    ) -> HashMap<String, Vec<String>> {
+        let wanted: HashSet<&str> = worktree_ids.iter().map(String::as_str).collect();
+        let mut by_worktree: HashMap<String, Vec<String>> = HashMap::new();
+        if let Ok(sessions) = self.sessions.lock() {
+            for (wt_id, server_id) in sessions.keys() {
+                if wanted.contains(wt_id.as_str()) {
+                    by_worktree
+                        .entry(wt_id.clone())
+                        .or_default()
+                        .push(server_id.clone());
+                }
+            }
+        }
+        for servers in by_worktree.values_mut() {
+            servers.sort();
+            servers.dedup();
+        }
+        by_worktree
+    }
+
+    pub fn shutdown_worktrees(&self, worktree_ids: &[String]) {
+        if worktree_ids.is_empty() {
+            return;
+        }
+        let wanted: HashSet<&str> = worktree_ids.iter().map(String::as_str).collect();
+        let to_stop: Vec<Arc<LspSession>> = self
+            .sessions
+            .lock()
+            .map(|mut map| {
+                let keys: Vec<(String, String)> = map
+                    .keys()
+                    .filter(|(wt_id, _)| wanted.contains(wt_id.as_str()))
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            })
+            .unwrap_or_default();
+        if let Ok(mut diags) = self.diagnostics.lock() {
+            diags.retain(|(wt_id, _), _| !wanted.contains(wt_id.as_str()));
+        }
+        if let Ok(mut docs) = self.documents.lock() {
+            docs.retain(|(wt_id, _), _| !wanted.contains(wt_id.as_str()));
+        }
+        for session in to_stop {
+            session.shutdown();
+        }
+    }
+
     pub fn shutdown_all(&self) {
         let all: Vec<Arc<LspSession>> = self
             .sessions
@@ -974,5 +1025,57 @@ mod tests {
         assert_eq!(logs[0].message, "msg 10");
         runtime.clear_debug_logs();
         assert!(runtime.debug_logs().is_empty());
+    }
+
+    #[test]
+    fn shutdown_worktrees_clears_cached_diagnostics_and_documents_for_target_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = LspRuntime::with_dir(dir.path().to_path_buf(), Arc::new(FakeClock::new(100)));
+        runtime
+            .diagnostics
+            .lock()
+            .unwrap()
+            .insert(("wt1".into(), "a.rs".into()), vec![]);
+        runtime
+            .diagnostics
+            .lock()
+            .unwrap()
+            .insert(("wt2".into(), "b.rs".into()), vec![]);
+        runtime
+            .documents
+            .lock()
+            .unwrap()
+            .insert(("wt1".into(), "a.rs".into()), "fn main() {}".into());
+        runtime
+            .documents
+            .lock()
+            .unwrap()
+            .insert(("wt2".into(), "b.rs".into()), "fn keep() {}".into());
+
+        assert!(runtime
+            .active_servers_for_worktrees(&["wt1".into()])
+            .is_empty());
+        runtime.shutdown_worktrees(&["wt1".into()]);
+
+        assert!(!runtime
+            .diagnostics
+            .lock()
+            .unwrap()
+            .contains_key(&("wt1".into(), "a.rs".into())));
+        assert!(runtime
+            .diagnostics
+            .lock()
+            .unwrap()
+            .contains_key(&("wt2".into(), "b.rs".into())));
+        assert!(!runtime
+            .documents
+            .lock()
+            .unwrap()
+            .contains_key(&("wt1".into(), "a.rs".into())));
+        assert!(runtime
+            .documents
+            .lock()
+            .unwrap()
+            .contains_key(&("wt2".into(), "b.rs".into())));
     }
 }
