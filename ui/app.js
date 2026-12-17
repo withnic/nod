@@ -26,6 +26,8 @@ const state = {
   gutterSelection: null,
   highlightedLines: [],
   sendTemplate: defaultSendTemplate,
+  autoResumeAi: false,
+  rememberLayout: true,
   history: [],
   historyIndex: -1,
   commitRequest: 0,
@@ -2751,6 +2753,138 @@ async function search(event) {
   }
 }
 
+const AI_AGENTS = {
+  claude: {
+    id: "claude",
+    label: "Claude",
+    badgeClass: "ai-badge-claude",
+    resumeCommand: id => (id ? `claude --resume ${id}` : "claude --continue"),
+  },
+  codex: {
+    id: "codex",
+    label: "Codex",
+    badgeClass: "ai-badge-codex",
+    resumeCommand: id => (id ? `codex resume ${id}` : "codex resume --last"),
+  },
+  gemini: {
+    id: "gemini",
+    label: "Gemini",
+    badgeClass: "ai-badge-gemini",
+    resumeCommand: id => (id ? `gemini --resume ${id}` : "gemini --resume latest"),
+  },
+  agy: {
+    id: "agy",
+    label: "AGY",
+    badgeClass: "ai-badge-agy",
+    resumeCommand: id => (id ? `agy --resume ${id}` : "agy --resume"),
+  },
+  aider: {
+    id: "aider",
+    label: "Aider",
+    badgeClass: "ai-badge-aider",
+    resumeCommand: () => "aider --restore-chat-history",
+  },
+  opencode: {
+    id: "opencode",
+    label: "OpenCode",
+    badgeClass: "ai-badge-opencode",
+    resumeCommand: () => "opencode --continue",
+  },
+};
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const AI_AUTO_RESUME_DELAY_MS = 700;
+
+function createAiBadge(agentId) {
+  const info = AI_AGENTS[agentId];
+  if (!info) return null;
+  const badge = element("span", info.label, `ai-badge ${info.badgeClass}`);
+  badge.title = info.label + " AI session";
+  return badge;
+}
+
+function buildAiResumeCommand(agentId, sessionId) {
+  const info = AI_AGENTS[agentId];
+  if (!info) return null;
+  const safeId = sessionId && SAFE_SESSION_ID_RE.test(sessionId) ? sessionId : null;
+  return info.resumeCommand(safeId);
+}
+
+function parseAiLaunchCommand(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const tokens = trimmed.split(/\s+/);
+  let idx = 0;
+  // Skip common env/wrapper prefixes like npx, pnpm dlx, env, etc.
+  if (tokens[idx] === "npx" || tokens[idx] === "bunx" || tokens[idx] === "pnpx") idx += 1;
+  else if (tokens[idx] === "pnpm" && tokens[idx + 1] === "dlx") idx += 2;
+  const rawCmd = (tokens[idx] ?? "").split(/[\\/]/).pop().toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/i, "");
+  let agent = null;
+  if (rawCmd === "claude") agent = "claude";
+  else if (rawCmd === "codex") agent = "codex";
+  else if (rawCmd === "gemini") agent = "gemini";
+  else if (rawCmd === "agy" || rawCmd === "antigravity") agent = "agy";
+  else if (rawCmd === "aider") agent = "aider";
+  else if (rawCmd === "opencode") agent = "opencode";
+  if (!agent) return null;
+
+  let sessionId = null;
+  const rest = tokens.slice(idx + 1);
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if ((arg === "--resume" || arg === "-r" || arg === "resume") && rest[i + 1] && !rest[i + 1].startsWith("-")) {
+      const candidate = rest[i + 1];
+      if (candidate !== "latest" && candidate !== "last" && SAFE_SESSION_ID_RE.test(candidate)) {
+        sessionId = candidate;
+      }
+      break;
+    }
+    const eq = /^--resume=([A-Za-z0-9_-]{1,128})$/.exec(arg);
+    if (eq && eq[1] !== "latest" && eq[1] !== "last") {
+      sessionId = eq[1];
+      break;
+    }
+  }
+  return { agent, sessionId };
+}
+
+function parseAiTerminalTitle(rawTitle, currentAgent) {
+  if (typeof rawTitle !== "string") return null;
+  const raw = rawTitle.trim();
+  if (!raw) return null;
+  // Ignore typical OS shell executable/path titles.
+  if (/^(administrator:\s*)?(windows\s+powershell|powershell(\s+\d+)?|pwsh|command\s+prompt|cmd(\.exe)?|bash|zsh|fish|sh|git\s+bash)$/i.test(raw)) {
+    return null;
+  }
+  if (/^([a-z]:[\\/]|\/|~\/|\\\\)/i.test(raw) && !/\b(claude|codex|gemini|agy|antigravity|aider|opencode)\b/i.test(raw)) {
+    return null;
+  }
+  const hasClaudeGlyph = /^[✳✶✻✽✢⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂⠐⠁⠄⡀⢀⠠⠈]/.test(raw);
+  const hasGeminiGlyph = /^[◇✦◆]/.test(raw);
+  const cleaned = raw.replace(/^[✳✶✻✽✢⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂⠐⠁⠄⡀⢀⠠⠈◇✦◆●○\s]+/, "").trim();
+  if (!cleaned) return null;
+
+  let detectedAgent = currentAgent ?? null;
+  if (/\bclaude(\s+code)?\b/i.test(cleaned)) detectedAgent = "claude";
+  else if (/\bcodex\b/i.test(cleaned)) detectedAgent = "codex";
+  else if (/\bgemini\b/i.test(cleaned)) detectedAgent = "gemini";
+  else if (/\b(antigravity|agy)\b/i.test(cleaned)) detectedAgent = "agy";
+  else if (/\baider\b/i.test(cleaned)) detectedAgent = "aider";
+  else if (/\bopencode\b/i.test(cleaned)) detectedAgent = "opencode";
+  else if (hasClaudeGlyph && !detectedAgent) detectedAgent = "claude";
+  else if (hasGeminiGlyph && !detectedAgent) detectedAgent = "gemini";
+
+  if (!detectedAgent) return null;
+
+  // Strip redundant leading agent prefix like "Claude Code - " or "Gemini: " when a real conversation title follows.
+  const stripped = cleaned
+    .replace(/^(claude\s*code|claude|codex|gemini|antigravity|agy|aider|opencode)\s*[-–—:|·]\s*/i, "")
+    .trim();
+  const title = stripped || cleaned;
+  // Ignore bare agent name alone if we already have a richer title.
+  const isBareAgentName = /^(claude(\s+code)?|codex|gemini|antigravity|agy|aider|opencode)$/i.test(title);
+  return { agent: detectedAgent, title: isBareAgentName ? null : title };
+}
+
 function setupTerminalPane() {
   const renameDialog = $("terminal-rename");
   const titleInput = $("terminal-title-input");
@@ -2766,6 +2900,7 @@ function setupTerminalPane() {
     ["#c0c7fe", "#20243a"],
   ];
   const panes = new Map();
+  const pendingRestores = new Map(); // paneId -> savedTabs[]
   let focusedPane = null;
   let renaming = null;
   let nextTab = 0;
@@ -2789,6 +2924,13 @@ function setupTerminalPane() {
     tab.output.setAttribute("aria-hidden", String(!isActive));
   }
 
+  function renderTabButton(tab) {
+    const badge = tab.aiAgent ? createAiBadge(tab.aiAgent) : null;
+    const text = element("span", tab.title);
+    if (badge) tab.select.replaceChildren(badge, text);
+    else tab.select.replaceChildren(text);
+  }
+
   function updatePaneControls(pane, focus = false) {
     pane.newTab.disabled = !invoke || !terminalTarget();
     pane.body.style.backgroundColor = pane.active?.background ?? "";
@@ -2797,11 +2939,29 @@ function setupTerminalPane() {
       setTabVisibility(tab, tab === pane.active);
       tab.close.disabled = tab.phase === "closing";
     }
-    const message = pane.active?.message || (!pane.active
+    const active = pane.active;
+    const aiInfo = active?.aiAgent ? AI_AGENTS[active.aiAgent] : null;
+    const paneTitle = active?.aiTitle
+      ? `${aiInfo ? aiInfo.label + ": " : ""}${active.aiTitle}`
+      : (active?.title ?? "Terminal");
+    pane.element.setAttribute("aria-label", paneTitle);
+    const defaultHint = active?.aiTitle
+      ? `${aiInfo ? "[" + aiInfo.label + "] " : ""}${active.aiTitle}`
+      : "";
+    const message = active?.message || (!active
       ? (state.root ? "Open a terminal tab in the Repository Root."
         : state.worktree ? "Open a terminal tab for the selected worktree." : "Select a worktree to open a terminal.")
-      : "");
-    status(message, pane.active?.isError ?? false, pane.feedback);
+      : defaultHint);
+    status(message, active?.isError ?? false, pane.feedback);
+    if (pane.resumeBtn) {
+      const canResume = Boolean(active?.pendingResume && active?.aiAgent && active?.phase === "running");
+      pane.resumeBtn.hidden = !canResume;
+      if (canResume) {
+        const label = AI_AGENTS[active.aiAgent]?.label ?? "AI";
+        pane.resumeBtn.textContent = `↺ Resume ${label}`;
+        pane.resumeBtn.title = buildAiResumeCommand(active.aiAgent, active.aiSessionId) ?? "";
+      }
+    }
     if (focus && isPaneVisible(pane)) {
       if (pane.active?.phase === "starting" || pane.active?.phase === "running") pane.active.term.focus();
       else if (pane.active) pane.active.select.focus({ preventScroll: true });
@@ -2810,6 +2970,7 @@ function setupTerminalPane() {
   }
 
   function updateAllPanes() {
+    tryRestorePendingTabs();
     for (const pane of panes.values()) updatePaneControls(pane);
   }
 
@@ -2824,15 +2985,36 @@ function setupTerminalPane() {
     notifyTerminalsChanged();
   }
 
-  function setTitle(tab, title) {
+  function setTitle(tab, title, { isCustom = false } = {}) {
     tab.title = title;
-    tab.select.textContent = title;
-    tab.select.title = title + " · " + tab.worktreePath;
+    if (isCustom) tab.customTitle = true;
+    renderTabButton(tab);
+    const agentPrefix = tab.aiAgent && AI_AGENTS[tab.aiAgent] ? `[${AI_AGENTS[tab.aiAgent].label}] ` : "";
+    tab.select.title = agentPrefix + title + " · " + tab.worktreePath;
     tab.rename.setAttribute("aria-label", "Rename " + title);
     tab.close.setAttribute("aria-label", "Close " + title);
     tab.term.textarea?.setAttribute("aria-label", title + " terminal input");
     tab.output.setAttribute("aria-label", title + " shell output");
+    if (tab.pane && tab === tab.pane.active) updatePaneControls(tab.pane);
     notifyTerminalsChanged();
+  }
+
+  function setTabAiAgent(tab, agentId, sessionId = null) {
+    if (!AI_AGENTS[agentId]) return;
+    let changed = false;
+    if (tab.aiAgent !== agentId) {
+      tab.aiAgent = agentId;
+      changed = true;
+    }
+    if (sessionId && SAFE_SESSION_ID_RE.test(sessionId) && tab.aiSessionId !== sessionId) {
+      tab.aiSessionId = sessionId;
+      changed = true;
+    }
+    if (changed) {
+      renderTabButton(tab);
+      if (tab.pane && tab === tab.pane.active) updatePaneControls(tab.pane);
+      notifyTerminalsChanged();
+    }
   }
 
   function openRenameDialog(tab) {
@@ -2846,7 +3028,7 @@ function setupTerminalPane() {
     event.preventDefault();
     const title = titleInput.value.trim();
     if (!title || !renaming) return;
-    setTitle(renaming, title);
+    setTitle(renaming, title, { isCustom: true });
     renameDialog.close();
   });
   $("terminal-rename-cancel").addEventListener("click", () => renameDialog.close());
@@ -2916,6 +3098,11 @@ function setupTerminalPane() {
       tab.phase = "running";
       tabStatus(tab, "");
       if (tab.pane) void resizeTab(tab.pane, tab);
+      if (tab.pendingResume && tab.aiAgent && state.autoResumeAi) {
+        setTimeout(() => {
+          if (tab.phase === "running" && tab.pendingResume) runResumeOnTab(tab);
+        }, AI_AUTO_RESUME_DELAY_MS);
+      }
       notifyTerminalsChanged();
     } catch (error) {
       if (tab.phase === "closing") return;
@@ -2960,14 +3147,58 @@ function setupTerminalPane() {
     return true;
   }
 
-  function openTab(pane = focusedPane ?? primaryPane) {
+  function runResumeOnTab(tab) {
+    if (!tab || tab.phase !== "running" || !tab.aiAgent) return false;
+    const cmd = buildAiResumeCommand(tab.aiAgent, tab.aiSessionId);
+    if (!cmd) return false;
+    tab.pendingResume = false;
+    if (tab.pane) updatePaneControls(tab.pane, true);
+    sendInput(tab, Array.from(encoder.encode(cmd + "\r")));
+    notifyTerminalsChanged();
+    return true;
+  }
+
+  function resolveSavedTarget(saved) {
+    if (!saved) return null;
+    const norm = p => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const wantedPath = norm(saved.worktreePath);
+    if (saved.targetKind === "repository_root") {
+      const project = state.projects.find(p => p.id === saved.targetId)
+        ?? (wantedPath ? state.projects.find(p => norm(p.repo.root_dir) === wantedPath) : null);
+      if (project) {
+        return {
+          kind: "repository_root",
+          id: project.id,
+          path: project.repo.root_dir,
+          label: project.name + ": Repository Root",
+        };
+      }
+    } else {
+      for (const project of state.projects) {
+        const tree = project.repo.worktrees.find(t => t.id === saved.targetId)
+          ?? (wantedPath ? project.repo.worktrees.find(t => norm(t.path) === wantedPath) : null);
+        if (tree) {
+          return {
+            kind: "worktree",
+            id: tree.id,
+            path: tree.path,
+            label: project.name + ": " + tree.branch,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function openTab(pane = focusedPane ?? primaryPane, restoreOptions = null) {
     if (!pane) return null;
-    const target = terminalTarget();
-    if (pane.newTab.disabled || !target
+    const target = restoreOptions?.target ?? terminalTarget();
+    if (!invoke || !target
       || (target.kind === "worktree" && state.cleanup?.deletingWorktreeIds?.has(target.id))) return null;
     const [accent, background] = palette[nextTab % palette.length];
     const worktreeLabel = target.label;
-    const label = worktreeLabel + " · " + ++nextTab;
+    const defaultLabel = worktreeLabel + " · " + ++nextTab;
+    const label = restoreOptions?.title || defaultLabel;
     const output = element("div", null, "terminal-output");
     output.setAttribute("role", "region");
     const term = new window.Terminal({
@@ -2985,13 +3216,21 @@ function setupTerminalPane() {
       pane,
       output, term, fit, accent, background,
       title: label,
+      customTitle: Boolean(restoreOptions?.customTitle),
+      aiAgent: restoreOptions?.aiAgent && AI_AGENTS[restoreOptions.aiAgent] ? restoreOptions.aiAgent : null,
+      aiSessionId: restoreOptions?.aiSessionId && SAFE_SESSION_ID_RE.test(restoreOptions.aiSessionId) ? restoreOptions.aiSessionId : null,
+      aiTitle: restoreOptions?.aiTitle ?? null,
+      pendingResume: Boolean(restoreOptions?.aiAgent && AI_AGENTS[restoreOptions.aiAgent]),
+      cmdBuffer: "",
+      targetKind: target.kind,
+      targetId: target.id,
       worktreeId: target.kind === "worktree" ? target.id : null,
       worktreePath: target.path, worktreeLabel,
       phase: "starting",
       message: "Starting shell…",
       writes: Promise.resolve(),
     };
-    tab.select = button(label, () => selectTab(tab.pane, tab, true), "terminal-tab-title");
+    tab.select = button(null, () => selectTab(tab.pane, tab, true), "terminal-tab-title");
     tab.rename = button("✎", () => openRenameDialog(tab), "terminal-tab-rename");
     tab.rename.title = "Rename terminal";
     tab.close = button("×", () => void closeTab(tab), "terminal-tab-close");
@@ -3007,17 +3246,54 @@ function setupTerminalPane() {
     if (pane.active) setTabVisibility(pane.active, false);
     term.open(output);
     term.onData(text => sendText(tab, text));
+    term.onTitleChange(rawTitle => {
+      const parsed = parseAiTerminalTitle(rawTitle, tab.aiAgent);
+      if (!parsed) return;
+      setTabAiAgent(tab, parsed.agent);
+      if (parsed.title) {
+        tab.aiTitle = parsed.title;
+        tab.pendingResume = false;
+        if (!tab.customTitle) setTitle(tab, parsed.title);
+        else if (tab.pane && tab === tab.pane.active) updatePaneControls(tab.pane);
+      }
+    });
     setupClipboard(tab);
     term.onBinary(text => sendInput(tab, Array.from(text, char => char.charCodeAt(0))));
     pane.tabs.push(tab);
-    setTitle(tab, label);
+    setTitle(tab, label, { isCustom: tab.customTitle });
     tab.size = dimensions(tab);
     term.resize(tab.size.cols, tab.size.rows);
     tab.starting = startTab(tab, target);
-    selectTab(pane, tab, true);
+    selectTab(pane, tab, !restoreOptions?.background);
     pane.observer.observe(output);
     controls.scrollIntoView({ block: "nearest", inline: "nearest" });
     return tab;
+  }
+
+  function tryRestorePendingTabs() {
+    if (!pendingRestores.size || !state.projects.length) return;
+    for (const [paneId, savedTabs] of [...pendingRestores.entries()]) {
+      const pane = panes.get(paneId);
+      pendingRestores.delete(paneId);
+      if (!pane || pane.tabs.length) continue;
+      let activeRestored = null;
+      for (const saved of savedTabs) {
+        const target = resolveSavedTarget(saved);
+        if (!target) continue;
+        const tab = openTab(pane, {
+          target,
+          title: saved.title,
+          customTitle: saved.customTitle,
+          aiAgent: saved.aiAgent,
+          aiSessionId: saved.aiSessionId,
+          aiTitle: saved.aiTitle,
+          background: true,
+        });
+        if (tab && saved.isActive) activeRestored = tab;
+      }
+      if (activeRestored) selectTab(pane, activeRestored, false);
+      else if (pane.tabs.length) selectTab(pane, pane.tabs[0], false);
+    }
   }
 
   async function resizeTab(pane, tab) {
@@ -3134,7 +3410,7 @@ function setupTerminalPane() {
     }, { capture: true });
   }
 
-  function registerPane({ element: paneEl, bar, newTab, tabList, viewport, feedback, isPrimary }) {
+  function registerPane({ element: paneEl, bar, newTab, tabList, viewport, feedback, resumeBtn, isPrimary }) {
     const id = "terminal-" + ++nextPaneId;
     const body = viewport.parentElement;
     const pane = {
@@ -3147,6 +3423,7 @@ function setupTerminalPane() {
       viewport,
       body,
       feedback,
+      resumeBtn,
       tabs: [],
       active: null,
       observer: null,
@@ -3156,6 +3433,9 @@ function setupTerminalPane() {
     });
     pane.observer.observe(viewport);
     newTab.addEventListener("click", () => openTab(pane));
+    resumeBtn?.addEventListener("click", () => {
+      if (pane.active) runResumeOnTab(pane.active);
+    });
     const markFocused = () => {
       if (focusedPane !== pane) {
         focusedPane = pane;
@@ -3180,6 +3460,7 @@ function setupTerminalPane() {
     tabList: $("terminal-tabs"),
     viewport: $("terminal-content"),
     feedback: $("terminal-status"),
+    resumeBtn: $("terminal-resume"),
     isPrimary: true,
   });
 
@@ -3200,10 +3481,15 @@ function setupTerminalPane() {
     const body = element("div", null, "terminal-body");
     const viewport = element("div", null, "terminal-content");
     body.append(viewport);
+    const footer = element("div", null, "terminal-footer");
     const feedback = element("div", null, "terminal-status");
     feedback.setAttribute("role", "status");
-    paneEl.append(bar, body, feedback);
-    const pane = registerPane({ element: paneEl, bar, newTab, tabList, viewport, feedback, isPrimary: false });
+    const resumeBtn = element("button", null, "terminal-resume-btn");
+    resumeBtn.type = "button";
+    resumeBtn.hidden = true;
+    footer.append(feedback, resumeBtn);
+    paneEl.append(bar, body, footer);
+    const pane = registerPane({ element: paneEl, bar, newTab, tabList, viewport, feedback, resumeBtn, isPrimary: false });
     notifyTerminalsChanged();
     return pane.id;
   }
@@ -3248,8 +3534,9 @@ function setupTerminalPane() {
   function notifyPaneShown(paneId, autoOpen = true) {
     const pane = panes.get(paneId);
     if (!pane) return;
+    tryRestorePendingTabs();
     updatePaneControls(pane);
-    if (autoOpen && !pane.tabs.length && !pane.newTab.disabled) openTab(pane);
+    if (autoOpen && !pane.tabs.length && !pendingRestores.has(paneId) && !pane.newTab.disabled) openTab(pane);
     else selectTab(pane, pane.active, true);
   }
 
@@ -3289,10 +3576,19 @@ function setupTerminalPane() {
       isPrimary: pane.isPrimary,
       visible: isPaneVisible(pane),
       isFocused: pane === focusedPane,
+      activeAiTitle: pane.active?.aiTitle ?? null,
+      activeAiAgent: pane.active?.aiAgent ?? null,
       tabs: pane.tabs.map(tab => ({
         id: tab.id,
         title: tab.title,
+        customTitle: tab.customTitle,
+        aiAgent: tab.aiAgent,
+        aiSessionId: tab.aiSessionId,
+        aiTitle: tab.aiTitle,
+        pendingResume: tab.pendingResume,
         accent: tab.accent,
+        targetKind: tab.targetKind,
+        targetId: tab.targetId,
         worktreeLabel: tab.worktreeLabel,
         worktreePath: tab.worktreePath,
         phase: tab.phase,
@@ -3301,10 +3597,58 @@ function setupTerminalPane() {
     }));
   }
 
+  function serializePaneTabs(paneId) {
+    const pending = pendingRestores.get(paneId);
+    if (pending?.length) return pending;
+    const pane = panes.get(paneId);
+    if (!pane) return [];
+    return pane.tabs
+      .filter(tab => tab.phase !== "closing")
+      .map(tab => ({
+        title: tab.title,
+        customTitle: tab.customTitle,
+        aiAgent: tab.aiAgent,
+        aiSessionId: tab.aiSessionId,
+        aiTitle: tab.aiTitle,
+        targetKind: tab.targetKind,
+        targetId: tab.targetId,
+        worktreePath: tab.worktreePath,
+        worktreeLabel: tab.worktreeLabel,
+        isActive: tab === pane.active,
+      }));
+  }
+
+  function queueRestorePaneTabs(paneId, savedTabs) {
+    if (!Array.isArray(savedTabs) || !savedTabs.length) return;
+    pendingRestores.set(paneId, savedTabs);
+    tryRestorePendingTabs();
+  }
+
   window.addEventListener("nod:worktree-changed", updateAllPanes);
 
+  function trackCommandInput(tab, text) {
+    for (const ch of text) {
+      if (ch === "\r" || ch === "\n") {
+        const parsed = parseAiLaunchCommand(tab.cmdBuffer);
+        tab.cmdBuffer = "";
+        if (parsed) {
+          tab.pendingResume = false;
+          setTabAiAgent(tab, parsed.agent, parsed.sessionId);
+        }
+      } else if (ch === "\x03" || ch === "\x15") {
+        tab.cmdBuffer = "";
+      } else if (ch === "\x7f" || ch === "\b") {
+        tab.cmdBuffer = tab.cmdBuffer.slice(0, -1);
+      } else if (ch >= " " && tab.cmdBuffer.length < 256) {
+        tab.cmdBuffer += ch;
+      }
+    }
+  }
+
   function sendText(tab, text) {
-    if (text) sendInput(tab, Array.from(encoder.encode(text)));
+    if (!text) return;
+    trackCommandInput(tab, text);
+    sendInput(tab, Array.from(encoder.encode(text)));
   }
 
   async function copyText(text) {
@@ -3451,7 +3795,13 @@ function setupTerminalPane() {
     notifyPaneShown,
     refreshVisiblePanes,
     getSnapshot,
+    serializePaneTabs,
+    queueRestorePaneTabs,
     openTabInPane: paneId => openTab(panes.get(paneId) ?? primaryPane),
+    resumeTabById: tabId => {
+      const found = findTabById(tabId);
+      if (found) runResumeOnTab(found.tab);
+    },
     focusTab: tabId => {
       const found = findTabById(tabId);
       if (found) selectTab(found.pane, found.tab, true);
@@ -3676,9 +4026,12 @@ function setupLayout(updateShortcuts, terminal) {
   const MAX_SIDE_SLOTS = 4;
   const MAX_EDGE_SLOTS = 2;
   const DOCK_DRAG_MARGIN_PX = 24;
+  const DOCK_RESIZE_PADDING_PX = 5;
+  const SPLIT_RESIZER_PX = 5;
   const MIN_SPLIT_RATIO = 0.1;
   const MAX_SPLIT_RATIO = 0.9;
   const SPLIT_KEY_STEP = 0.05;
+  const WORKSPACE_LAYOUT_KEY = "nod:workspace-layout:v1";
   const maxSlotForSide = side => (side === "left" || side === "right" ? MAX_SIDE_SLOTS : MAX_EDGE_SLOTS);
   const names = {
     projects: "Projects",
@@ -3696,9 +4049,10 @@ function setupLayout(updateShortcuts, terminal) {
     lsp: { enabled: true, servers: {} },
     edit_history: { enabled: true },
     shortcuts: shortcutDefaults,
-    terminal: { send_template: defaultSendTemplate },
+    terminal: { send_template: defaultSendTemplate, auto_resume_ai: false },
     layout: {
       viewer_visible: true,
+      remember_layout: true,
       project_bar: { position: "top", size: 44 },
       docks: { left: { size: 300 }, right: { size: 300 }, top: { size: 240 }, bottom: { size: 260 } },
       panels: {
@@ -3734,6 +4088,9 @@ function setupLayout(updateShortcuts, terminal) {
   let settings;
   let recoveryBackup;
   let busy = false;
+  let layoutReady = false;
+  let saveLayoutTimer = null;
+  let activePanelDrag = null;
   let viewerVisible = true;
   let maximizedTarget = null; // null | { type: "viewer" } | { type: "leaf", side, leafId }
   let nextLeafId = 0;
@@ -3791,7 +4148,7 @@ function setupLayout(updateShortcuts, terminal) {
     return Math.max(horizontalColumnCount(node.first), horizontalColumnCount(node.second));
   }
 
-  function createLeaf(kind, panelName, slot = null, terminalPaneId = null) {
+  function createLeaf(kind, panelName, slot = null, terminalPaneId = null, pinnedWidth = null) {
     return {
       type: "leaf",
       id: "leaf-" + ++nextLeafId,
@@ -3799,7 +4156,66 @@ function setupLayout(updateShortcuts, terminal) {
       panelName,
       slot,
       terminalPaneId,
+      pinnedWidth,
     };
+  }
+
+  function getEffectivePinnedWidth(node) {
+    if (!node) return null;
+    if (node.type === "leaf") {
+      return Number.isFinite(node.pinnedWidth) && node.pinnedWidth > 0 ? node.pinnedWidth : null;
+    }
+    const firstPin = getEffectivePinnedWidth(node.first);
+    const secondPin = getEffectivePinnedWidth(node.second);
+    if (node.direction === "column") {
+      if (firstPin != null && secondPin != null) return Math.max(firstPin, secondPin);
+      return firstPin ?? secondPin;
+    }
+    if (firstPin != null && secondPin != null) return firstPin + secondPin + SPLIT_RESIZER_PX;
+    return null;
+  }
+
+  function sumPinnedColumnWidths(node) {
+    if (!node) return { pinnedSum: 0, pinnedCols: 0, unpinnedCols: 0 };
+    if (node.type === "leaf") {
+      const pin = getEffectivePinnedWidth(node);
+      return pin != null
+        ? { pinnedSum: pin, pinnedCols: 1, unpinnedCols: 0 }
+        : { pinnedSum: 0, pinnedCols: 0, unpinnedCols: 1 };
+    }
+    if (node.direction === "column") {
+      const colPin = getEffectivePinnedWidth(node);
+      return colPin != null
+        ? { pinnedSum: colPin, pinnedCols: 1, unpinnedCols: 0 }
+        : { pinnedSum: 0, pinnedCols: 0, unpinnedCols: 1 };
+    }
+    const a = sumPinnedColumnWidths(node.first);
+    const b = sumPinnedColumnWidths(node.second);
+    return {
+      pinnedSum: a.pinnedSum + b.pinnedSum + (a.pinnedCols && b.pinnedCols ? SPLIT_RESIZER_PX : 0),
+      pinnedCols: a.pinnedCols + b.pinnedCols,
+      unpinnedCols: a.unpinnedCols + b.unpinnedCols,
+    };
+  }
+
+  function setPinnedWidthOnSubtree(node, widthPx) {
+    if (!node) return;
+    const clamped = Math.max(MIN_HORIZONTAL_DOCK_SIZE, Math.round(widthPx));
+    if (node.type === "leaf") {
+      if (node.pinnedWidth != null) node.pinnedWidth = clamped;
+      return;
+    }
+    if (node.direction === "column") {
+      setPinnedWidthOnSubtree(node.first, clamped);
+      setPinnedWidthOnSubtree(node.second, clamped);
+    }
+  }
+
+  function leafDisplayLabel(leaf) {
+    if (!leaf) return "";
+    if (leaf.kind === "terminal") return "Terminal";
+    if (leaf.kind === "panel") return names[leaf.panelName] ?? leaf.panelName;
+    return "Empty split";
   }
 
   function allLeaves(node, out = []) {
@@ -4046,7 +4462,197 @@ function setupLayout(updateShortcuts, terminal) {
     releaseSplitTerminalsOutsideTrees();
   }
 
-  function applySettings(value, githubEnabled = value.github.enabled) {
+  function serializeLayoutNode(node) {
+    if (!node) return null;
+    if (node.type === "leaf") {
+      if (node.kind === "picker") return null;
+      return {
+        type: "leaf",
+        id: node.id,
+        kind: node.kind,
+        panelName: node.panelName,
+        slot: node.slot ?? null,
+        pinnedWidth: Number.isFinite(node.pinnedWidth) && node.pinnedWidth > 0 ? Math.round(node.pinnedWidth) : null,
+        ...(node.kind === "terminal" ? { tabs: terminal.serializePaneTabs(node.terminalPaneId) } : {}),
+      };
+    }
+    const first = serializeLayoutNode(node.first);
+    const second = serializeLayoutNode(node.second);
+    if (!first) return second;
+    if (!second) return first;
+    return {
+      type: "split",
+      id: node.id,
+      direction: node.direction === "column" ? "column" : "row",
+      ratio: Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, Number(node.ratio) || 0.5)),
+      first,
+      second,
+    };
+  }
+
+  function saveWorkspaceLayout(immediate = false) {
+    if (!layoutReady || !state.rememberLayout) return;
+    const write = () => {
+      saveLayoutTimer = null;
+      try {
+        const payload = {
+          version: 1,
+          viewerVisible,
+          dockSizes: Object.fromEntries(sides.map(side => [side, dockSizes[side]])),
+          dockTrees: Object.fromEntries(sides.map(side => [side, serializeLayoutNode(dockTrees[side])])),
+          savedPanelSplits: [...savedPanelSplits.entries()],
+          savedTerminalGroups: savedTerminalGroups
+            .map(group => ({
+              side: group.side,
+              subtree: serializeLayoutNode(group.subtree),
+              attachment: group.attachment ?? null,
+            }))
+            .filter(group => group.subtree),
+        };
+        localStorage.setItem(WORKSPACE_LAYOUT_KEY, JSON.stringify(payload));
+      } catch {
+        // Ignore storage quota or restricted storage errors.
+      }
+    };
+    if (saveLayoutTimer) clearTimeout(saveLayoutTimer);
+    if (immediate) write();
+    else saveLayoutTimer = setTimeout(write, 120);
+  }
+
+  function clearSavedWorkspaceLayout() {
+    if (saveLayoutTimer) {
+      clearTimeout(saveLayoutTimer);
+      saveLayoutTimer = null;
+    }
+    try {
+      localStorage.removeItem(WORKSPACE_LAYOUT_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function restoreWorkspaceLayout() {
+    let raw;
+    try {
+      raw = localStorage.getItem(WORKSPACE_LAYOUT_KEY);
+    } catch {
+      return false;
+    }
+    if (!raw) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || parsed.version !== 1 || typeof parsed.dockTrees !== "object") return false;
+
+    let assignedPrimary = false;
+    const seenPanels = new Set();
+    const trackId = (id, prefix) => {
+      const m = new RegExp(`^${prefix}-(\\d+)$`).exec(String(id ?? ""));
+      if (!m) return;
+      const num = Number(m[1]);
+      if (prefix === "leaf" && num > nextLeafId) nextLeafId = num;
+      if (prefix === "split" && num > nextSplitId) nextSplitId = num;
+    };
+
+    const hydrateNode = node => {
+      if (!node || typeof node !== "object") return null;
+      if (node.type === "leaf") {
+        const id = typeof node.id === "string" && node.id ? node.id : ("leaf-" + ++nextLeafId);
+        trackId(id, "leaf");
+        const pinnedWidth = Number.isFinite(node.pinnedWidth) && node.pinnedWidth >= MIN_HORIZONTAL_DOCK_SIZE
+          ? Math.min(MAX_DOCK_SIZE, Math.round(node.pinnedWidth))
+          : null;
+        if (node.kind === "terminal") {
+          const paneId = assignedPrimary ? terminal.createSplitPane() : terminal.primaryPaneId;
+          assignedPrimary = true;
+          if (Array.isArray(node.tabs) && node.tabs.length) {
+            terminal.queueRestorePaneTabs(paneId, node.tabs);
+          }
+          return {
+            type: "leaf",
+            id,
+            kind: "terminal",
+            panelName: "terminal",
+            slot: node.slot ?? null,
+            terminalPaneId: paneId,
+            pinnedWidth,
+          };
+        }
+        if (node.kind === "panel" && panelByName.has(node.panelName) && !seenPanels.has(node.panelName)) {
+          if (node.panelName === "pull_requests" && !state.githubEnabled) return null;
+          seenPanels.add(node.panelName);
+          return {
+            type: "leaf",
+            id,
+            kind: "panel",
+            panelName: node.panelName,
+            slot: node.slot ?? null,
+            terminalPaneId: null,
+            pinnedWidth,
+          };
+        }
+        return null;
+      }
+      if (node.type === "split") {
+        const id = typeof node.id === "string" && node.id ? node.id : ("split-" + ++nextSplitId);
+        trackId(id, "split");
+        const first = hydrateNode(node.first);
+        const second = hydrateNode(node.second);
+        if (!first) return second;
+        if (!second) return first;
+        const ratio = Number.isFinite(node.ratio)
+          ? Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, node.ratio))
+          : 0.5;
+        return {
+          type: "split",
+          id,
+          direction: node.direction === "column" ? "column" : "row",
+          ratio,
+          first,
+          second,
+        };
+      }
+      return null;
+    };
+
+    maximizedTarget = null;
+    savedPanelSplits.clear();
+    savedTerminalGroups = [];
+    for (const side of sides) {
+      dockTrees[side] = hydrateNode(parsed.dockTrees[side]);
+    }
+    if (typeof parsed.viewerVisible === "boolean") viewerVisible = parsed.viewerVisible;
+    if (Array.isArray(parsed.savedPanelSplits)) {
+      for (const entry of parsed.savedPanelSplits) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [name, data] = entry;
+        if (!panelByName.has(name) || !data || typeof data !== "object" || !sides.includes(data.side)) continue;
+        trackId(data.leafId, "leaf");
+        savedPanelSplits.set(name, data);
+      }
+    }
+    if (Array.isArray(parsed.savedTerminalGroups)) {
+      for (const group of parsed.savedTerminalGroups) {
+        if (!group || !sides.includes(group.side)) continue;
+        const subtree = hydrateNode(group.subtree);
+        if (subtree) savedTerminalGroups.push({ side: group.side, subtree, attachment: group.attachment ?? null });
+      }
+    }
+    for (const side of sides) {
+      const savedSize = parsed.dockSizes?.[side];
+      setDockSize(side, Number.isFinite(savedSize) ? savedSize : settings.layout.docks[side].size);
+    }
+    lastAutoCols.left = horizontalColumnCount(dockTrees.left);
+    lastAutoCols.right = horizontalColumnCount(dockTrees.right);
+    releaseSplitTerminalsOutsideTrees();
+    return true;
+  }
+
+  function applySettings(value, githubEnabled = value.github.enabled, options = {}) {
+    const { useSavedLayout = false } = options;
     const wasEnabled = state.githubEnabled;
     const wasOpen = isPanelOpen("pull_requests");
     settings = value;
@@ -4056,14 +4662,22 @@ function setupLayout(updateShortcuts, terminal) {
     state.githubProjectPollIntervals = value.github.project_poll_intervals ?? {};
     state.lspEnabled = value.lsp?.enabled ?? true;
     state.editHistoryEnabled = value.edit_history?.enabled ?? true;
+    state.rememberLayout = value.layout?.remember_layout ?? true;
+    state.autoResumeAi = value.terminal?.auto_resume_ai ?? false;
     viewerVisible = value.layout.viewer_visible ?? true;
-    rebuildTreesFromSettings();
     const bar = settings.layout.project_bar;
     workspace.dataset.projectBar = bar.position;
     workspace.style.setProperty("--project-bar-size", bar.size + "px");
     $("project-bar").hidden = bar.position === "hidden";
-    for (const side of sides) setDockSize(side, settings.layout.docks[side].size);
+    const restored = useSavedLayout && state.rememberLayout && restoreWorkspaceLayout();
+    if (!restored) {
+      rebuildTreesFromSettings();
+      for (const side of sides) setDockSize(side, settings.layout.docks[side].size);
+    }
     renderLayout();
+    if (restored) {
+      for (const { leaf } of allTerminalLeaves()) terminal.notifyPaneShown(leaf.terminalPaneId, false);
+    }
     if (state.githubEnabled) rescheduleAllPullRequests();
     else stopAllPullRequestPolling();
     renderPullRequests();
@@ -4128,11 +4742,314 @@ function setupLayout(updateShortcuts, terminal) {
     }
   }
 
+  function togglePinLeafWidth(side, leafId) {
+    const leaf = findLeaf(dockTrees[side], item => item.id === leafId);
+    if (!leaf) return;
+    if (leaf.pinnedWidth != null) {
+      leaf.pinnedWidth = null;
+    } else {
+      const host = dockFrame.querySelector(`.dock-leaf[data-leaf-id="${leafId}"]`);
+      const measured = host ? Math.round(host.getBoundingClientRect().width) : 300;
+      leaf.pinnedWidth = Math.max(MIN_HORIZONTAL_DOCK_SIZE, measured || 300);
+    }
+    renderLayout();
+    saveWorkspaceLayout(true);
+  }
+
+  function swapLeaves(sideA, leafIdA, sideB, leafIdB) {
+    if (sideA === sideB && leafIdA === leafIdB) return;
+    const leafA = findLeaf(dockTrees[sideA], item => item.id === leafIdA);
+    const leafB = findLeaf(dockTrees[sideB], item => item.id === leafIdB);
+    if (!leafA || !leafB) return;
+    const nextA = { ...leafB, id: leafA.id, slot: leafA.slot };
+    const nextB = { ...leafA, id: leafB.id, slot: leafB.slot };
+    if (sideA === sideB) {
+      const placeholder = { type: "leaf", id: "__swap_tmp__" };
+      let tree = replaceNode(dockTrees[sideA], leafIdA, placeholder);
+      tree = replaceNode(tree, leafIdB, nextB);
+      dockTrees[sideA] = replaceNode(tree, "__swap_tmp__", nextA);
+    } else {
+      dockTrees[sideA] = replaceNode(dockTrees[sideA], leafIdA, nextA);
+      dockTrees[sideB] = replaceNode(dockTrees[sideB], leafIdB, nextB);
+    }
+  }
+
+  function executeLeafDrop(sourceSide, sourceLeafId, dropTarget) {
+    if (!dropTarget) return;
+    if (maximizedTarget) maximizedTarget = null;
+    if (dropTarget.zone === "swap") {
+      swapLeaves(sourceSide, sourceLeafId, dropTarget.side, dropTarget.leafId);
+      renderLayout();
+      saveWorkspaceLayout(true);
+      return;
+    }
+    const sourceLeaf = findLeaf(dockTrees[sourceSide], item => item.id === sourceLeafId);
+    if (!sourceLeaf) return;
+    if (dropTarget.zone === "dock") {
+      if (dropTarget.side === sourceSide && allLeaves(dockTrees[sourceSide]).length === 1) {
+        renderPanelManager();
+        return;
+      }
+      const moved = { ...sourceLeaf, slot: null };
+      dockTrees[sourceSide] = removeLeafFromTree(dockTrees[sourceSide], sourceLeafId);
+      insertNodeWithAttachment(dropTarget.side, moved, null, null);
+      renderLayout();
+      saveWorkspaceLayout(true);
+      return;
+    }
+    if (dropTarget.leafId === sourceLeafId) {
+      renderPanelManager();
+      return;
+    }
+    const moved = { ...sourceLeaf, slot: null };
+    dockTrees[sourceSide] = removeLeafFromTree(dockTrees[sourceSide], sourceLeafId);
+    const targetLeaf = findLeaf(dockTrees[dropTarget.side], item => item.id === dropTarget.leafId);
+    if (!targetLeaf) {
+      insertNodeWithAttachment(dropTarget.side, moved, null, null);
+    } else {
+      const direction = (dropTarget.zone === "top" || dropTarget.zone === "bottom") ? "column" : "row";
+      const isFirst = dropTarget.zone === "top" || dropTarget.zone === "left";
+      dockTrees[dropTarget.side] = replaceNode(dockTrees[dropTarget.side], targetLeaf.id, {
+        type: "split",
+        id: "split-" + ++nextSplitId,
+        direction,
+        ratio: 0.5,
+        first: isFirst ? moved : targetLeaf,
+        second: isFirst ? targetLeaf : moved,
+      });
+    }
+    renderLayout();
+    saveWorkspaceLayout(true);
+  }
+
+  function attachPanelDragSource(handleEl, side, leaf, { ignoreSelector = null, sourceHighlightEl = null } = {}) {
+    if (!handleEl) return;
+    handleEl.dataset.dragBoundLeaf = leaf.id;
+    let pending = null;
+    let suppressClick = false;
+
+    handleEl.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || activePanelDrag) return;
+      if (ignoreSelector && event.target.closest(ignoreSelector)) return;
+      pending = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        active: false,
+      };
+    });
+
+    const onPointerMove = event => {
+      if (!pending || event.pointerId !== pending.pointerId) return;
+      if (!pending.active) {
+        if (Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) < 6) return;
+        pending.active = true;
+        beginActivePanelDrag(side, leaf, event, sourceHighlightEl ?? handleEl);
+      }
+      updateActivePanelDrag(event.clientX, event.clientY);
+    };
+
+    const onPointerEnd = event => {
+      if (!pending || event.pointerId !== pending.pointerId) return;
+      const wasActive = pending.active;
+      pending = null;
+      if (wasActive) {
+        finishActivePanelDrag(event.type === "pointerup");
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 0);
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
+    handleEl.addEventListener("click", event => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, { capture: true });
+
+    // Clean up window listeners automatically when handle is removed or replaced.
+    if (!handleEl._dragCleanup) {
+      handleEl._dragCleanup = () => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerEnd);
+        window.removeEventListener("pointercancel", onPointerEnd);
+      };
+    }
+  }
+
+  const headerDragCleanups = new Set();
+  const pmDragCleanups = new Set();
+
+  function trackDragHandle(handleEl, side, leaf, opts, bucket = headerDragCleanups) {
+    if (handleEl._dragCleanup) {
+      handleEl._dragCleanup();
+      headerDragCleanups.delete(handleEl._dragCleanup);
+      pmDragCleanups.delete(handleEl._dragCleanup);
+      handleEl._dragCleanup = null;
+    }
+    attachPanelDragSource(handleEl, side, leaf, opts);
+    if (handleEl._dragCleanup) bucket.add(handleEl._dragCleanup);
+  }
+
+  function clearTrackedDragHandles(bucket = headerDragCleanups) {
+    for (const cleanup of bucket) cleanup();
+    bucket.clear();
+  }
+
+  function clearDropVisuals() {
+    if (activePanelDrag?.indicator) activePanelDrag.indicator.hidden = true;
+    for (const el of document.querySelectorAll(".is-drop-before, .is-drop-after, .is-drop-swap, .is-drop-target")) {
+      el.classList.remove("is-drop-before", "is-drop-after", "is-drop-swap", "is-drop-target");
+    }
+  }
+
+  function beginActivePanelDrag(side, leaf, event, sourceEl) {
+    const ghost = element("div", leafDisplayLabel(leaf), "panel-drag-ghost");
+    ghost.style.left = event.clientX + "px";
+    ghost.style.top = event.clientY + "px";
+    const indicator = element("div", null, "panel-drop-indicator");
+    indicator.hidden = true;
+    document.body.append(ghost, indicator);
+    document.body.classList.add("is-dragging-panel");
+    sourceEl?.classList.add("is-drag-source");
+    const leafHost = dockFrame.querySelector(`.dock-leaf[data-leaf-id="${leaf.id}"]`);
+    leafHost?.classList.add("is-drag-source");
+    activePanelDrag = {
+      sourceSide: side,
+      sourceLeafId: leaf.id,
+      ghost,
+      indicator,
+      sourceEl,
+      leafHost,
+      target: null,
+    };
+    renderPanelManager();
+  }
+
+  function updateActivePanelDrag(clientX, clientY) {
+    if (!activePanelDrag) return;
+    activePanelDrag.ghost.style.left = clientX + "px";
+    activePanelDrag.ghost.style.top = clientY + "px";
+    clearDropVisuals();
+    activePanelDrag.target = null;
+
+    const hits = document.elementsFromPoint(clientX, clientY);
+    for (const el of hits) {
+      if (el === activePanelDrag.ghost || el === activePanelDrag.indicator) continue;
+
+      const pmItem = el.closest?.("[data-pm-drop-leaf]");
+      if (pmItem) {
+        const targetLeafId = pmItem.dataset.pmDropLeaf;
+        const targetSide = pmItem.dataset.pmDropSide;
+        if (targetLeafId === activePanelDrag.sourceLeafId) return;
+        const rect = pmItem.getBoundingClientRect();
+        const ry = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+        let zone = "swap";
+        if (ry < 0.28) zone = "top";
+        else if (ry > 0.72) zone = "bottom";
+        pmItem.classList.add(zone === "top" ? "is-drop-before" : zone === "bottom" ? "is-drop-after" : "is-drop-swap");
+        activePanelDrag.target = { side: targetSide, leafId: targetLeafId, zone };
+        return;
+      }
+
+      const pmGroup = el.closest?.(".pm-group[data-pm-drop-side]");
+      if (pmGroup) {
+        const targetSide = pmGroup.dataset.pmDropSide;
+        pmGroup.classList.add("is-drop-target");
+        activePanelDrag.target = { side: targetSide, leafId: null, zone: "dock" };
+        return;
+      }
+
+      const activityBar = el.closest?.(".activity-bar[id^='activity-']");
+      if (activityBar) {
+        const barSide = activityBar.id.replace("activity-", "");
+        if (sides.includes(barSide)) {
+          const rect = activityBar.getBoundingClientRect();
+          Object.assign(activePanelDrag.indicator.style, {
+            left: rect.left + "px",
+            top: rect.top + "px",
+            width: rect.width + "px",
+            height: rect.height + "px",
+          });
+          activePanelDrag.indicator.hidden = false;
+          activePanelDrag.target = { side: barSide, leafId: null, zone: "dock" };
+          return;
+        }
+      }
+
+      const leafHost = el.closest?.(".dock-leaf[data-leaf-id]");
+      if (leafHost) {
+        const targetLeafId = leafHost.dataset.leafId;
+        const targetSide = leafHost.dataset.side;
+        if (targetLeafId === activePanelDrag.sourceLeafId) return;
+        const rect = leafHost.getBoundingClientRect();
+        const rx = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+        const ry = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+        let zone = "swap";
+        let box = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+        if (ry < 0.25) {
+          zone = "top";
+          box = { left: rect.left, top: rect.top, width: rect.width, height: rect.height * 0.5 };
+        } else if (ry > 0.75) {
+          zone = "bottom";
+          box = { left: rect.left, top: rect.top + rect.height * 0.5, width: rect.width, height: rect.height * 0.5 };
+        } else if (rx < 0.25) {
+          zone = "left";
+          box = { left: rect.left, top: rect.top, width: rect.width * 0.5, height: rect.height };
+        } else if (rx > 0.75) {
+          zone = "right";
+          box = { left: rect.left + rect.width * 0.5, top: rect.top, width: rect.width * 0.5, height: rect.height };
+        }
+        Object.assign(activePanelDrag.indicator.style, {
+          left: box.left + "px",
+          top: box.top + "px",
+          width: box.width + "px",
+          height: box.height + "px",
+        });
+        activePanelDrag.indicator.hidden = false;
+        activePanelDrag.target = { side: targetSide, leafId: targetLeafId, zone };
+        return;
+      }
+    }
+  }
+
+  function finishActivePanelDrag(commit) {
+    if (!activePanelDrag) return;
+    const { sourceSide, sourceLeafId, ghost, indicator, sourceEl, leafHost, target } = activePanelDrag;
+    clearDropVisuals();
+    ghost.remove();
+    indicator.remove();
+    sourceEl?.classList.remove("is-drag-source");
+    leafHost?.classList.remove("is-drag-source");
+    document.body.classList.remove("is-dragging-panel");
+    activePanelDrag = null;
+    if (commit && target) executeLeafDrop(sourceSide, sourceLeafId, target);
+    else renderPanelManager();
+  }
+
   function mountWindowControls(header, side, leaf) {
     if (!header) return;
     header.querySelector(":scope > .panel-window-controls")?.remove();
+    header.querySelector(":scope > .pane-drag-handle")?.remove();
+    if (leaf.kind === "terminal") {
+      const grip = element("span", null, "pane-drag-handle");
+      grip.append(cloneControlIcon("grip"));
+      grip.title = "Drag to move or swap terminal pane";
+      grip.setAttribute("aria-hidden", "true");
+      header.prepend(grip);
+    }
     const controls = element("div", null, "panel-window-controls");
     const maximized = isLeafMaximized(side, leaf.id);
+    const pinned = leaf.pinnedWidth != null;
+
+    const pinBtn = button(null, () => togglePinLeafWidth(side, leaf.id), "icon-button pane-control-btn");
+    pinBtn.append(cloneControlIcon("pin"));
+    pinBtn.title = pinned ? `Unpin width (${leaf.pinnedWidth}px)` : "Pin panel width";
+    pinBtn.setAttribute("aria-label", pinBtn.title);
+    pinBtn.setAttribute("aria-pressed", String(pinned));
 
     const splitH = button(null, () => splitLeaf(side, leaf.id, "row"), "icon-button pane-control-btn");
     splitH.append(cloneControlIcon("split-h"));
@@ -4155,8 +5072,11 @@ function setupLayout(updateShortcuts, terminal) {
     closeBtn.title = "Close panel";
     closeBtn.setAttribute("aria-label", "Close panel");
 
-    controls.append(splitH, splitV, maxBtn, closeBtn);
+    controls.append(pinBtn, splitH, splitV, maxBtn, closeBtn);
     header.append(controls);
+    trackDragHandle(header, side, leaf, {
+      ignoreSelector: "button, input, select, label, .terminal-tab, .panel-window-controls",
+    });
   }
 
   function buildPickerElement(side, leaf) {
@@ -4240,9 +5160,30 @@ function setupLayout(updateShortcuts, terminal) {
     const container = element("div", null, "split-container");
     container.dataset.direction = node.direction;
     const isRow = node.direction === "row";
+    const firstPin = isRow ? getEffectivePinnedWidth(node.first) : null;
+    const secondPin = isRow ? getEffectivePinnedWidth(node.second) : null;
 
     const firstWrap = element("div", null, "split-child");
-    firstWrap.style.flex = `${node.ratio} 1 0`;
+    const secondWrap = element("div", null, "split-child");
+
+    const syncSplitFlex = () => {
+      const fPin = isRow ? getEffectivePinnedWidth(node.first) : null;
+      const sPin = isRow ? getEffectivePinnedWidth(node.second) : null;
+      if (fPin != null && sPin == null) {
+        firstWrap.style.flex = `0 0 ${fPin}px`;
+        secondWrap.style.flex = "1 1 0";
+      } else if (sPin != null && fPin == null) {
+        firstWrap.style.flex = "1 1 0";
+        secondWrap.style.flex = `0 0 ${sPin}px`;
+      } else if (fPin != null && sPin != null) {
+        firstWrap.style.flex = `0 0 ${fPin}px`;
+        secondWrap.style.flex = `0 0 ${sPin}px`;
+      } else {
+        firstWrap.style.flex = `${node.ratio} 1 0`;
+        secondWrap.style.flex = `${1 - node.ratio} 1 0`;
+      }
+    };
+    syncSplitFlex();
     firstWrap.append(renderSplitNode(side, node.first));
 
     const resizer = element("div", null, "split-resizer");
@@ -4254,15 +5195,12 @@ function setupLayout(updateShortcuts, terminal) {
     resizer.setAttribute("aria-valuenow", String(Math.round(node.ratio * 100)));
     resizer.tabIndex = 0;
 
-    const secondWrap = element("div", null, "split-child");
-    secondWrap.style.flex = `${1 - node.ratio} 1 0`;
     secondWrap.append(renderSplitNode(side, node.second));
 
     const applyRatio = requested => {
       const ratio = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, requested));
       node.ratio = ratio;
-      firstWrap.style.flex = `${ratio} 1 0`;
-      secondWrap.style.flex = `${1 - ratio} 1 0`;
+      syncSplitFlex();
       resizer.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
     };
 
@@ -4276,6 +5214,8 @@ function setupLayout(updateShortcuts, terminal) {
         id: event.pointerId,
         start: isRow ? event.clientX : event.clientY,
         startRatio: node.ratio,
+        startFirstPx: firstWrap.getBoundingClientRect().width,
+        startSecondPx: secondWrap.getBoundingClientRect().width,
         total,
       };
       resizer.setPointerCapture(drag.id);
@@ -4283,11 +5223,22 @@ function setupLayout(updateShortcuts, terminal) {
     resizer.addEventListener("pointermove", event => {
       if (!drag || drag.id !== event.pointerId) return;
       const delta = (isRow ? event.clientX : event.clientY) - drag.start;
+      if (isRow && (firstPin != null || secondPin != null)) {
+        const maxPx = Math.max(MIN_HORIZONTAL_DOCK_SIZE, drag.total - MIN_HORIZONTAL_DOCK_SIZE - SPLIT_RESIZER_PX);
+        if (firstPin != null) {
+          setPinnedWidthOnSubtree(node.first, Math.min(maxPx, Math.max(MIN_HORIZONTAL_DOCK_SIZE, drag.startFirstPx + delta)));
+        } else {
+          setPinnedWidthOnSubtree(node.second, Math.min(maxPx, Math.max(MIN_HORIZONTAL_DOCK_SIZE, drag.startSecondPx - delta)));
+        }
+        syncSplitFlex();
+        return;
+      }
       applyRatio(drag.startRatio + delta / drag.total);
     });
     resizer.addEventListener("lostpointercapture", () => {
       if (!drag) return;
       drag = null;
+      saveWorkspaceLayout(true);
       requestAnimationFrame(() => terminal.refreshVisiblePanes());
     });
     resizer.addEventListener("keydown", event => {
@@ -4295,7 +5246,15 @@ function setupLayout(updateShortcuts, terminal) {
       const backward = isRow ? "ArrowLeft" : "ArrowUp";
       if (event.key !== forward && event.key !== backward) return;
       event.preventDefault();
-      applyRatio(node.ratio + (event.key === forward ? SPLIT_KEY_STEP : -SPLIT_KEY_STEP));
+      if (isRow && (firstPin != null || secondPin != null)) {
+        const step = event.key === forward ? 16 : -16;
+        if (firstPin != null) setPinnedWidthOnSubtree(node.first, getEffectivePinnedWidth(node.first) + step);
+        else setPinnedWidthOnSubtree(node.second, getEffectivePinnedWidth(node.second) - step);
+        syncSplitFlex();
+      } else {
+        applyRatio(node.ratio + (event.key === forward ? SPLIT_KEY_STEP : -SPLIT_KEY_STEP));
+      }
+      saveWorkspaceLayout();
       requestAnimationFrame(() => terminal.refreshVisiblePanes());
     });
 
@@ -4360,6 +5319,7 @@ function setupLayout(updateShortcuts, terminal) {
   }
 
   function renderLayout() {
+    clearTrackedDragHandles(headerDragCleanups);
     // Save scroll positions before remounting nodes.
     for (const panel of panels) {
       if (panel.name === "project_tree") saveProjectTreeScroll();
@@ -4429,19 +5389,29 @@ function setupLayout(updateShortcuts, terminal) {
     }
 
     for (const side of ["left", "right"]) {
-      const cols = horizontalColumnCount(dockTrees[side]);
-      if (cols !== lastAutoCols[side]) {
+      const root = dockTrees[side];
+      const cols = horizontalColumnCount(root);
+      const totalPinned = getEffectivePinnedWidth(root);
+      if (totalPinned != null) {
+        lastAutoCols[side] = cols;
+        setDockSize(side, totalPinned + DOCK_RESIZE_PADDING_PX);
+      } else if (cols !== lastAutoCols[side]) {
         lastAutoCols[side] = cols;
         if (cols > 0) {
           const base = settings.layout.docks[side].size;
-          if (cols === 1) {
+          const { pinnedSum, pinnedCols, unpinnedCols } = sumPinnedColumnWidths(root);
+          const perCol = Math.min(base, 260);
+          const frameWidth = dockFrame.clientWidth || window.innerWidth || 1280;
+          const cap = viewerVisible
+            ? Math.max(base, Math.round(frameWidth * 0.72))
+            : Math.max(base, frameWidth - DOCK_DRAG_MARGIN_PX);
+          if (pinnedCols > 0) {
+            const dividerCount = Math.max(0, cols - 1);
+            const targetWidth = pinnedSum + unpinnedCols * perCol + dividerCount * SPLIT_RESIZER_PX + DOCK_RESIZE_PADDING_PX;
+            setDockSize(side, Math.min(Math.max(targetWidth, pinnedSum + MIN_HORIZONTAL_DOCK_SIZE), cap));
+          } else if (cols === 1) {
             setDockSize(side, base);
           } else {
-            const perCol = Math.min(base, 260);
-            const frameWidth = dockFrame.clientWidth || window.innerWidth || 1280;
-            const cap = viewerVisible
-              ? Math.max(base, Math.round(frameWidth * 0.72))
-              : Math.max(base, frameWidth - DOCK_DRAG_MARGIN_PX);
             setDockSize(side, Math.min(cols * perCol, cap));
           }
         }
@@ -4457,6 +5427,7 @@ function setupLayout(updateShortcuts, terminal) {
     }
 
     renderPanelManager();
+    saveWorkspaceLayout();
     requestAnimationFrame(() => terminal.refreshVisiblePanes());
   }
 
@@ -4730,6 +5701,7 @@ function setupLayout(updateShortcuts, terminal) {
   function renderPanelManager() {
     const container = $("panel-manager-list");
     if (!container) return;
+    if (!activePanelDrag) clearTrackedDragHandles(pmDragCleanups);
     const snapshot = terminal.getSnapshot();
     const paneById = new Map(snapshot.map(item => [item.paneId, item]));
     const openTerminalLeaves = allTerminalLeaves();
@@ -4783,11 +5755,12 @@ function setupLayout(updateShortcuts, terminal) {
 
     for (const side of groupOrder) {
       const leaves = allLeaves(dockTrees[side]);
-      if (!leaves.length) continue;
+      if (!leaves.length && !activePanelDrag) continue;
       totalOpen += leaves.length;
 
       const groupKey = "dock:" + side;
-      const details = element("details", null, "directory pm-group");
+      const details = element("details", null, leaves.length ? "directory pm-group" : "directory pm-group pm-empty-drop-group");
+      details.dataset.pmDropSide = side;
       details.open = !collapsedPmGroups.has(groupKey);
       details.addEventListener("toggle", () => {
         if (details.open) collapsedPmGroups.delete(groupKey);
@@ -4805,6 +5778,7 @@ function setupLayout(updateShortcuts, terminal) {
           const tabs = paneInfo?.tabs ?? [];
           const termKey = "term:" + leaf.terminalPaneId;
           const termNode = element("details", null, "directory pm-node pm-terminal-node");
+          if (activePanelDrag?.sourceLeafId === leaf.id) termNode.classList.add("is-drag-source");
           termNode.open = !collapsedPmGroups.has(termKey);
           termNode.addEventListener("toggle", () => {
             if (termNode.open) collapsedPmGroups.delete(termKey);
@@ -4812,11 +5786,19 @@ function setupLayout(updateShortcuts, terminal) {
           });
 
           const termSummary = element("summary");
+          termSummary.dataset.pmDropLeaf = leaf.id;
+          termSummary.dataset.pmDropSide = side;
           const main = element("span", null, "pm-terminal-summary-main");
           const icon = clonePanelIcon("terminal");
           if (icon) main.append(icon);
-          const title = multiTerminal ? `Terminal #${terminalOrdinal}` : "Terminal";
+          if (paneInfo?.activeAiAgent) {
+            const aiBadge = createAiBadge(paneInfo.activeAiAgent);
+            if (aiBadge) main.append(aiBadge);
+          }
+          const baseTitle = multiTerminal ? `Terminal #${terminalOrdinal}` : "Terminal";
+          const title = paneInfo?.activeAiTitle ? paneInfo.activeAiTitle : baseTitle;
           main.append(element("span", title, "pm-label"), element("span", `(${tabs.length})`, "pm-group-count"));
+          if (leaf.pinnedWidth != null) main.append(element("span", `${leaf.pinnedWidth}px`, "pm-badge is-muted"));
           if (isLeafMaximized(side, leaf.id)) main.append(element("span", "Max", "pm-badge"));
           termSummary.append(main);
 
@@ -4832,6 +5814,16 @@ function setupLayout(updateShortcuts, terminal) {
           }, "pm-action-btn");
           addBtn.title = "New terminal tab";
           addBtn.setAttribute("aria-label", "New terminal tab");
+
+          const pinBtn = button(null, event => {
+            event.preventDefault();
+            event.stopPropagation();
+            togglePinLeafWidth(side, leaf.id);
+          }, "pm-action-btn");
+          pinBtn.append(cloneControlIcon("pin"));
+          pinBtn.title = leaf.pinnedWidth != null ? `Unpin width (${leaf.pinnedWidth}px)` : "Pin panel width";
+          pinBtn.setAttribute("aria-label", pinBtn.title);
+          pinBtn.setAttribute("aria-pressed", String(leaf.pinnedWidth != null));
 
           const maxBtn = button(null, event => {
             event.preventDefault();
@@ -4852,8 +5844,11 @@ function setupLayout(updateShortcuts, terminal) {
           closeBtn.title = "Close terminal pane";
           closeBtn.setAttribute("aria-label", "Close terminal pane");
 
-          actions.append(addBtn, maxBtn, closeBtn);
+          actions.append(addBtn, pinBtn, maxBtn, closeBtn);
           termSummary.append(actions);
+          if (!activePanelDrag) {
+            trackDragHandle(termSummary, side, leaf, { ignoreSelector: ".pm-actions", sourceHighlightEl: termNode }, pmDragCleanups);
+          }
           termNode.append(termSummary);
 
           const tabListEl = element("div", null, "pm-terminal-tabs");
@@ -4875,10 +5870,28 @@ function setupLayout(updateShortcuts, terminal) {
               selectBtn.addEventListener("dblclick", () => terminal.renameTab(tab.id));
               const dot = element("span", null, "pm-dot");
               dot.style.backgroundColor = tab.accent;
-              selectBtn.append(dot, element("span", tab.title, "pm-label"));
+              selectBtn.append(dot);
+              if (tab.aiAgent) {
+                const aiBadge = createAiBadge(tab.aiAgent);
+                if (aiBadge) selectBtn.append(aiBadge);
+              }
+              selectBtn.append(element("span", tab.title, "pm-label"));
               if (tab.phase === "ended") selectBtn.append(element("span", "exited", "pm-badge is-muted"));
 
               const tabActions = element("div", null, "pm-actions");
+              if (tab.pendingResume && tab.aiAgent && tab.phase === "running") {
+                const resumeBtn = button("↺", () => {
+                  if (maximizedTarget && !isLeafMaximized(side, leaf.id)) {
+                    maximizedTarget = null;
+                    renderLayout();
+                  }
+                  terminal.focusTab(tab.id);
+                  terminal.resumeTabById(tab.id);
+                }, "pm-action-btn pm-resume-btn");
+                resumeBtn.title = `Resume ${AI_AGENTS[tab.aiAgent]?.label ?? "AI"} chat`;
+                resumeBtn.setAttribute("aria-label", resumeBtn.title);
+                tabActions.append(resumeBtn);
+              }
               const renameBtn = button("✎", () => terminal.renameTab(tab.id), "pm-action-btn");
               renameBtn.title = "Rename " + tab.title;
               renameBtn.setAttribute("aria-label", renameBtn.title);
@@ -4900,14 +5913,24 @@ function setupLayout(updateShortcuts, terminal) {
           const panel = panelByName.get(leaf.panelName);
           if (!panel) continue;
           const row = element("div", null, "pm-row pm-node");
+          row.dataset.pmDropLeaf = leaf.id;
+          row.dataset.pmDropSide = side;
+          if (activePanelDrag?.sourceLeafId === leaf.id) row.classList.add("is-drag-source");
           const isMax = isLeafMaximized(side, leaf.id);
           const selectBtn = button(null, () => focusLeaf(side, leaf.id), "pm-select");
           const icon = clonePanelIcon(panel.name);
           if (icon) selectBtn.append(icon);
           selectBtn.append(element("span", panel.label, "pm-label"));
+          if (leaf.pinnedWidth != null) selectBtn.append(element("span", `${leaf.pinnedWidth}px`, "pm-badge is-muted"));
           if (isMax) selectBtn.append(element("span", "Max", "pm-badge"));
 
           const actions = element("div", null, "pm-actions");
+          const pinBtn = button(null, () => togglePinLeafWidth(side, leaf.id), "pm-action-btn");
+          pinBtn.append(cloneControlIcon("pin"));
+          pinBtn.title = leaf.pinnedWidth != null ? `Unpin width (${leaf.pinnedWidth}px)` : "Pin panel width";
+          pinBtn.setAttribute("aria-label", pinBtn.title);
+          pinBtn.setAttribute("aria-pressed", String(leaf.pinnedWidth != null));
+
           const maxBtn = button(null, () => toggleMaximizeLeaf(side, leaf.id), "pm-action-btn");
           maxBtn.append(cloneControlIcon(isMax ? "restore" : "maximize"));
           maxBtn.title = isMax ? "Restore panel" : "Maximize panel";
@@ -4918,8 +5941,11 @@ function setupLayout(updateShortcuts, terminal) {
           closeBtn.title = "Close " + panel.label;
           closeBtn.setAttribute("aria-label", closeBtn.title);
 
-          actions.append(maxBtn, closeBtn);
+          actions.append(pinBtn, maxBtn, closeBtn);
           row.append(selectBtn, actions);
+          if (!activePanelDrag) {
+            trackDragHandle(row, side, leaf, { ignoreSelector: ".pm-actions", sourceHighlightEl: row }, pmDragCleanups);
+          }
           details.append(row);
           continue;
         }
@@ -4965,10 +5991,25 @@ function setupLayout(updateShortcuts, terminal) {
         selectBtn.addEventListener("dblclick", () => terminal.renameTab(tab.id));
         const dot = element("span", null, "pm-dot");
         dot.style.backgroundColor = tab.accent;
-        selectBtn.append(dot, element("span", tab.title, "pm-label"));
+        selectBtn.append(dot);
+        if (tab.aiAgent) {
+          const aiBadge = createAiBadge(tab.aiAgent);
+          if (aiBadge) selectBtn.append(aiBadge);
+        }
+        selectBtn.append(element("span", tab.title, "pm-label"));
         if (tab.phase === "ended") selectBtn.append(element("span", "exited", "pm-badge is-muted"));
 
         const actions = element("div", null, "pm-actions");
+        if (tab.pendingResume && tab.aiAgent && tab.phase === "running") {
+          const resumeBtn = button("↺", () => {
+            ensureTerminalVisible(paneId);
+            terminal.focusTab(tab.id);
+            terminal.resumeTabById(tab.id);
+          }, "pm-action-btn pm-resume-btn");
+          resumeBtn.title = `Resume ${AI_AGENTS[tab.aiAgent]?.label ?? "AI"} chat`;
+          resumeBtn.setAttribute("aria-label", resumeBtn.title);
+          actions.append(resumeBtn);
+        }
         const renameBtn = button("✎", () => terminal.renameTab(tab.id), "pm-action-btn");
         renameBtn.title = "Rename " + tab.title;
         renameBtn.setAttribute("aria-label", renameBtn.title);
@@ -5013,6 +6054,9 @@ function setupLayout(updateShortcuts, terminal) {
       : Math.max(min, dockFrame.clientHeight - activityHeight - DOCK_DRAG_MARGIN_PX);
     const clamped = Math.min(available, Math.max(min, Math.round(requested)));
     setDockSize(side, clamped);
+    if (horizontal && dockTrees[side] && getEffectivePinnedWidth(dockTrees[side]) != null && horizontalColumnCount(dockTrees[side]) === 1) {
+      setPinnedWidthOnSubtree(dockTrees[side], clamped - DOCK_RESIZE_PADDING_PX);
+    }
     const opposite = side === "left" ? "right" : side === "right" ? "left" : side === "top" ? "bottom" : "top";
     if (!$("dock-" + opposite).hidden && clamped + dockSizes[opposite] > available) {
       setDockSize(opposite, Math.max(min, available - clamped));
@@ -5043,6 +6087,7 @@ function setupLayout(updateShortcuts, terminal) {
     handle.addEventListener("lostpointercapture", () => {
       if (!drag) return;
       drag = null;
+      saveWorkspaceLayout(true);
       requestAnimationFrame(() => terminal.refreshVisiblePanes());
     });
     handle.addEventListener("keydown", event => {
@@ -5051,14 +6096,32 @@ function setupLayout(updateShortcuts, terminal) {
       if (event.key !== forward && event.key !== backward) return;
       event.preventDefault();
       applyInteractiveDockResize(side, dockSizes[side] + direction * (event.key === forward ? 16 : -16));
+      saveWorkspaceLayout();
       requestAnimationFrame(() => terminal.refreshVisiblePanes());
     });
   }
 
+  function resetLayoutToSettings() {
+    clearSavedWorkspaceLayout();
+    applySettings(settings, state.githubEnabled, { useSavedLayout: false });
+    saveWorkspaceLayout(true);
+  }
+
+  $("panel-manager-reset")?.addEventListener("click", resetLayoutToSettings);
+  window.addEventListener("beforeunload", () => saveWorkspaceLayout(true));
   viewerMaximizeBtn?.addEventListener("click", toggleMaximizeViewer);
   viewerCloseBtn?.addEventListener("click", hideViewer);
   viewerToggleBtn?.addEventListener("click", toggleViewer);
-  window.addEventListener("nod:terminals-changed", renderPanelManager);
+  window.addEventListener("keydown", event => {
+    if (event.key === "Escape" && activePanelDrag) {
+      event.preventDefault();
+      finishActivePanelDrag(false);
+    }
+  });
+  window.addEventListener("nod:terminals-changed", () => {
+    renderPanelManager();
+    saveWorkspaceLayout();
+  });
   if ($("viewer-path")) {
     new MutationObserver(renderPanelManager).observe($("viewer-path"), { childList: true, characterData: true, subtree: true });
   }
@@ -5128,7 +6191,7 @@ function setupLayout(updateShortcuts, terminal) {
   const field = name => form.elements.namedItem(name);
 
   function populateSettings() {
-    const { project_bar, docks, panels, viewer_visible } = settings.layout;
+    const { project_bar, docks, panels, viewer_visible, remember_layout } = settings.layout;
     for (const [name, panel] of Object.entries(panels)) {
       if (!field(name + "-position")) continue;
       field(name + "-position").value = panel.position;
@@ -5139,6 +6202,8 @@ function setupLayout(updateShortcuts, terminal) {
     field("bar-position").value = project_bar.position;
     field("bar-size").value = project_bar.size;
     if ($("viewer-visible")) $("viewer-visible").checked = viewer_visible ?? true;
+    if ($("remember-layout")) $("remember-layout").checked = remember_layout ?? true;
+    if ($("auto-resume-ai")) $("auto-resume-ai").checked = settings.terminal?.auto_resume_ai ?? false;
     $("github-enabled").checked = settings.github.enabled;
     $("github-poll-interval").value = settings.github.poll_interval_minutes ?? DEFAULT_CI_POLL_MINUTES;
     $("lsp-enabled").checked = settings.lsp?.enabled ?? true;
@@ -5223,7 +6288,9 @@ function setupLayout(updateShortcuts, terminal) {
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
 
   $("reload-settings").addEventListener("click", () => runSettings(async () => {
-    applySettings(await invoke("get_app_settings"));
+    clearSavedWorkspaceLayout();
+    applySettings(await invoke("get_app_settings"), undefined, { useSavedLayout: false });
+    saveWorkspaceLayout(true);
     populateSettings();
     settingsStatus("Settings reloaded.");
   }));
@@ -5235,6 +6302,7 @@ function setupLayout(updateShortcuts, terminal) {
     event.preventDefault();
     const layout = {
       viewer_visible: $("viewer-visible")?.checked ?? true,
+      remember_layout: $("remember-layout")?.checked ?? true,
       project_bar: { position: field("bar-position").value, size: field("bar-size").valueAsNumber },
       docks: Object.fromEntries(sides.map(side => [side, { size: field(side).valueAsNumber }])),
       panels: Object.fromEntries(Object.keys(names).map(name => [name, {
@@ -5242,6 +6310,9 @@ function setupLayout(updateShortcuts, terminal) {
         slot: Number(field(name + "-slot").value),
         visible: field(name + "-visible").checked,
       }])),
+    };
+    const terminalChanges = {
+      auto_resume_ai: $("auto-resume-ai")?.checked ?? false,
     };
     const pollMinutes = Number.isFinite($("github-poll-interval").valueAsNumber)
       ? Math.min(60, Math.max(0, Math.round($("github-poll-interval").valueAsNumber)))
@@ -5254,7 +6325,13 @@ function setupLayout(updateShortcuts, terminal) {
     const edit_history = { enabled: $("edit-history-enabled").checked };
     void runSettings(async () => {
       const previousBackup = recoveryBackup;
-      applySettings(await invoke("save_app_settings", { changes: { github, layout, lsp, edit_history } }));
+      clearSavedWorkspaceLayout();
+      applySettings(
+        await invoke("save_app_settings", { changes: { github, layout, terminal: terminalChanges, lsp, edit_history } }),
+        undefined,
+        { useSavedLayout: false },
+      );
+      if (state.rememberLayout) saveWorkspaceLayout(true);
       if (recoveryBackup && recoveryBackup !== previousBackup) settingsStatus();
       else dialog.close();
     });
@@ -5262,7 +6339,10 @@ function setupLayout(updateShortcuts, terminal) {
 
   open.disabled = true;
   const ready = runSettings(async () => {
-    applySettings(await invoke("get_app_settings"));
+    const loaded = await invoke("get_app_settings");
+    applySettings(loaded, loaded.github.enabled, { useSavedLayout: true });
+    layoutReady = true;
+    saveWorkspaceLayout(true);
     await migrateHistoryShortcuts(saveShortcuts);
   }).finally(() => { open.disabled = false; });
   return {

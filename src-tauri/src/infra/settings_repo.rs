@@ -299,6 +299,8 @@ fn render_template(settings: &AppSettings) -> Result<String, AppError> {
             "\"send_to_terminal\"" => Some("Shortcut for sending the selected line location to the terminal."),
             "\"save\"" => Some("Shortcut for saving the current edited file (default Mod+KeyS = Ctrl+S / Cmd+S)."),
             "\"send_template\"" => Some("Terminal paste format: {path} is required; {start}, {end}, {lines} and {at} are optional."),
+            "\"auto_resume_ai\"" => Some("Automatically run the AI CLI resume command when restoring previous terminal tabs."),
+            "\"remember_layout\"" => Some("Remember open panels, splits, dock sizes, and terminal tabs across restarts."),
             "\"lsp\"" => Some("Language Server Protocol support. Built-in servers can be installed from the LSP dialog; custom servers can be added under servers."),
             "\"edit_history\"" => Some("Records manual edits saved in nod into <worktree>/.nod/edits/ for AI coding context."),
             _ => None,
@@ -556,9 +558,9 @@ mod tests {
         let updated = fs::read_to_string(&repo.file).unwrap();
         assert!(updated.contains("    \"custom\": [1, 2,],\n    \"forward\": \"Alt+ArrowRight\","));
         assert!(updated.contains(&format!("  \"github\": {github},\n  \"layout\": {{")));
-        assert!(
-            updated.contains("  \"terminal\": {\n    \"send_template\": \"{path}:{lines}{at} \",")
-        );
+        assert!(updated.contains(
+            "  \"terminal\": {\n    \"auto_resume_ai\": false,\n    \"send_template\": \"{path}:{lines}{at} \","
+        ));
         assert_eq!(repo.load().unwrap(), settings);
     }
 
