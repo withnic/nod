@@ -1,11 +1,12 @@
 //! Repository use cases: worktree discovery / resolution, default branch
 //! resolution and commit listing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::model::{
-    normalize_abs_path, CommitInfo, DefaultBranch, LogSpec, RepoContext, WorktreeEntry,
-    WorktreeInfo, LOG_FIELD_COUNT, RECENT_COMMIT_LIMIT,
+    normalize_abs_path, BranchTrackInfo, CommitInfo, DefaultBranch, LogSpec, RepoContext,
+    WorktreeEntry, WorktreeInfo, WorktreePushResult, LOG_FIELD_COUNT, RECENT_COMMIT_LIMIT,
 };
 use super::port::RepoGitPort;
 use crate::features::diff::model::parse_status_z;
@@ -73,8 +74,9 @@ impl RepoService {
             .map(|e| normalize_abs_path(&e.path))
             .unwrap_or_else(|| self.git_dir.clone());
         let default_branch = self.resolve_default_branch()?;
+        let tracking = self.branch_tracking_map()?;
         let mut worktrees = listable(&entries)
-            .map(|entry| self.build_worktree_info(entry, &default_branch))
+            .map(|entry| self.build_worktree_info(entry, &default_branch, &tracking))
             .collect::<Result<Vec<_>, _>>()?;
         for wt in &mut worktrees {
             wt.viewed_count = self.diff.count_viewed_uncommitted(&wt.id, &wt.path)?;
@@ -107,8 +109,9 @@ impl RepoService {
         entries: &[WorktreeEntry],
         default_branch: &DefaultBranch,
     ) -> Result<Vec<WorktreeInfo>, AppError> {
+        let tracking = self.branch_tracking_map()?;
         listable(entries)
-            .map(|entry| self.build_worktree_info(entry, default_branch))
+            .map(|entry| self.build_worktree_info(entry, default_branch, &tracking))
             .collect()
     }
 
@@ -122,7 +125,89 @@ impl RepoService {
             .find(|e| worktree_id_for(&normalize_abs_path(&e.path)) == worktree_id)
             .ok_or_else(|| AppError::NotFound(format!("worktree {worktree_id}")))?;
         let default_branch = self.resolve_default_branch()?;
-        self.build_worktree_info(entry, &default_branch)
+        let tracking = self.branch_tracking_map()?;
+        self.build_worktree_info(entry, &default_branch, &tracking)
+    }
+
+    /// Safely pushes the worktree's checked-out branch without force.
+    pub fn push_worktree(&self, worktree_id: &str) -> Result<WorktreePushResult, AppError> {
+        let entries = parse_worktree_list(&self.git.worktree_list()?);
+        let entry = listable(&entries)
+            .find(|e| worktree_id_for(&normalize_abs_path(&e.path)) == worktree_id)
+            .ok_or_else(|| AppError::NotFound(format!("worktree {worktree_id}")))?;
+        if entry.is_detached || entry.branch_ref.is_none() {
+            return Err(AppError::InvalidInput(
+                "cannot push a detached HEAD worktree".into(),
+            ));
+        }
+        if entry.head.as_deref().unwrap_or_default().is_empty() {
+            return Err(AppError::InvalidInput(
+                "worktree has no commits to push".into(),
+            ));
+        }
+        let branch = display_branch(entry);
+        validate_git_token("branch name", &branch)?;
+        let path = normalize_abs_path(&entry.path);
+        let tracking = self.branch_tracking_map()?;
+        let tracked = tracking.get(&branch).filter(|info| {
+            !info.upstream_gone
+                && info
+                    .upstream_remote
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty())
+        });
+        let (remote, remote_ref, set_upstream) = if let Some(info) = tracked {
+            let remote = info.upstream_remote.clone().unwrap_or_default();
+            validate_git_token("remote name", &remote)?;
+            let remote_ref = info.upstream_ref.as_deref().filter(|r| !r.is_empty());
+            if let Some(r) = remote_ref {
+                validate_git_token("remote ref", r)?;
+            }
+            (remote, remote_ref.map(str::to_owned), false)
+        } else {
+            let remote = self.resolve_push_remote()?;
+            validate_git_token("remote name", &remote)?;
+            (remote, None, true)
+        };
+        self.git
+            .push_branch(&path, &remote, &branch, remote_ref.as_deref(), set_upstream)?;
+        Ok(WorktreePushResult {
+            worktree_id: worktree_id_for(&path),
+            branch,
+            remote,
+            set_upstream,
+        })
+    }
+
+    fn branch_tracking_map(&self) -> Result<HashMap<String, BranchTrackInfo>, AppError> {
+        Ok(self
+            .git
+            .branch_tracking()?
+            .into_iter()
+            .map(|info| (info.name.clone(), info))
+            .collect())
+    }
+
+    fn resolve_push_remote(&self) -> Result<String, AppError> {
+        let remotes: Vec<String> = self
+            .git
+            .remotes()?
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if remotes.iter().any(|r| r == "origin") {
+            return Ok("origin".to_string());
+        }
+        match remotes.as_slice() {
+            [single] => Ok(single.clone()),
+            [] => Err(AppError::InvalidInput(
+                "no Git remote is configured for this repository".into(),
+            )),
+            _ => Err(AppError::InvalidInput(
+                "multiple Git remotes exist and no upstream is set for this branch".into(),
+            )),
+        }
     }
 
     /// Commits of the worktree in ascending (oldest first) order.
@@ -187,10 +272,25 @@ impl RepoService {
         &self,
         entry: &WorktreeEntry,
         default_branch: &DefaultBranch,
+        tracking: &HashMap<String, BranchTrackInfo>,
     ) -> Result<WorktreeInfo, AppError> {
         let path = normalize_abs_path(&entry.path);
         let head_sha = entry.head.clone().unwrap_or_default();
+        let is_detached = entry.is_detached || entry.branch_ref.is_none();
         let branch = display_branch(entry);
+        let (has_upstream, ahead_count, behind_count) = if is_detached {
+            (false, 0, 0)
+        } else if let Some(info) = tracking.get(&branch).filter(|info| {
+            !info.upstream_gone
+                && info
+                    .upstream_remote
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty())
+        }) {
+            (true, info.ahead, info.behind)
+        } else {
+            (false, 0, 0)
+        };
         let base_commit_sha = if head_sha.is_empty() || default_branch.merge_base_ref.is_empty() {
             String::new()
         } else {
@@ -213,6 +313,10 @@ impl RepoService {
             head_sha,
             base_commit_sha,
             is_locked: entry.is_locked,
+            is_detached,
+            has_upstream,
+            ahead_count,
+            behind_count,
             dirty_count,
             viewed_count: 0,
             updated_at: unix_to_rfc3339(self.clock.now_unix()),
@@ -333,6 +437,16 @@ fn display_branch(entry: &WorktreeEntry) -> String {
     }
 }
 
+fn validate_git_token(label: &str, value: &str) -> Result<(), AppError> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AppError::InvalidInput(format!("invalid {label}")));
+    }
+    Ok(())
+}
+
 fn dir_name(normalized_path: &str) -> String {
     normalized_path
         .rsplit('/')
@@ -357,16 +471,21 @@ mod tests {
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+    type PushCall = (String, String, String, Option<String>, bool);
+
     #[derive(Default)]
     struct FakeGit {
         worktree_list: String,
         status: HashMap<String, String>,
         origin_head: Option<String>,
         branches: Vec<String>,
+        tracking: Vec<BranchTrackInfo>,
+        remotes: Vec<String>,
         merge_bases: HashMap<(String, String), String>,
         log_output: String,
         merge_base_calls: Mutex<Vec<(String, String)>>,
         log_calls: Mutex<Vec<(String, LogSpec)>>,
+        push_calls: Mutex<Vec<PushCall>>,
     }
 
     impl RepoGitPort for FakeGit {
@@ -405,6 +524,29 @@ mod tests {
                 .unwrap()
                 .push((worktree_path.to_string(), spec.clone()));
             Ok(self.log_output.clone())
+        }
+        fn branch_tracking(&self) -> Result<Vec<BranchTrackInfo>, AppError> {
+            Ok(self.tracking.clone())
+        }
+        fn remotes(&self) -> Result<Vec<String>, AppError> {
+            Ok(self.remotes.clone())
+        }
+        fn push_branch(
+            &self,
+            worktree_path: &str,
+            remote: &str,
+            local_branch: &str,
+            remote_ref: Option<&str>,
+            set_upstream: bool,
+        ) -> Result<(), AppError> {
+            self.push_calls.lock().unwrap().push((
+                worktree_path.to_string(),
+                remote.to_string(),
+                local_branch.to_string(),
+                remote_ref.map(str::to_owned),
+                set_upstream,
+            ));
+            Ok(())
         }
     }
 
@@ -948,5 +1090,105 @@ mod tests {
         assert_eq!(count(&svc.get_repo_context().unwrap(), &feat_id), 1);
         // `resolve_worktree` does not aggregate.
         assert_eq!(svc.resolve_worktree(&feat_id).unwrap().viewed_count, 0);
+    }
+
+    #[test]
+    fn parses_upstream_track_counts_and_gone() {
+        use crate::features::repo::model::parse_upstream_track;
+
+        assert_eq!(parse_upstream_track(""), (0, 0, false));
+        assert_eq!(parse_upstream_track("[ahead 3]"), (3, 0, false));
+        assert_eq!(parse_upstream_track("[behind 2]"), (0, 2, false));
+        assert_eq!(parse_upstream_track("[ahead 4, behind 1]"), (4, 1, false));
+        assert_eq!(parse_upstream_track("[gone]"), (0, 0, true));
+    }
+
+    #[test]
+    fn push_worktree_pushes_tracked_branch_and_sets_upstream_when_untracked() {
+        let (svc, git) = service(FakeGit {
+            worktree_list: bare_layout_list(),
+            branches: vec!["main".into(), "feat/auth".into()],
+            remotes: vec!["upstream".into(), "origin".into()],
+            tracking: vec![BranchTrackInfo {
+                name: "main".into(),
+                upstream_remote: Some("upstream".into()),
+                upstream_ref: Some("refs/heads/main".into()),
+                ahead: 2,
+                behind: 0,
+                upstream_gone: false,
+            }],
+            ..FakeGit::default()
+        });
+
+        let ctx = svc.get_repo_context().unwrap();
+        let main = ctx.worktrees.iter().find(|w| w.branch == "main").unwrap();
+        assert!(main.has_upstream);
+        assert_eq!(main.ahead_count, 2);
+        assert!(!main.is_detached);
+        let feat = ctx
+            .worktrees
+            .iter()
+            .find(|w| w.branch == "feat/auth")
+            .unwrap();
+        assert!(!feat.has_upstream);
+        assert_eq!(feat.ahead_count, 0);
+
+        let pushed_main = svc.push_worktree(&main.id).unwrap();
+        assert_eq!(pushed_main.remote, "upstream");
+        assert!(!pushed_main.set_upstream);
+
+        let pushed_feat = svc.push_worktree(&feat.id).unwrap();
+        assert_eq!(pushed_feat.remote, "origin");
+        assert!(pushed_feat.set_upstream);
+
+        let calls = git.push_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            (
+                "/repo/main".into(),
+                "upstream".into(),
+                "main".into(),
+                Some("refs/heads/main".into()),
+                false,
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                "/repo/feat".into(),
+                "origin".into(),
+                "feat/auth".into(),
+                None,
+                true,
+            )
+        );
+    }
+
+    #[test]
+    fn push_worktree_rejects_detached_unborn_and_ambiguous_remotes() {
+        let list = format!(
+            "worktree /repo/det\nHEAD {SHA_A}\ndetached\n\n\
+             worktree /repo/unborn\nHEAD {}\nbranch refs/heads/wip\n\n\
+             worktree /repo/feat\nHEAD {SHA_B}\nbranch refs/heads/feat\n\n",
+            "0".repeat(40)
+        );
+        let (svc, _) = service(FakeGit {
+            worktree_list: list,
+            remotes: vec!["a".into(), "b".into()],
+            ..FakeGit::default()
+        });
+        assert!(matches!(
+            svc.push_worktree(&worktree_id_for("/repo/det")),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            svc.push_worktree(&worktree_id_for("/repo/unborn")),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            svc.push_worktree(&worktree_id_for("/repo/feat")),
+            Err(AppError::InvalidInput(_))
+        ));
     }
 }

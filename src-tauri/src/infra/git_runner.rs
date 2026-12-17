@@ -24,7 +24,7 @@ use nod_core::features::cleanup::model::{DeleteBranchOutcome, LocalBranch};
 use nod_core::features::cleanup::port::CleanupGitPort;
 use nod_core::features::diff::model::{DiffOutput, DiffSpec};
 use nod_core::features::diff::port::DiffGitPort;
-use nod_core::features::repo::model::{LogSpec, LOG_FORMAT};
+use nod_core::features::repo::model::{parse_upstream_track, BranchTrackInfo, LogSpec, LOG_FORMAT};
 use nod_core::features::repo::port::RepoGitPort;
 use nod_core::AppError;
 
@@ -38,6 +38,7 @@ pub const DEFAULT_LONG_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_REMOVE_TIMEOUT: Duration = Duration::from_secs(120);
 const CLEANUP_MERGE_TIMEOUT: Duration = Duration::from_secs(60);
+const WORKTREE_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
 const COMMON_ARGS: [&str; 6] = [
     "-c",
@@ -401,6 +402,107 @@ impl RepoGitPort for GitRunner {
         let out = self.run_ok(Path::new(worktree_path), &args, self.long_timeout)?;
         Ok(metadata_text(&out))
     }
+
+    fn branch_tracking(&self) -> Result<Vec<BranchTrackInfo>, AppError> {
+        let out = self.run_ok(
+            &self.git_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:track)",
+                "refs/heads/",
+            ],
+            self.timeout,
+        )?;
+        Ok(metadata_text(&out)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\0');
+                let name = fields.next()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let remote = fields.next().unwrap_or_default().trim();
+                let remote_ref = fields.next().unwrap_or_default().trim();
+                let track = fields.next().unwrap_or_default();
+                let (ahead, behind, upstream_gone) = parse_upstream_track(track);
+                Some(BranchTrackInfo {
+                    name: name.to_string(),
+                    upstream_remote: (!remote.is_empty()).then(|| remote.to_string()),
+                    upstream_ref: (!remote_ref.is_empty()).then(|| remote_ref.to_string()),
+                    ahead,
+                    behind,
+                    upstream_gone,
+                })
+            })
+            .collect())
+    }
+
+    fn remotes(&self) -> Result<Vec<String>, AppError> {
+        let out = self.run_ok(&self.git_dir, &["remote"], self.timeout)?;
+        Ok(metadata_text(&out)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn push_branch(
+        &self,
+        worktree_path: &str,
+        remote: &str,
+        local_branch: &str,
+        remote_ref: Option<&str>,
+        set_upstream: bool,
+    ) -> Result<(), AppError> {
+        reject_option_like("remote", remote)?;
+        reject_option_like("branch", local_branch)?;
+        let refspec = match remote_ref {
+            Some(target) => {
+                reject_option_like("remote ref", target)?;
+                format!("refs/heads/{local_branch}:{target}")
+            }
+            None => format!("refs/heads/{local_branch}"),
+        };
+        let mut args = vec!["push"];
+        if set_upstream {
+            args.push("--set-upstream");
+        }
+        args.extend(["--", remote, refspec.as_str()]);
+        let out =
+            self.run_without_hooks(Path::new(worktree_path), &[], &args, WORKTREE_PUSH_TIMEOUT)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(push_exit_error(out.status, &out.stderr))
+        }
+    }
+}
+
+fn push_exit_error(status: ExitStatus, stderr: &[u8]) -> AppError {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("non-fast-forward")
+        || text.contains("fetch first")
+        || text.contains("[rejected]")
+    {
+        return AppError::GitCommandFailed("git push failed: non_fast_forward".into());
+    }
+    if text.contains("authentication failed")
+        || text.contains("permission denied")
+        || text.contains("could not read username")
+        || text.contains("terminal prompts disabled")
+        || text.contains("publickey")
+    {
+        return AppError::GitCommandFailed("git push failed: auth_failed".into());
+    }
+    if text.contains("does not appear to be a git repository")
+        || text.contains("could not read from remote repository")
+        || text.contains("could not resolve host")
+        || text.contains("no configured push destination")
+    {
+        return AppError::GitCommandFailed("git push failed: remote_error".into());
+    }
+    exit_error("push", status)
 }
 
 impl CleanupGitPort for GitRunner {

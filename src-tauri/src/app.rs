@@ -21,7 +21,8 @@ use nod_core::features::github::model::{
 };
 use nod_core::features::github::service::GithubService;
 use nod_core::features::repo::model::{
-    project_tree_worktrees, CommitInfo, ProjectContext, RepoContext, WorkspaceContext, WorktreeInfo,
+    project_tree_worktrees, CommitInfo, ProjectContext, RepoContext, WorkspaceContext,
+    WorktreeInfo, WorktreePushResult,
 };
 use nod_core::features::repo::port::ProjectsStore;
 use nod_core::features::repo::projects::{
@@ -827,6 +828,15 @@ impl NodService {
     ) -> Result<(), AppError> {
         let project = self.resolve_project(label, project_id)?;
         self.github.rerun_failed_ci(&project.repo, run_id)
+    }
+
+    pub fn push_worktree(
+        &self,
+        label: &str,
+        worktree_id: &str,
+    ) -> Result<WorktreePushResult, AppError> {
+        let (project, _) = self.resolve_worktree(label, worktree_id)?;
+        project.repo.push_worktree(worktree_id)
     }
 
     /// `target_id` is a `worktree_id` (`Worktree`) or a `project_id`

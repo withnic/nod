@@ -165,6 +165,11 @@
       "status": "completed",
       "at": "2026-12-17T14:17:41Z",
       "source": "manual"
+    },
+    "25_worktree_push": {
+      "status": "completed",
+      "at": "2026-12-17T14:41:04Z",
+      "source": "manual"
     }
   }
 }

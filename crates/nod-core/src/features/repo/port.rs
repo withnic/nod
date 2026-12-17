@@ -4,7 +4,7 @@
 //! [`super::service::RepoService`]. Metadata output is returned with `\r\n`
 //! normalised to `\n`.
 
-use super::model::LogSpec;
+use super::model::{BranchTrackInfo, LogSpec};
 use super::projects::ProjectsState;
 use crate::shared::error::AppError;
 
@@ -36,4 +36,20 @@ pub trait RepoGitPort: Send + Sync {
     /// `git log --no-color -z --format=<LOG_FORMAT>` with the arguments described
     /// by `spec`, in `worktree_path`. Returns the raw output.
     fn log(&self, worktree_path: &str, spec: &LogSpec) -> Result<String, AppError>;
+
+    /// Upstream and ahead/behind tracking metadata for every local branch.
+    fn branch_tracking(&self) -> Result<Vec<BranchTrackInfo>, AppError>;
+
+    /// Configured Git remote names (`git remote`), in output order.
+    fn remotes(&self) -> Result<Vec<String>, AppError>;
+
+    /// Safe (non-force) `git push` of `local_branch` to `remote`.
+    fn push_branch(
+        &self,
+        worktree_path: &str,
+        remote: &str,
+        local_branch: &str,
+        remote_ref: Option<&str>,
+        set_upstream: bool,
+    ) -> Result<(), AppError>;
 }

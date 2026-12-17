@@ -447,6 +447,69 @@ body.is-dragging-panel, body.is-dragging-panel * { cursor: grabbing !important; 
 .worktree .review-complete, #changed-count.review-complete { color: var(--complete); font-weight: 700; }
 .worktree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .worktree-row { display: grid; min-width: 0; }
+.worktree-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  gap: 3px;
+  min-width: 0;
+}
+.worktree-push {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.worktree-push:hover:not(:disabled) {
+  color: var(--text);
+  border-color: #596778;
+}
+.worktree-push.has-unpushed {
+  color: var(--accent);
+  border-color: #447667;
+  background: #1b2c2a;
+}
+.worktree-push.no-upstream {
+  color: #a9d6ff;
+  border-color: #3b5878;
+}
+.worktree-push:disabled,
+.worktree-push[aria-disabled="true"] {
+  opacity: .6;
+  cursor: default;
+}
+#push-confirm-dialog { width: min(440px, calc(100% - 36px)); }
+#push-confirm-form { display: grid; gap: 10px; }
+#push-confirm-form h2 { margin: 0; font-size: 15px; }
+.push-confirm-target {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.push-confirm-details { margin: 0; color: var(--muted); font-size: 12.5px; }
+.push-confirm-warning {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid #6c572b;
+  border-radius: 5px;
+  background: #2b2315;
+  color: #f7d48b;
+  font-size: 12px;
+}
+#push-confirm-dialog .toolbar { justify-content: flex-end; }
 #panel-projects .section-bar > .toolbar { flex-wrap: wrap; justify-content: flex-end; }
 #cleanup-actions { padding: 0 8px 6px; flex-wrap: wrap; gap: 4px; }
 #cleanup-actions button, .cleanup-base button { padding: 3px 7px; font-size: 12px; }

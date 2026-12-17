@@ -246,6 +246,7 @@ pub fn run(
                 git_cmds::delete_cleanup_items,
                 git_cmds::update_base_branches,
                 git_cmds::list_worktree_commits,
+                git_cmds::push_worktree,
                 git_cmds::list_worktree_diff,
                 git_cmds::get_diff_file_detail,
                 git_cmds::set_file_viewed,

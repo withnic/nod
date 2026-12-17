@@ -340,6 +340,17 @@ fn option_like_refs_are_rejected_before_running_git() {
     assert!(invalid(runner.merge_base(&wt, "-x").map(|_| ())));
     assert!(invalid(runner.show(&wt, "--output=x", "a").map(|_| ())));
     assert!(invalid(runner.local_branch_exists("-d").map(|_| ())));
+    assert!(invalid(runner.push_branch(&wt, "-o", "main", None, false)));
+    assert!(invalid(
+        runner.push_branch(&wt, "origin", "--all", None, false)
+    ));
+    assert!(invalid(runner.push_branch(
+        &wt,
+        "origin",
+        "main",
+        Some("--delete"),
+        false
+    )));
     assert!(invalid(
         runner
             .diff(
@@ -398,4 +409,111 @@ fn blocked_git_process_times_out_and_is_reaped() {
 #[test]
 fn metadata_text_normalises_crlf_only() {
     assert_eq!(metadata_text(b"a\r\nb\rc\n"), "a\nb\rc\n");
+}
+
+#[test]
+fn remotes_and_branch_tracking_report_configured_upstream() {
+    let fx = Fixture::new();
+    let (repo, first, _) = fx.normal_repo();
+    fx.git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/repo.git",
+        ],
+    );
+    fx.git(&repo, &["update-ref", "refs/remotes/origin/main", &first]);
+    fx.git(&repo, &["branch", "--set-upstream-to=origin/main", "main"]);
+    let runner = fx.runner(&repo.join(".git"));
+
+    assert_eq!(runner.remotes().unwrap(), vec!["origin".to_string()]);
+    let tracks = runner.branch_tracking().unwrap();
+    let main = tracks.iter().find(|t| t.name == "main").unwrap();
+    assert_eq!(main.upstream_remote.as_deref(), Some("origin"));
+    assert_eq!(main.upstream_ref.as_deref(), Some("refs/heads/main"));
+    assert_eq!((main.ahead, main.behind, main.upstream_gone), (1, 0, false));
+}
+
+#[test]
+fn push_branch_invokes_safe_args_disables_hooks_and_classifies_errors() {
+    use crate::infra::process_test::compile_program;
+
+    const FAKE_GIT_PUSH: &str = r##"
+use std::{env, fs, process};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let hooks = args
+        .iter()
+        .find_map(|a| a.strip_prefix("core.hooksPath="))
+        .unwrap();
+    assert!(fs::read_dir(hooks).unwrap().next().is_none());
+    let push_idx = args.iter().position(|a| a == "push").unwrap();
+    let tail: Vec<&str> = args[push_idx..].iter().map(String::as_str).collect();
+    assert!(!tail.contains(&"--force") && !tail.contains(&"-f"));
+    match env::var("NOD_TEST_PUSH_MODE").unwrap().as_str() {
+        "upstream" => {
+            assert_eq!(tail, ["push", "--set-upstream", "--", "origin", "refs/heads/feat/x"]);
+        }
+        "tracked" => {
+            assert_eq!(tail, ["push", "--", "upstream", "refs/heads/feat/x:refs/heads/feat/y"]);
+        }
+        "rejected" => {
+            eprintln!(" ! [rejected] feat/x -> feat/x (non-fast-forward)");
+            process::exit(1);
+        }
+        "auth" => {
+            eprintln!("fatal: Authentication failed for 'https://example.invalid/repo.git'");
+            process::exit(128);
+        }
+        "remote" => {
+            eprintln!("fatal: Could not read from remote repository.");
+            process::exit(128);
+        }
+        other => panic!("unexpected mode {other}"),
+    }
+}
+"##;
+
+    let fx = Fixture::new();
+    let program = compile_program(fx.tmp.path(), "fake_git_push", FAKE_GIT_PUSH);
+    let wt_path = wt(fx.tmp.path());
+
+    let run_mode = |mode: &str| {
+        GitRunner::new(fx.tmp.path())
+            .with_program(&program)
+            .with_env("NOD_TEST_PUSH_MODE", mode)
+    };
+    run_mode("upstream")
+        .push_branch(&wt_path, "origin", "feat/x", None, true)
+        .unwrap();
+    run_mode("tracked")
+        .push_branch(
+            &wt_path,
+            "upstream",
+            "feat/x",
+            Some("refs/heads/feat/y"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        run_mode("rejected").push_branch(&wt_path, "origin", "feat/x", None, false),
+        Err(AppError::GitCommandFailed(
+            "git push failed: non_fast_forward".into()
+        ))
+    );
+    assert_eq!(
+        run_mode("auth").push_branch(&wt_path, "origin", "feat/x", None, false),
+        Err(AppError::GitCommandFailed(
+            "git push failed: auth_failed".into()
+        ))
+    );
+    assert_eq!(
+        run_mode("remote").push_branch(&wt_path, "origin", "feat/x", None, false),
+        Err(AppError::GitCommandFailed(
+            "git push failed: remote_error".into()
+        ))
+    );
 }

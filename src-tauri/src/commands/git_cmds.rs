@@ -9,7 +9,9 @@ use nod_core::features::diff::model::{
     TreeEntry,
 };
 use nod_core::features::editor::model::ExternalEditor;
-use nod_core::features::repo::model::{CommitInfo, ProjectContext, RepoContext, WorkspaceContext};
+use nod_core::features::repo::model::{
+    CommitInfo, ProjectContext, RepoContext, WorkspaceContext, WorktreePushResult,
+};
 use nod_core::features::search::model::{SearchMatch, SearchQuery};
 use nod_core::features::settings::model::{AppSettings, SettingsChanges};
 use nod_core::AppError;
@@ -203,6 +205,16 @@ pub(crate) async fn list_worktree_commits(
         nod.list_worktree_commits(&label, &worktree_id)
     })
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn push_worktree(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    worktree_id: String,
+) -> Result<WorktreePushResult, AppError> {
+    let label = window.label().to_owned();
+    call_service(service, move |nod| nod.push_worktree(&label, &worktree_id)).await
 }
 
 #[tauri::command]

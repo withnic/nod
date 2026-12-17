@@ -368,6 +368,18 @@
       <button type="submit">Save</button>
     </form>
   </dialog>
+  <dialog id="push-confirm-dialog" aria-labelledby="push-confirm-title">
+    <form id="push-confirm-form">
+      <h2 id="push-confirm-title">Push branch?</h2>
+      <p id="push-confirm-target" class="push-confirm-target"></p>
+      <p id="push-confirm-details" class="push-confirm-details"></p>
+      <p id="push-confirm-warning" class="push-confirm-warning" hidden></p>
+      <div class="toolbar">
+        <button id="push-confirm-cancel" type="button">Cancel</button>
+        <button id="push-confirm-submit" class="batch-prompt-send" type="submit" autofocus>Push</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="ci-log-dialog" aria-labelledby="ci-log-title">
     <header class="section-bar">
       <div class="ci-log-heading">

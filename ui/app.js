@@ -71,6 +71,8 @@ const state = {
   inlinePromptSeq: 0,
   batchListOpen: false,
   ciLogState: null,
+  pushingWorktrees: new Set(),
+  pendingPush: null,
 };
 
 function element(tag, text, className) {
@@ -146,7 +148,12 @@ function renderWorktrees() {
       state.worktreeButtons.set(tree.id, item);
       const row = element("div", null, "worktree-row");
       row.dataset.key = tree.id;
-      row.append(item);
+      const mainRow = element("div", null, "worktree-main");
+      mainRow.append(item);
+      if (!tree.is_detached && tree.head_sha) {
+        mainRow.append(worktreePushButton(project, tree));
+      }
+      row.append(mainRow);
       if (state.githubEnabled) {
         const pr = pullRequests?.get(tree.id);
         const number = /^pr\/([1-9]\d*)$/.exec(tree.branch)?.[1];
@@ -168,8 +175,107 @@ function renderWorktrees() {
     return group;
   }));
   const item = state.worktreeButtons.get(focusedTree);
-  const control = focusedControl && item?.parentElement.querySelector(`[data-pr-control="${focusedControl}"]`);
+  const control = focusedControl && item?.closest(".worktree-row")?.querySelector(`[data-pr-control="${focusedControl}"]`);
   (control || item)?.focus({ preventScroll: true });
+}
+
+function worktreePushButton(project, tree) {
+  const busy = state.pushingWorktrees.has(tree.id);
+  const hasUnpushed = tree.ahead_count > 0;
+  const noUpstream = !tree.has_upstream;
+  const text = busy ? "…" : hasUnpushed ? `↑${tree.ahead_count}` : "↑";
+  const classes = ["worktree-push"];
+  if (!busy && hasUnpushed) classes.push("has-unpushed");
+  else if (!busy && noUpstream) classes.push("no-upstream");
+  const title = busy
+    ? `Pushing ${tree.branch}…`
+    : hasUnpushed
+      ? `Push ${tree.branch} (${tree.ahead_count} unpushed commit${tree.ahead_count === 1 ? "" : "s"}${tree.behind_count ? `, ${tree.behind_count} behind` : ""})`
+      : noUpstream
+        ? `Push ${tree.branch} (publish & set upstream)`
+        : `Push ${tree.branch}${tree.behind_count ? ` (${tree.behind_count} behind upstream)` : " (up to date)"}`;
+  const btn = button(text, event => {
+    event.stopPropagation();
+    if (!state.pushingWorktrees.has(tree.id)) openPushConfirmDialog(project, tree);
+  }, classes.join(" "));
+  btn.dataset.prControl = "push";
+  btn.disabled = busy;
+  if (busy) btn.setAttribute("aria-disabled", "true");
+  return labelControl(btn, title);
+}
+
+function openPushConfirmDialog(project, tree) {
+  const dialog = $("push-confirm-dialog");
+  state.pendingPush = { project, tree };
+  $("push-confirm-target").textContent = `${project.name} · ${tree.branch}`;
+  $("push-confirm-details").textContent = !tree.has_upstream
+    ? "No upstream branch yet. nod will push safely with --set-upstream (no --force)."
+    : tree.ahead_count > 0
+      ? `${tree.ahead_count} unpushed commit${tree.ahead_count === 1 ? "" : "s"} will be pushed safely (no --force).`
+      : "This branch appears up to date with upstream. Run git push anyway?";
+  const warnings = [];
+  if (tree.is_main) warnings.push(`Default branch (${tree.branch}).`);
+  if (tree.behind_count > 0) {
+    warnings.push(`Behind upstream by ${tree.behind_count} commit${tree.behind_count === 1 ? "" : "s"} (push may be rejected).`);
+  }
+  if (tree.dirty_count > 0) {
+    warnings.push(`${tree.dirty_count} uncommitted file${tree.dirty_count === 1 ? "" : "s"} will not be pushed.`);
+  }
+  const warningEl = $("push-confirm-warning");
+  warningEl.textContent = warnings.join(" ");
+  warningEl.hidden = warnings.length === 0;
+  dialog.showModal();
+  (tree.is_main ? $("push-confirm-cancel") : $("push-confirm-submit")).focus();
+}
+
+function worktreePushError(error, branch) {
+  const message = errorMessage(error);
+  if (message.includes("non_fast_forward")) {
+    return `Push rejected for ${branch}: remote has newer commits (non-fast-forward).`;
+  }
+  if (message.includes("auth_failed")) {
+    return `Push failed for ${branch}: Git authentication failed. Check your credentials.`;
+  }
+  if (message.includes("remote_error")) {
+    return `Push failed for ${branch}: could not reach remote repository.`;
+  }
+  return `Push failed for ${branch}: ${message}`;
+}
+
+async function executeWorktreePush(project, tree) {
+  if (!invoke || state.pushingWorktrees.has(tree.id)) return;
+  state.pushingWorktrees.add(tree.id);
+  renderWorktrees();
+  status(`Pushing ${tree.branch}…`);
+  try {
+    const result = await invoke("push_worktree", { worktreeId: tree.id });
+    status(`Pushed ${result.branch} to ${result.remote}${result.set_upstream ? " (upstream set)" : ""}.`);
+    void refreshRepository();
+    if (state.githubEnabled) void refreshPullRequests(project.id);
+  } catch (error) {
+    status(worktreePushError(error, tree.branch), true);
+  } finally {
+    state.pushingWorktrees.delete(tree.id);
+    renderWorktrees();
+  }
+}
+
+function setupPushConfirmDialog() {
+  const dialog = $("push-confirm-dialog");
+  $("push-confirm-cancel").addEventListener("click", () => {
+    state.pendingPush = null;
+    dialog.close();
+  });
+  dialog.addEventListener("cancel", () => {
+    state.pendingPush = null;
+  });
+  $("push-confirm-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const target = state.pendingPush;
+    state.pendingPush = null;
+    dialog.close();
+    if (target) void executeWorktreePush(target.project, target.tree);
+  });
 }
 
 const cleanupReasons = {
@@ -8001,6 +8107,7 @@ function setup() {
   setupDebugConsole();
   setupLspDialog();
   setupCiFailureDialog();
+  setupPushConfirmDialog();
   setupViewerSelection((location, path) => terminal.sendLocation(location, path, layout.showTerminal, state.worktree?.id ?? null));
   $("root-terminal").addEventListener("click", () => terminal.openHere(layout.showTerminal));
   $("root-editor").addEventListener("click", () => openRepositoryRoot({ editor: $("editor").value }));

@@ -87,6 +87,27 @@ impl RepoGitPort for Git {
     fn log(&self, _: &str, _: &LogSpec) -> Result<String, AppError> {
         unreachable!()
     }
+
+    fn branch_tracking(
+        &self,
+    ) -> Result<Vec<crate::features::repo::model::BranchTrackInfo>, AppError> {
+        Ok(Vec::new())
+    }
+
+    fn remotes(&self) -> Result<Vec<String>, AppError> {
+        Ok(Vec::new())
+    }
+
+    fn push_branch(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: bool,
+    ) -> Result<(), AppError> {
+        unreachable!()
+    }
 }
 
 impl CleanupGitPort for Git {

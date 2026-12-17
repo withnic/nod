@@ -58,6 +58,14 @@ pub struct WorktreeInfo {
     pub base_commit_sha: String, // default_branch との merge-base ハッシュ（未解決時は空文字）
     pub is_main: bool,
     pub is_locked: bool,
+    #[serde(default)]
+    pub is_detached: bool,       // detached HEAD のとき true
+    #[serde(default)]
+    pub has_upstream: bool,      // 追跡先があり [gone] でないとき true
+    #[serde(default)]
+    pub ahead_count: usize,      // 追跡先より先行しているコミット数
+    #[serde(default)]
+    pub behind_count: usize,     // 追跡先より遅れているコミット数
     pub dirty_count: usize,      // 未コミット変更ファイル数（Staged+Unstaged+Untracked）
     pub viewed_count: usize,     // Uncommitted スコープでの viewed 済みファイル数
     pub updated_at: String,      // RFC3339 (UTC)
@@ -311,6 +319,7 @@ pub struct LspServerConfig {
 * `add_project_via_dialog() -> Result<Option<ProjectContext>, AppError>`（OS ネイティブフォルダ選択ダイアログ経由でプロジェクトを追加・永続化。キャンセル時は `None`）
 * `remove_project(project_id: String) -> Result<(), AppError>`（登録済みプロジェクトを取り外して永続化）
 * `list_worktree_commits(worktree_id: String) -> Result<Vec<CommitInfo>, AppError>`
+* `push_worktree(worktree_id: String) -> Result<WorktreePushResult, AppError>`（仕様 017。`--force` なし・フック無効で対象 worktree のブランチを push。upstream 未設定時は `origin` または単一リモートへ `--set-upstream`）
 * `list_worktree_diff(worktree_id: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<Vec<DiffFileSummary>, AppError>`
 * `get_diff_file_detail(worktree_id: String, path: String, scope: DiffScopeType, target_ref: Option<String>, base_ref: Option<String>) -> Result<DiffDetail, AppError>`
 * `get_file_blame(worktree_id: String, path: String, scope: DiffScopeType, target_ref: Option<String>) -> Result<Vec<BlameLine>, AppError>`（オンデマンド `git blame --porcelain`）
