@@ -7,6 +7,7 @@ const CI_POLL_MAX_DURATION_MS = 3_600_000;
 const DEFAULT_CI_POLL_MINUTES = 3;
 const ALL_DIFFS_CONCURRENCY = 4;
 const SPLIT_PREVIEW_LIMIT_BYTES = 1024 * 1024;
+const PUSH_SUCCESS_FEEDBACK_MS = 4500;
 const state = {
   projects: [],
   project: null,
@@ -72,6 +73,7 @@ const state = {
   batchListOpen: false,
   ciLogState: null,
   pushingWorktrees: new Set(),
+  pushFeedback: new Map(),
   pendingPush: null,
 };
 
@@ -148,12 +150,15 @@ function renderWorktrees() {
       state.worktreeButtons.set(tree.id, item);
       const row = element("div", null, "worktree-row");
       row.dataset.key = tree.id;
+      if (state.pushingWorktrees.has(tree.id)) row.classList.add("is-pushing");
       const mainRow = element("div", null, "worktree-main");
       mainRow.append(item);
       if (!tree.is_detached && tree.head_sha) {
         mainRow.append(worktreePushButton(project, tree));
       }
       row.append(mainRow);
+      const pushNote = worktreePushStatus(tree.id);
+      if (pushNote) row.append(pushNote);
       if (state.githubEnabled) {
         const pr = pullRequests?.get(tree.id);
         const number = /^pr\/([1-9]\d*)$/.exec(tree.branch)?.[1];
@@ -181,27 +186,84 @@ function renderWorktrees() {
 
 function worktreePushButton(project, tree) {
   const busy = state.pushingWorktrees.has(tree.id);
+  const feedback = state.pushFeedback.get(tree.id);
+  const justPushed = !busy && feedback?.kind === "success";
   const hasUnpushed = tree.ahead_count > 0;
   const noUpstream = !tree.has_upstream;
-  const text = busy ? "…" : hasUnpushed ? `↑${tree.ahead_count}` : "↑";
   const classes = ["worktree-push"];
-  if (!busy && hasUnpushed) classes.push("has-unpushed");
-  else if (!busy && noUpstream) classes.push("no-upstream");
+  if (busy) classes.push("is-pushing");
+  else if (justPushed) classes.push("is-pushed");
+  else if (hasUnpushed) classes.push("has-unpushed");
+  else if (noUpstream) classes.push("no-upstream");
   const title = busy
-    ? `Pushing ${tree.branch}…`
-    : hasUnpushed
-      ? `Push ${tree.branch} (${tree.ahead_count} unpushed commit${tree.ahead_count === 1 ? "" : "s"}${tree.behind_count ? `, ${tree.behind_count} behind` : ""})`
-      : noUpstream
-        ? `Push ${tree.branch} (publish & set upstream)`
-        : `Push ${tree.branch}${tree.behind_count ? ` (${tree.behind_count} behind upstream)` : " (up to date)"}`;
-  const btn = button(text, event => {
+    ? `Uploading ${tree.branch}…`
+    : justPushed
+      ? feedback.message
+      : hasUnpushed
+        ? `Push ${tree.branch} (${tree.ahead_count} unpushed commit${tree.ahead_count === 1 ? "" : "s"}${tree.behind_count ? `, ${tree.behind_count} behind` : ""})`
+        : noUpstream
+          ? `Push ${tree.branch} (publish & set upstream)`
+          : `Push ${tree.branch}${tree.behind_count ? ` (${tree.behind_count} behind upstream)` : " (up to date)"}`;
+  const btn = button(null, event => {
     event.stopPropagation();
     if (!state.pushingWorktrees.has(tree.id)) openPushConfirmDialog(project, tree);
   }, classes.join(" "));
+  if (busy) {
+    const spinner = element("span", null, "worktree-push-spinner");
+    spinner.setAttribute("aria-hidden", "true");
+    btn.append(spinner, element("span", "Pushing"));
+  } else if (justPushed) {
+    btn.textContent = "✓";
+  } else {
+    btn.textContent = hasUnpushed ? `↑${tree.ahead_count}` : "↑";
+  }
   btn.dataset.prControl = "push";
   btn.disabled = busy;
   if (busy) btn.setAttribute("aria-disabled", "true");
   return labelControl(btn, title);
+}
+
+function setWorktreePushFeedback(worktreeId, entry) {
+  const previous = state.pushFeedback.get(worktreeId);
+  if (previous?.timer) clearTimeout(previous.timer);
+  if (!entry) {
+    state.pushFeedback.delete(worktreeId);
+    return;
+  }
+  if (entry.kind === "success") {
+    entry.timer = setTimeout(() => {
+      if (state.pushFeedback.get(worktreeId) === entry) {
+        state.pushFeedback.delete(worktreeId);
+        renderWorktrees();
+      }
+    }, PUSH_SUCCESS_FEEDBACK_MS);
+  }
+  state.pushFeedback.set(worktreeId, entry);
+}
+
+function worktreePushStatus(worktreeId) {
+  const feedback = state.pushFeedback.get(worktreeId);
+  if (!feedback) return null;
+  const box = element("div", null, `worktree-push-status is-${feedback.kind}`);
+  box.setAttribute("role", "status");
+  if (feedback.kind === "pushing") {
+    box.append(element("span", feedback.message));
+    const bar = element("span", null, "worktree-push-bar");
+    bar.setAttribute("aria-hidden", "true");
+    box.append(bar);
+  } else if (feedback.kind === "success") {
+    box.append(element("span", `✓ ${feedback.message}`));
+  } else {
+    box.append(element("span", feedback.message));
+    const close = button("×", event => {
+      event.stopPropagation();
+      setWorktreePushFeedback(worktreeId, null);
+      renderWorktrees();
+    }, "worktree-push-dismiss");
+    labelControl(close, "Dismiss push error");
+    box.append(close);
+  }
+  return box;
 }
 
 function openPushConfirmDialog(project, tree) {
@@ -245,15 +307,23 @@ function worktreePushError(error, branch) {
 async function executeWorktreePush(project, tree) {
   if (!invoke || state.pushingWorktrees.has(tree.id)) return;
   state.pushingWorktrees.add(tree.id);
+  setWorktreePushFeedback(tree.id, {
+    kind: "pushing",
+    message: `Uploading ${tree.branch}…`,
+  });
   renderWorktrees();
-  status(`Pushing ${tree.branch}…`);
+  status(`Uploading ${tree.branch}…`);
   try {
     const result = await invoke("push_worktree", { worktreeId: tree.id });
-    status(`Pushed ${result.branch} to ${result.remote}${result.set_upstream ? " (upstream set)" : ""}.`);
+    const msg = `Pushed ${result.branch} to ${result.remote}${result.set_upstream ? " (upstream set)" : ""}.`;
+    setWorktreePushFeedback(tree.id, { kind: "success", message: msg });
+    status(msg);
     void refreshRepository();
     if (state.githubEnabled) void refreshPullRequests(project.id);
   } catch (error) {
-    status(worktreePushError(error, tree.branch), true);
+    const msg = worktreePushError(error, tree.branch);
+    setWorktreePushFeedback(tree.id, { kind: "error", message: msg });
+    status(msg, true);
   } finally {
     state.pushingWorktrees.delete(tree.id);
     renderWorktrees();
@@ -1408,6 +1478,7 @@ async function refreshRepository(reload = false, preferredProjectId = null,
       const scope = diffArgs();
       const pr = state.pullRequestRange;
       state.worktree = selected;
+      updateProjectBar();
       if (updatedWorktreeId === selected.id && pr?.worktreeId === selected.id && scope?.scope === "range"
           && scope.baseRef === pr.baseRef && scope.targetRef === pr.targetRef
           && selected.base_commit_sha && selected.head_sha) {
@@ -1435,13 +1506,33 @@ async function refreshRepository(reload = false, preferredProjectId = null,
   }
 }
 
+function updateProjectBar() {
+  const node = $("repo-path");
+  const path = state.project?.repo.root_dir ?? "";
+  node.replaceChildren();
+  if (state.worktree) {
+    const wt = state.worktree;
+    const label = wt.name && wt.branch && wt.name !== wt.branch
+      ? `${wt.name} (${wt.branch})`
+      : (wt.branch || wt.name);
+    node.append(element("span", label, "repo-worktree-badge"));
+    if (path) node.append(element("span", path, "repo-root-path"));
+    node.title = `${label} · ${wt.path}`;
+  } else if (state.root) {
+    node.append(element("span", "Repository Root", "repo-worktree-badge is-root"));
+    if (path) node.append(element("span", path, "repo-root-path"));
+    node.title = path ? `Repository Root · ${path}` : "Repository Root";
+  } else {
+    if (path) node.append(element("span", path, "repo-root-path"));
+    node.title = path;
+  }
+}
+
 function showProject(project, fetchPullRequests = true) {
   const changed = project?.id !== state.project?.id;
   state.project = project;
   state.worktrees = project?.repo.worktrees ?? [];
-  const path = project?.repo.root_dir ?? "";
-  $("repo-path").textContent = path;
-  $("repo-path").title = path;
+  updateProjectBar();
   if (changed) {
     ++state.worktreeNavigation;
     void loadProjectTree();
@@ -1504,6 +1595,7 @@ function applySelection(scopeArgs) {
   $("base-ref").replaceChildren();
   $("target-ref").replaceChildren();
   restoreScope(scopeArgs);
+  updateProjectBar();
   renderWorktrees();
   updateProjectTreeWorktrees();
   clearViewer();
