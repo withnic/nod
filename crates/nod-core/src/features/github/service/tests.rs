@@ -94,6 +94,21 @@ impl GhPort for FakeGh {
         self.record(format!("update {path} {number} {branch}"));
         Ok(())
     }
+
+    fn view_run_failed_log(&self, cwd: &str, run_id: u64) -> Result<GhOutcome<String>, AppError> {
+        self.record(format!("run-log {cwd} {run_id}"));
+        Ok(GhOutcome::Ok(
+            "build\tRun tests\t2026-12-17T01:02:03.000Z ok line\n\
+             build\tRun tests\t2026-12-17T01:02:04.000Z error[E0425]: cannot find value `x`\n\
+             build\tRun tests\t2026-12-17T01:02:05.000Z Process completed with exit code 101.\n"
+                .into(),
+        ))
+    }
+
+    fn rerun_failed_jobs(&self, cwd: &str, run_id: u64) -> Result<GhOutcome<()>, AppError> {
+        self.record(format!("run-rerun {cwd} {run_id}"));
+        Ok(GhOutcome::Ok(()))
+    }
 }
 
 #[derive(Default)]
@@ -265,4 +280,32 @@ fn only_validated_urls_reach_the_browser_port() {
         Err(AppError::InvalidInput(_))
     ));
     assert_eq!(*browser.0.lock().unwrap(), [url]);
+}
+
+#[test]
+fn fetches_ci_error_excerpt_and_reruns_failed_jobs() {
+    let (repo, svc, gh, _) = fixture(&format!("{BARE}{MAIN}"), GhOutcome::GhNotFound, OPEN, false);
+    assert!(matches!(
+        svc.get_ci_failure_log(&repo, 0, None, Vec::new()),
+        Err(AppError::InvalidInput(_))
+    ));
+    let log = svc
+        .get_ci_failure_log(&repo, 12345, Some("CI".into()), vec!["cargo test".into()])
+        .unwrap();
+    assert_eq!(log.run_id, 12345);
+    assert_eq!(log.workflow_name.as_deref(), Some("CI"));
+    assert_eq!(log.check_names, ["cargo test"]);
+    assert!(log.excerpt.contains("=== build / Run tests ==="));
+    assert!(log.excerpt.contains("error[E0425]: cannot find value `x`"));
+    assert!(!log.excerpt.contains("2026-12-17T01:02:04"));
+
+    assert!(matches!(
+        svc.rerun_failed_ci(&repo, 0),
+        Err(AppError::InvalidInput(_))
+    ));
+    svc.rerun_failed_ci(&repo, 12345).unwrap();
+    assert_eq!(
+        *gh.calls.lock().unwrap(),
+        ["run-log /repo/main 12345", "run-rerun /repo/main 12345"]
+    );
 }

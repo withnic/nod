@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use nod_core::features::github::model::{imported_branch, validate_pr_number, GhOutcome};
+use nod_core::features::github::model::{
+    imported_branch, validate_pr_number, validate_run_id, GhOutcome,
+};
 use nod_core::features::github::port::GhPort;
 use nod_core::AppError;
 
@@ -283,6 +285,36 @@ impl GhPort for GhRunner {
             false,
         )
     }
+
+    fn view_run_failed_log(&self, cwd: &str, run_id: u64) -> Result<GhOutcome<String>, AppError> {
+        validate_run_id(run_id)?;
+        let hooks = empty_hooks()?;
+        let id = run_id.to_string();
+        let args = ["run", "view", &id, "--log-failed"];
+        match self.run_gh(cwd, &args, self.checkout_timeout, hooks.path())? {
+            GhOutcome::Ok(output) if output.status.success() => Ok(GhOutcome::Ok(
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            )),
+            GhOutcome::Ok(output) => Err(exit_error(gh_label(&args), &output, None)),
+            GhOutcome::GhNotFound => Ok(GhOutcome::GhNotFound),
+            GhOutcome::NotAuthenticated => Ok(GhOutcome::NotAuthenticated),
+            GhOutcome::NotGithubRepo => Ok(GhOutcome::NotGithubRepo),
+        }
+    }
+
+    fn rerun_failed_jobs(&self, cwd: &str, run_id: u64) -> Result<GhOutcome<()>, AppError> {
+        validate_run_id(run_id)?;
+        let hooks = empty_hooks()?;
+        let id = run_id.to_string();
+        let args = ["run", "rerun", &id, "--failed"];
+        match self.run_gh(cwd, &args, self.read_timeout, hooks.path())? {
+            GhOutcome::Ok(output) if output.status.success() => Ok(GhOutcome::Ok(())),
+            GhOutcome::Ok(output) => Err(exit_error(gh_label(&args), &output, None)),
+            GhOutcome::GhNotFound => Ok(GhOutcome::GhNotFound),
+            GhOutcome::NotAuthenticated => Ok(GhOutcome::NotAuthenticated),
+            GhOutcome::NotGithubRepo => Ok(GhOutcome::NotGithubRepo),
+        }
+    }
 }
 
 fn find_gh_on_path(path: &OsStr) -> Option<PathBuf> {
@@ -350,9 +382,11 @@ fn empty_hooks() -> Result<tempfile::TempDir, AppError> {
 }
 
 fn gh_label(args: &[&str]) -> &'static str {
-    match args[1] {
-        "list" => "gh pr list",
-        "view" => "gh pr view",
+    match (args.first().copied(), args.get(1).copied()) {
+        (Some("run"), Some("view")) => "gh run view",
+        (Some("run"), Some("rerun")) => "gh run rerun",
+        (_, Some("list")) => "gh pr list",
+        (_, Some("view")) => "gh pr view",
         _ => "gh pr checkout",
     }
 }

@@ -263,6 +263,8 @@ pub fn run(
                 github_cmds::checkout_pull_request,
                 github_cmds::update_pull_request_worktree,
                 github_cmds::open_github_url,
+                github_cmds::get_ci_failure_log,
+                github_cmds::rerun_failed_ci,
                 pty_cmds::pty_spawn,
                 pty_cmds::pty_write,
                 pty_cmds::pty_resize,

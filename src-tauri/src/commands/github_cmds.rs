@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use nod_core::features::github::model::{PullRequestCheckoutResult, PullRequestListResponse};
+use nod_core::features::github::model::{
+    CiFailureLogResult, PullRequestCheckoutResult, PullRequestListResponse,
+};
 use nod_core::AppError;
 use tauri::State;
 
@@ -53,4 +55,34 @@ pub(crate) async fn open_github_url(
     url: String,
 ) -> Result<(), AppError> {
     call_service(service, move |svc| svc.open_github_url(&url)).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_ci_failure_log(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+    run_id: u64,
+    workflow_name: Option<String>,
+    check_names: Vec<String>,
+) -> Result<CiFailureLogResult, AppError> {
+    let label = window.label().to_owned();
+    call_service(service, move |svc| {
+        svc.get_ci_failure_log(&label, &project_id, run_id, workflow_name, check_names)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn rerun_failed_ci(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    project_id: String,
+    run_id: u64,
+) -> Result<(), AppError> {
+    let label = window.label().to_owned();
+    call_service(service, move |svc| {
+        svc.rerun_failed_ci(&label, &project_id, run_id)
+    })
+    .await
 }

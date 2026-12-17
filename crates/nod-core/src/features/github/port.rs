@@ -19,6 +19,8 @@ pub trait GhPort: Send + Sync {
         number: u64,
         branch: &str,
     ) -> Result<(), AppError>;
+    fn view_run_failed_log(&self, cwd: &str, run_id: u64) -> Result<GhOutcome<String>, AppError>;
+    fn rerun_failed_jobs(&self, cwd: &str, run_id: u64) -> Result<GhOutcome<()>, AppError>;
 }
 
 pub trait BrowserPort: Send + Sync {

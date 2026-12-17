@@ -67,6 +67,10 @@ const state = {
   diagFilter: "all",
   editorElements: null,
   pendingJump: null,
+  inlinePrompts: new Map(),
+  inlinePromptSeq: 0,
+  batchListOpen: false,
+  ciLogState: null,
 };
 
 function element(tag, text, className) {
@@ -725,6 +729,215 @@ function pullRequestNumber(projectId, pr, details = pr.title) {
     () => openPullRequestUrl(projectId, pr.url), `Open on GitHub · ${details}`);
 }
 
+function failedCiRuns(pr) {
+  const byRun = new Map();
+  for (const check of pr.failed_checks ?? []) {
+    if (!check.run_id) continue;
+    const entry = byRun.get(check.run_id) ?? {
+      runId: check.run_id,
+      workflowName: check.workflow_name ?? null,
+      checkNames: [],
+      url: check.url ?? pr.ci_url ?? null,
+    };
+    if (check.name && !entry.checkNames.includes(check.name)) entry.checkNames.push(check.name);
+    if (!entry.workflowName && check.workflow_name) entry.workflowName = check.workflow_name;
+    byRun.set(check.run_id, entry);
+  }
+  return [...byRun.values()];
+}
+
+function worktreeTargetForPr(projectId, pr) {
+  const project = state.projects.find(item => item.id === projectId);
+  const matched = pr?.local_worktree_id
+    ? project?.repo.worktrees.find(tree => tree.id === pr.local_worktree_id)
+    : null;
+  if (matched) return { worktreeId: matched.id, worktreePath: matched.path };
+  if (state.worktree) return { worktreeId: state.worktree.id, worktreePath: state.worktree.path };
+  return null;
+}
+
+async function rerunFailedCiRun(projectId, runId, { onStatus } = {}) {
+  if (!invoke || !projectId || !runId) return false;
+  onStatus?.("Triggering rerun of failed CI jobs…", false);
+  try {
+    await invoke("rerun_failed_ci", { projectId, runId });
+    onStatus?.("Triggered rerun of failed jobs. Polling CI status…", false);
+    status("Triggered rerun of failed CI jobs.");
+    void refreshPullRequests(projectId);
+    return true;
+  } catch (error) {
+    const msg = `Could not rerun failed jobs. ${errorMessage(error)}`;
+    onStatus?.(msg, true);
+    reportPullRequestError(projectId, msg);
+    return false;
+  }
+}
+
+async function rerunFailedCiForPr(projectId, pr) {
+  const runs = failedCiRuns(pr);
+  if (!runs.length) {
+    openCiFailureDialog(projectId, pr);
+    return;
+  }
+  const cache = pullRequestState(projectId);
+  const opKey = `rerun-${pr.number}`;
+  if (cache.operations.has(opKey)) return;
+  cache.operations.add(opKey);
+  renderPullRequests();
+  renderWorktrees();
+  try {
+    let ok = 0;
+    for (const run of runs) {
+      if (await rerunFailedCiRun(projectId, run.runId)) ok += 1;
+    }
+    if (ok) status(`Rerunning failed jobs for PR #${pr.number} (${ok} workflow${ok > 1 ? "s" : ""}).`);
+  } finally {
+    cache.operations.delete(opKey);
+    renderPullRequests();
+    renderWorktrees();
+  }
+}
+
+async function loadCiFailureRun(dialogState, run) {
+  const meta = $("ci-log-meta");
+  const statusEl = $("ci-log-status");
+  const excerptEl = $("ci-log-excerpt");
+  const sendBtn = $("ci-log-send");
+  const copyBtn = $("ci-log-copy");
+  const rerunBtn = $("ci-log-rerun");
+  const ghBtn = $("ci-log-open-github");
+
+  dialogState.activeRun = run;
+  dialogState.excerpt = "";
+  const checkLabel = run.checkNames.join(", ") || "Failed check";
+  meta.textContent = `PR #${dialogState.pr.number} · ${run.workflowName ? run.workflowName + " · " : ""}${checkLabel} (run #${run.runId})`;
+  ghBtn.hidden = !run.url;
+  rerunBtn.disabled = false;
+  sendBtn.disabled = true;
+  copyBtn.disabled = true;
+  excerptEl.textContent = "";
+  status("Fetching failed CI log and extracting error excerpts…", false, statusEl);
+
+  const req = ++dialogState.request;
+  try {
+    const result = await invoke("get_ci_failure_log", {
+      projectId: dialogState.projectId,
+      runId: run.runId,
+      workflowName: run.workflowName,
+      checkNames: run.checkNames,
+    });
+    if (dialogState.request !== req) return;
+    dialogState.excerpt = result.excerpt;
+    dialogState.result = result;
+    const summary = result.excerpt
+      ? `Extracted ${result.excerpt_lines} error lines from ${result.total_lines} raw lines${result.truncated ? " (capped for token budget)" : ""}.`
+      : `Log downloaded (${result.total_lines} lines), no failed output found.`;
+    status(summary, false, statusEl);
+    excerptEl.textContent = result.excerpt || "(No failed log output returned by GitHub Actions.)";
+    sendBtn.disabled = !result.excerpt;
+    copyBtn.disabled = !result.excerpt;
+  } catch (error) {
+    if (dialogState.request !== req) return;
+    status(`Could not load CI failure log. ${errorMessage(error)}`, true, statusEl);
+    excerptEl.textContent = "";
+  }
+}
+
+function openCiFailureDialog(projectId, pr) {
+  const dialog = $("ci-log-dialog");
+  const runsBar = $("ci-log-runs");
+  const meta = $("ci-log-meta");
+  const statusEl = $("ci-log-status");
+  const excerptEl = $("ci-log-excerpt");
+  const sendBtn = $("ci-log-send");
+  const copyBtn = $("ci-log-copy");
+  const rerunBtn = $("ci-log-rerun");
+  const ghBtn = $("ci-log-open-github");
+
+  const runs = failedCiRuns(pr);
+  const dialogState = {
+    projectId,
+    pr,
+    runs,
+    activeRun: null,
+    result: null,
+    excerpt: "",
+    request: 0,
+  };
+  state.ciLogState = dialogState;
+  runsBar.replaceChildren();
+  runsBar.hidden = runs.length <= 1;
+
+  if (!runs.length) {
+    const names = (pr.failed_checks ?? []).map(c => c.name).join(", ");
+    meta.textContent = `PR #${pr.number}${names ? " · " + names : ""}`;
+    status("This failed check does not expose a GitHub Actions run ID (external CI).", true, statusEl);
+    excerptEl.textContent = pr.ci_url ? `Check URL: ${pr.ci_url}` : "No Actions run ID available.";
+    sendBtn.disabled = true;
+    copyBtn.disabled = true;
+    rerunBtn.disabled = true;
+    ghBtn.hidden = !pr.ci_url;
+    dialog.showModal();
+    return;
+  }
+
+  for (const run of runs) {
+    const label = run.workflowName || run.checkNames[0] || `Run #${run.runId}`;
+    const btn = button(label, () => {
+      for (const child of runsBar.children) child.setAttribute("aria-pressed", String(child === btn));
+      void loadCiFailureRun(dialogState, run);
+    });
+    btn.setAttribute("aria-pressed", String(run === runs[0]));
+    runsBar.append(btn);
+  }
+  dialog.showModal();
+  void loadCiFailureRun(dialogState, runs[0]);
+}
+
+function setupCiFailureDialog() {
+  const dialog = $("ci-log-dialog");
+  $("close-ci-log").addEventListener("click", () => dialog.close());
+  $("ci-log-open-github").addEventListener("click", () => {
+    const url = state.ciLogState?.activeRun?.url ?? state.ciLogState?.pr?.ci_url;
+    if (url && state.ciLogState) void openPullRequestUrl(state.ciLogState.projectId, url);
+  });
+  $("ci-log-copy").addEventListener("click", async () => {
+    const text = state.ciLogState?.excerpt;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      status("Copied CI error excerpt.", false, $("ci-log-status"));
+    } catch (error) {
+      status(errorMessage(error), true, $("ci-log-status"));
+    }
+  });
+  $("ci-log-rerun").addEventListener("click", async () => {
+    const ds = state.ciLogState;
+    if (!ds?.activeRun) return;
+    const btn = $("ci-log-rerun");
+    btn.disabled = true;
+    try {
+      await rerunFailedCiRun(ds.projectId, ds.activeRun.runId, {
+        onStatus: (msg, isErr) => status(msg, isErr, $("ci-log-status")),
+      });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("ci-log-send").addEventListener("click", () => {
+    const ds = state.ciLogState;
+    if (!ds?.excerpt) return;
+    const run = ds.activeRun;
+    const checks = run?.checkNames?.length ? ` (${run.checkNames.join(", ")})` : "";
+    const workflow = run?.workflowName ? `${run.workflowName}` : "CI";
+    const prompt = `CI failed on PR #${ds.pr.number} [${workflow}${checks}]. Please investigate and fix these errors:\n\n\`\`\`\n${ds.excerpt}\n\`\`\`\n`;
+    const target = worktreeTargetForPr(ds.projectId, ds.pr);
+    const sent = terminalApi?.pasteText(prompt, layoutApi.showTerminal, target);
+    if (sent) dialog.close();
+    else status("Open a terminal tab for this worktree first.", true, $("ci-log-status"));
+  });
+}
+
 function pullRequestIndicators(projectId, pr) {
   const indicators = [];
   const review = reviewStates[pr.review_decision];
@@ -735,15 +948,36 @@ function pullRequestIndicators(projectId, pr) {
   }
   const ci = ciStates[pr.ci_state];
   if (ci) {
-    const icon = pr.ci_url
-      ? pullRequestAction(ci.icon, "ci", `Open CI · ${ci.label}`, () => openPullRequestUrl(projectId, pr.ci_url))
-      : labelControl(element("span", ci.icon), ci.label);
-    if (!pr.ci_url) {
+    let icon;
+    if (pr.ci_state === "failure") {
+      icon = pullRequestAction(
+        ci.icon,
+        "ci",
+        "Inspect CI failure logs in nod",
+        () => openCiFailureDialog(projectId, pr),
+        "CI failed · View error excerpt / send to terminal / rerun",
+      );
+    } else if (pr.ci_url) {
+      icon = pullRequestAction(ci.icon, "ci", `Open CI · ${ci.label}`, () => openPullRequestUrl(projectId, pr.ci_url));
+    } else {
+      icon = labelControl(element("span", ci.icon), ci.label);
       icon.setAttribute("role", "img");
       icon.addEventListener("click", event => event.stopPropagation());
     }
     icon.classList.add("pr-indicator", "pr-ci", pr.ci_state);
     indicators.push(icon);
+    if (pr.ci_state === "failure" && failedCiRuns(pr).length) {
+      const busy = state.pullRequests.get(projectId)?.operations.has(`rerun-${pr.number}`);
+      const rerun = pullRequestAction(
+        busy ? "…" : "↻",
+        "ci-rerun",
+        `Rerun failed CI jobs for PR #${pr.number}`,
+        () => rerunFailedCiForPr(projectId, pr),
+      );
+      rerun.classList.add("pr-indicator", "pr-ci-rerun");
+      if (busy) rerun.setAttribute("aria-disabled", "true");
+      indicators.push(rerun);
+    }
   }
   return indicators;
 }
@@ -1860,7 +2094,7 @@ function lines(text) {
   return result;
 }
 
-function appendViewerLine(grid, cell, { before = null, after = null, side = null } = {}) {
+function appendViewerLine(grid, cell, { before = null, after = null, side = null, filePath = null } = {}) {
   const numbers = side === "before" ? [before]
     : side === "after" || grid.classList.contains("file") ? [after] : [before, after];
   const gutters = numbers.map(number => {
@@ -1872,7 +2106,10 @@ function appendViewerLine(grid, cell, { before = null, after = null, side = null
     }
     return gutter;
   });
-  if (before !== null || after !== null) state.viewerLines.push({ before, after, side, gutters, cell });
+  const resolvedPath = filePath ?? state.selection?.path ?? null;
+  if (before !== null || after !== null) {
+    state.viewerLines.push({ before, after, side, gutters, cell, grid, filePath: resolvedPath });
+  }
   grid.append(...gutters, cell);
 }
 
@@ -1956,8 +2193,279 @@ function formatTerminalLocation({ path, start, end, sha }, worktreePath, tabPath
 
 function currentLineLocation(selected = selectedViewerLines()) {
   const { selection, document: result } = state;
+  if (!selected.length) return null;
+  if (selection?.kind === "diff-all") {
+    const filePath = selected[0]?.filePath;
+    if (!filePath || !state.worktree?.path) return null;
+    const sameFile = selected.filter(line => line.filePath === filePath);
+    const diff = state.allDiffs?.results.get(filePath)?.result ?? null;
+    return lineLocation(filePath, diff, sameFile);
+  }
   if (!selection?.worktreePath || !result) return null;
   return lineLocation(selection.path, selection.kind === "diff" ? result : null, selected);
+}
+
+function currentWorktreePromptKey() {
+  if (state.worktree?.id) return "wt:" + state.worktree.id;
+  if (state.root?.projectId) return "root:" + state.root.projectId;
+  return null;
+}
+
+function worktreePromptList(create = false) {
+  const key = currentWorktreePromptKey();
+  if (!key) return [];
+  let list = state.inlinePrompts.get(key);
+  if (!list && create) {
+    list = [];
+    state.inlinePrompts.set(key, list);
+  }
+  return list ?? [];
+}
+
+function formatLocationChip(loc) {
+  const lines = loc.start === loc.end ? `L${loc.start}` : `L${loc.start}-${loc.end}`;
+  return `${loc.path}:${lines}`;
+}
+
+function findRowInsertAnchor(lineEntry) {
+  if (!lineEntry?.cell || !lineEntry.grid) return null;
+  const grid = lineEntry.grid;
+  let anchor = lineEntry.cell;
+  // In split diff, if the left ("before") cell was selected, advance past the paired right ("after") cell.
+  if (grid.classList.contains("split") && lineEntry.side === "before") {
+    let cursor = anchor.nextElementSibling;
+    while (cursor && !cursor.classList.contains("code") && !cursor.classList.contains("code-meta")
+      && !cursor.classList.contains("inline-prompt-composer") && !cursor.classList.contains("inline-prompt-card")) {
+      cursor = cursor.nextElementSibling;
+    }
+    if (cursor?.classList.contains("code")) anchor = cursor;
+  }
+  return anchor;
+}
+
+function findAnchorLineForPrompt(prompt) {
+  let fallback = null;
+  for (const line of state.viewerLines) {
+    if (line.filePath !== prompt.path) continue;
+    if (line.after === prompt.end) return line;
+    if (line.before === prompt.end && !fallback) fallback = line;
+  }
+  return fallback;
+}
+
+function closeInlinePromptComposer() {
+  $("viewer-content")?.querySelector(".inline-prompt-composer")?.remove();
+}
+
+function openInlinePromptComposer(location, anchorLine, existingItem = null) {
+  if (!location || !anchorLine) return;
+  closeInlinePromptComposer();
+  hideInlineSelectionPill();
+  const anchor = findRowInsertAnchor(anchorLine);
+  if (!anchor?.parentElement) return;
+
+  const composer = element("div", null, "inline-prompt-composer");
+  const header = element("div", null, "inline-prompt-composer-header");
+  header.append(
+    element("span", formatLocationChip(location), "inline-prompt-chip"),
+    element("span", existingItem ? "Edit inline prompt" : "Inline prompt", "inline-prompt-hint"),
+  );
+  const textarea = element("textarea", null, "inline-prompt-textarea");
+  textarea.placeholder = "Ask or instruct AI about these lines… (Ctrl+Enter to queue)";
+  textarea.value = existingItem?.text ?? "";
+
+  const submitQueue = () => {
+    const text = textarea.value.trim();
+    if (!text) {
+      textarea.focus();
+      return;
+    }
+    const list = worktreePromptList(true);
+    if (existingItem) {
+      existingItem.text = text;
+    } else {
+      list.push({
+        id: "prompt-" + ++state.inlinePromptSeq,
+        path: location.path,
+        start: location.start,
+        end: location.end,
+        sha: location.sha ?? null,
+        text,
+      });
+    }
+    closeInlinePromptComposer();
+    renderInlinePromptCards();
+    renderBatchPromptBar();
+  };
+
+  const submitNow = () => {
+    const text = textarea.value.trim();
+    const locText = formatLocationChip(location);
+    const payload = text ? `${locText}\n${text}\n` : `${locText} `;
+    const sent = terminalApi?.pasteText(payload, layoutApi.showTerminal, {
+      worktreeId: state.worktree?.id ?? null,
+      worktreePath: state.worktree?.path ?? state.selection?.worktreePath ?? null,
+    });
+    if (sent) closeInlinePromptComposer();
+  };
+
+  textarea.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeInlinePromptComposer();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      if (event.shiftKey) submitNow();
+      else submitQueue();
+    }
+  });
+
+  const actions = element("div", null, "inline-prompt-composer-actions");
+  actions.append(
+    element("span", "Ctrl+Enter: queue · Ctrl+Shift+Enter: send now", "inline-prompt-hint"),
+    button("Cancel", closeInlinePromptComposer),
+    button("Send now", submitNow),
+    button(existingItem ? "Update" : "Add to batch", submitQueue, "inline-pill-primary"),
+  );
+
+  composer.append(header, textarea, actions);
+  anchor.after(composer);
+  textarea.focus();
+  composer.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function renderInlinePromptCards() {
+  const content = $("viewer-content");
+  if (!content) return;
+  for (const card of content.querySelectorAll(".inline-prompt-card")) card.remove();
+  const list = worktreePromptList(false);
+  if (!list.length) return;
+  for (const item of list) {
+    const line = findAnchorLineForPrompt(item);
+    const anchor = findRowInsertAnchor(line);
+    if (!anchor?.parentElement) continue;
+    const card = element("div", null, "inline-prompt-card");
+    const header = element("div", null, "inline-prompt-card-header");
+    header.append(element("span", formatLocationChip(item), "inline-prompt-chip"));
+    const actions = element("div", null, "inline-prompt-card-actions");
+    actions.append(
+      button("Edit", () => openInlinePromptComposer(item, line, item)),
+      button("×", () => {
+        const idx = list.indexOf(item);
+        if (idx !== -1) list.splice(idx, 1);
+        renderInlinePromptCards();
+        renderBatchPromptBar();
+      }),
+    );
+    header.append(actions);
+    card.append(header, element("div", item.text, "inline-prompt-card-body"));
+    anchor.after(card);
+  }
+}
+
+function renderBatchPromptBar() {
+  const bar = $("batch-prompt-bar");
+  if (!bar) return;
+  const list = worktreePromptList(false);
+  bar.hidden = list.length === 0;
+  if (!list.length) {
+    state.batchListOpen = false;
+    $("batch-prompt-list").hidden = true;
+    return;
+  }
+  const toggle = $("batch-prompt-toggle");
+  toggle.textContent = `${list.length} inline prompt${list.length > 1 ? "s" : ""}`;
+  toggle.setAttribute("aria-expanded", String(state.batchListOpen));
+  $("batch-prompt-send").textContent = `Send batch (${list.length}) → Terminal`;
+
+  const listEl = $("batch-prompt-list");
+  listEl.hidden = !state.batchListOpen;
+  if (state.batchListOpen) {
+    listEl.replaceChildren(...list.map(item => {
+      const row = element("div", null, "batch-prompt-item");
+      const jump = button(null, () => {
+        if (state.allDiffs) {
+          scrollToDiff(item.path);
+          return;
+        }
+        const isChanged = state.changes.some(file => file.path === item.path);
+        void openFile(isChanged ? "diff" : "file", item.path, null, true, null, { jump: { line: item.start } });
+      }, "batch-prompt-jump");
+      jump.append(
+        element("span", formatLocationChip(item), "inline-prompt-chip"),
+        element("span", item.text, "batch-prompt-preview"),
+      );
+      const remove = button("×", () => {
+        const idx = list.indexOf(item);
+        if (idx !== -1) list.splice(idx, 1);
+        renderInlinePromptCards();
+        renderBatchPromptBar();
+      }, "batch-prompt-remove");
+      remove.title = "Remove prompt";
+      remove.setAttribute("aria-label", "Remove prompt");
+      row.append(jump, remove);
+      return row;
+    }));
+  }
+}
+
+function sendBatchPromptsToTerminal() {
+  const list = worktreePromptList(false);
+  if (!list.length) return;
+  const summary = $("batch-prompt-summary")?.value.trim() ?? "";
+  const linesOut = ["Please review and address the following items:", ""];
+  list.forEach((item, idx) => {
+    const shaSuffix = item.sha ? ` (at ${item.sha.slice(0, 7)})` : "";
+    linesOut.push(`${idx + 1}. \`${formatLocationChip(item)}\`${shaSuffix}`);
+    for (const noteLine of item.text.split("\n")) linesOut.push(`   ${noteLine}`);
+    linesOut.push("");
+  });
+  if (summary) linesOut.push(summary, "");
+  const payload = linesOut.join("\n");
+  const target = state.worktree
+    ? { worktreeId: state.worktree.id, worktreePath: state.worktree.path }
+    : state.root ? { worktreeId: state.root.projectId } : null;
+  const sent = terminalApi?.pasteText(payload, layoutApi.showTerminal, target);
+  if (sent) {
+    list.length = 0;
+    if ($("batch-prompt-summary")) $("batch-prompt-summary").value = "";
+    renderInlinePromptCards();
+    renderBatchPromptBar();
+    status("Sent inline prompt batch to this worktree's terminal.");
+  }
+}
+
+let inlineSelectionPill = null;
+let inlineSelectionSendHandler = null;
+
+function hideInlineSelectionPill() {
+  if (inlineSelectionPill) inlineSelectionPill.hidden = true;
+}
+
+function positionInlineSelectionPill(selected, location) {
+  if (!inlineSelectionPill) return;
+  const content = $("viewer-content");
+  if (!selected.length || !location || !content) {
+    inlineSelectionPill.hidden = true;
+    return;
+  }
+  const anchorLine = selected.at(-1);
+  const lineRect = anchorLine.cell.getBoundingClientRect();
+  const viewRect = content.getBoundingClientRect();
+  if (lineRect.bottom < viewRect.top || lineRect.top > viewRect.bottom) {
+    inlineSelectionPill.hidden = true;
+    return;
+  }
+  const label = location.start === location.end ? `L${location.start}` : `L${location.start}-${location.end}`;
+  inlineSelectionPill.querySelector(".inline-selection-loc").textContent = label;
+  inlineSelectionPill.hidden = false;
+  const pillWidth = inlineSelectionPill.offsetWidth || 210;
+  const left = Math.min(viewRect.right - pillWidth - 14, Math.max(viewRect.left + 8, lineRect.left + 12));
+  const top = Math.max(viewRect.top + 6, Math.min(viewRect.bottom - 34, lineRect.top - 32));
+  inlineSelectionPill.style.left = left + "px";
+  inlineSelectionPill.style.top = top + "px";
 }
 
 function updateLineSelection() {
@@ -1972,15 +2480,69 @@ function updateLineSelection() {
   }
   for (const line of selected) highlight(line, true);
   state.highlightedLines = selected;
-  $("send-to-terminal").disabled = !currentLineLocation(selected);
+  const location = currentLineLocation(selected);
+  positionInlineSelectionPill(selected, location);
+}
+
+function triggerSendSelectedToTerminal() {
+  const selected = selectedViewerLines();
+  const location = currentLineLocation(selected);
+  const worktreePath = state.selection?.worktreePath ?? state.worktree?.path;
+  if (location && worktreePath && inlineSelectionSendHandler) {
+    inlineSelectionSendHandler(location, worktreePath);
+    return true;
+  }
+  return false;
 }
 
 function setupViewerSelection(sendLocation) {
+  inlineSelectionSendHandler = sendLocation;
   const content = $("viewer-content");
-  const send = $("send-to-terminal");
+
+  inlineSelectionPill = element("div", null, "inline-selection-pill");
+  inlineSelectionPill.hidden = true;
+  const locSpan = element("span", "", "inline-selection-loc");
+  const addPromptBtn = button("+ Prompt", () => {
+    const selected = selectedViewerLines();
+    const location = currentLineLocation(selected);
+    if (location && selected.length) openInlinePromptComposer(location, selected.at(-1));
+  }, "inline-pill-primary");
+  addPromptBtn.title = "Add inline prompt for batch send";
+  const sendNowBtn = button("→ Terminal", () => {
+    triggerSendSelectedToTerminal();
+  });
+  sendNowBtn.title = "Send line location to this worktree's terminal";
+  inlineSelectionPill.append(locSpan, addPromptBtn, sendNowBtn);
+  inlineSelectionPill.addEventListener("mousedown", event => event.preventDefault());
+  document.body.append(inlineSelectionPill);
+
+  $("batch-prompt-toggle")?.addEventListener("click", () => {
+    state.batchListOpen = !state.batchListOpen;
+    renderBatchPromptBar();
+  });
+  $("batch-prompt-clear")?.addEventListener("click", () => {
+    const list = worktreePromptList(false);
+    list.length = 0;
+    renderInlinePromptCards();
+    renderBatchPromptBar();
+  });
+  $("batch-prompt-send")?.addEventListener("click", sendBatchPromptsToTerminal);
+  $("batch-prompt-summary")?.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      sendBatchPromptsToTerminal();
+    }
+  });
+
   document.addEventListener("selectionchange", updateLineSelection);
+  content.addEventListener("scroll", () => {
+    if (state.highlightedLines.length) {
+      positionInlineSelectionPill(state.highlightedLines, currentLineLocation(state.highlightedLines));
+    }
+  });
   content.addEventListener("mousedown", event => {
     if (event.button !== 0) return;
+    if (event.target.closest(".inline-prompt-composer, .inline-prompt-card")) return;
     if (event.target.closest("[data-line-index]")) {
       event.preventDefault();
     } else if (state.gutterSelection) {
@@ -1998,15 +2560,24 @@ function setupViewerSelection(sendLocation) {
     state.gutterSelection = { anchor, end };
     updateLineSelection();
   });
-  // Preserve the viewer's native text selection while clicking the toolbar.
-  send.addEventListener("mousedown", event => event.preventDefault());
-  send.addEventListener("click", () => {
-    const location = currentLineLocation();
-    if (location) sendLocation(location, state.selection.worktreePath);
+  content.addEventListener("dblclick", event => {
+    const gutter = event.target.closest("[data-line-index]");
+    if (!gutter) return;
+    const idx = Number(gutter.dataset.lineIndex);
+    const line = state.viewerLines[idx];
+    if (!line) return;
+    state.gutterSelection = { anchor: idx, end: idx };
+    updateLineSelection();
+    const location = currentLineLocation([line]);
+    if (location) openInlinePromptComposer(location, line);
+  });
+  window.addEventListener("nod:worktree-changed", () => {
+    hideInlineSelectionPill();
+    renderBatchPromptBar();
   });
 }
 
-function renderPatch(grid, patch, split, blame) {
+function renderPatch(grid, patch, split, blame, filePath = null) {
   let oldLine = 0;
   let newLine = 0;
   let oldRemaining = 0;
@@ -2020,7 +2591,7 @@ function renderPatch(grid, patch, split, blame) {
   function splitCell(entry, style, after = false) {
     if (after && blame) grid.append(blameGutter(blame.get(entry?.after)));
     appendViewerLine(grid, code(entry?.text ?? "", entry ? style : ""), {
-      ...entry, side: after ? "after" : "before",
+      ...entry, side: after ? "after" : "before", filePath,
     });
   }
   function flushSplit() {
@@ -2048,7 +2619,7 @@ function renderPatch(grid, patch, split, blame) {
       const text = line.slice(1);
       if (!split) {
         if (blame) grid.append(blameGutter(blame.get(after)));
-        appendViewerLine(grid, code(line, prefix === "+" ? "add" : prefix === "-" ? "remove" : ""), { before, after });
+        appendViewerLine(grid, code(line, prefix === "+" ? "add" : prefix === "-" ? "remove" : ""), { before, after, filePath });
       } else if (prefix === "-") {
         deletions.push({ before, text });
       } else if (prefix === "+") {
@@ -2308,7 +2879,7 @@ function renderViewer(keepScroll = false) {
   state.viewerLines = [];
   state.gutterSelection = null;
   state.highlightedLines = [];
-  $("send-to-terminal").disabled = true;
+  hideInlineSelectionPill();
   const isDiff = selection?.kind === "diff";
   const split = isDiff && state.diffMode === "split";
   const markdown = !isDiff && result?.language === "markdown" && !result.is_binary;
@@ -2450,6 +3021,8 @@ function renderViewer(keepScroll = false) {
     });
   }
   content.replaceChildren(grid);
+  renderInlinePromptCards();
+  renderBatchPromptBar();
   if (gutterSelection && Math.max(gutterSelection.anchor, gutterSelection.end) < state.viewerLines.length) {
     state.gutterSelection = gutterSelection;
     updateLineSelection();
@@ -2511,6 +3084,7 @@ async function loadAllDiffs(request, args, files) {
       if (!active()) return;
       state.allDiffs.results.set(path, entry);
       diffSection(path)?.querySelector(".diff-file-body").replaceWith(diffSectionBody(path));
+      renderInlinePromptCards();
     }
   }
   await Promise.all(Array.from({ length: Math.min(ALL_DIFFS_CONCURRENCY, files.length) }, worker));
@@ -2543,6 +3117,8 @@ function renderAllDiffs(content, keepScroll) {
     fragment.append(section);
   }
   content.replaceChildren(fragment);
+  renderInlinePromptCards();
+  renderBatchPromptBar();
   content.scrollTo(...scroll);
 }
 
@@ -2561,7 +3137,7 @@ function diffSectionBody(path) {
     body.append(element("p", "Preview truncated · 2 MB unified diff limit, 1 MB split preview limit.", "empty"));
   }
   const grid = element("div", null, `code-grid ${state.diffMode}`);
-  renderPatch(grid, patch, split, null);
+  renderPatch(grid, patch, split, null, path);
   body.append(grid);
   return body;
 }
@@ -3744,19 +4320,67 @@ function setupTerminalPane() {
     openTab(targetPane);
   }
 
-  function sendLocation(location, worktreePath, showTerminal) {
-    const tab = activeTab();
+  function normalizePathForMatch(value) {
+    return String(value ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+
+  function tabMatchesTarget(tab, target) {
+    if (!tab || tab.phase !== "running") return false;
+    if (!target) return true;
+    if (target.worktreeId && (tab.targetId === target.worktreeId || tab.worktreeId === target.worktreeId)) {
+      return true;
+    }
+    if (target.worktreePath && normalizePathForMatch(tab.worktreePath) === normalizePathForMatch(target.worktreePath)) {
+      return true;
+    }
+    return false;
+  }
+
+  function findTargetTab(target = null) {
+    const hasFilter = Boolean(target?.worktreeId || target?.worktreePath);
+    if (!hasFilter) return activeTab();
+
+    // 1. Prefer the active tab of the currently focused pane if it belongs to this worktree.
+    if (focusedPane?.active && tabMatchesTarget(focusedPane.active, target)) {
+      return focusedPane.active;
+    }
+    // 2. Prefer an active tab in any visible pane for this worktree.
+    for (const pane of panes.values()) {
+      if (isPaneVisible(pane) && pane.active && tabMatchesTarget(pane.active, target)) {
+        return pane.active;
+      }
+    }
+    // 3. Prefer a running AI CLI tab in this worktree across all panes.
+    const matching = [];
+    for (const pane of panes.values()) {
+      for (const tab of pane.tabs) {
+        if (tabMatchesTarget(tab, target)) matching.push(tab);
+      }
+    }
+    return matching.find(tab => tab.aiAgent) ?? matching[0] ?? null;
+  }
+
+  function currentSendTarget() {
+    if (state.worktree) return { worktreeId: state.worktree.id, worktreePath: state.worktree.path };
+    if (state.root) return { worktreeId: state.root.projectId, worktreePath: null };
+    return null;
+  }
+
+  function sendLocation(location, worktreePath, showTerminal, worktreeId = state.worktree?.id ?? null) {
+    const target = (worktreeId || worktreePath) ? { worktreeId, worktreePath } : currentSendTarget();
+    const tab = findTargetTab(target);
     clearTimeout(sentMessageTimer);
     if (tab?.phase !== "running") {
-      status("Open a terminal tab first", true);
-      return;
+      status("Open a terminal tab for this worktree first", true);
+      return false;
     }
     const { absolute, text } = formatTerminalLocation(location, worktreePath, tab.worktreePath, state.sendTemplate);
     if (text === null) {
       status("This path contains control characters and cannot be sent", true);
-      return;
+      return false;
     }
     if (!isPaneVisible(tab.pane)) showTerminal(tab.pane.id);
+    if (tab.pane.active !== tab) selectTab(tab.pane, tab, true);
     else tab.term.focus();
     tab.term.paste(text);
     const message = absolute ? `Sent as an absolute path to a tab in ${tab.worktreeLabel}` : "";
@@ -3766,17 +4390,21 @@ function setupTerminalPane() {
         if ($("status").textContent === message) status("");
       }, 4000);
     }
+    return true;
   }
 
-  function pasteText(text, showTerminal) {
-    const tab = activeTab();
+  function pasteText(text, showTerminal, target = null) {
+    const resolvedTarget = target ?? currentSendTarget();
+    const tab = findTargetTab(resolvedTarget);
     if (tab?.phase !== "running") {
-      status("Open a terminal tab first", true);
-      return;
+      status("Open a terminal tab for this worktree first", true);
+      return false;
     }
     if (!isPaneVisible(tab.pane)) showTerminal(tab.pane.id);
+    if (tab.pane.active !== tab) selectTab(tab.pane, tab, true);
     else tab.term.focus();
     tab.term.paste(text);
+    return true;
   }
 
   async function closeWorktreeTabs(ids) {
@@ -3896,7 +4524,7 @@ function setupShortcuts(loadShortcuts, saveShortcuts) {
       const aria = binding.replace(/(^|\+)Ctrl\+/, "$1Control+").replace(/(Key|Digit)([A-Z0-9])$/, "$2");
       const label = binding.replace(/Arrow(Left|Right)$/, (_, key) => key === "Left" ? "←" : "→")
         .replace(/(Key|Digit)([A-Z0-9])$/, "$2");
-      const control = action === "send_to_terminal" ? $("send-to-terminal")
+      const control = action === "send_to_terminal" ? null
         : action === "save" ? $("save-file")
         : $(`history-${action}`);
       if (control) {
@@ -3998,10 +4626,8 @@ function setupShortcuts(loadShortcuts, saveShortcuts) {
       return true;
     }
     if (event.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
-    const send = $("send-to-terminal");
-    if (!send.disabled && combo === canonicalBinding(shortcuts.send_to_terminal)) {
+    if (combo === canonicalBinding(shortcuts.send_to_terminal) && triggerSendSelectedToTerminal()) {
       event.preventDefault();
-      send.click();
       return true;
     }
     const step = combo === canonicalBinding(shortcuts.back) ? -1
@@ -7374,7 +8000,8 @@ function setup() {
   setupCleanup(terminal.closeWorktreeTabs);
   setupDebugConsole();
   setupLspDialog();
-  setupViewerSelection((location, path) => terminal.sendLocation(location, path, layout.showTerminal));
+  setupCiFailureDialog();
+  setupViewerSelection((location, path) => terminal.sendLocation(location, path, layout.showTerminal, state.worktree?.id ?? null));
   $("root-terminal").addEventListener("click", () => terminal.openHere(layout.showTerminal));
   $("root-editor").addEventListener("click", () => openRepositoryRoot({ editor: $("editor").value }));
   $("root-folder").addEventListener("click", () => openRepositoryRoot("file_manager"));
@@ -7478,7 +8105,7 @@ function setup() {
   });
 
   window.addEventListener("keydown", event => {
-    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open || $("lsp-dialog").open) return;
+    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open || $("lsp-dialog").open || $("ci-log-dialog").open) return;
     if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey
       && !document.querySelector("dialog[open]") && layout.isMaximized()
       && !event.target?.closest?.("input, textarea, select, [contenteditable], #panel-terminal, .terminal-pane")) {

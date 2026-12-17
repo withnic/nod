@@ -77,13 +77,21 @@
             </select>
             <button id="open-editor" type="button" title="Open current file" disabled>Open file</button>
             <button id="open-dir-editor" type="button" title="Open selected directory in editor" disabled>Open dir</button>
-            <button id="send-to-terminal" class="icon-button" type="button" aria-label="Send to terminal" title="Send to terminal" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M6 12h9m-4-4 4 4-4 4m5 0h2"/></svg></button>
             <button id="viewer-maximize" class="icon-button pane-control-btn" type="button" aria-label="Maximize viewer" title="Maximize viewer" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button>
             <button id="viewer-close" class="icon-button pane-control-btn" type="button" aria-label="Hide viewer" title="Hide viewer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
           </div>
         </header>
         <div id="warning" class="warning" role="status" hidden></div>
         <div id="viewer-content" class="viewer-content" tabindex="-1"><p class="empty">Select a file to review.</p></div>
+        <section id="batch-prompt-bar" class="batch-prompt-bar" aria-label="Inline prompt batch" hidden>
+          <div id="batch-prompt-list" class="batch-prompt-list" hidden></div>
+          <div class="batch-prompt-controls">
+            <button id="batch-prompt-toggle" type="button" aria-expanded="false">0 prompts</button>
+            <input id="batch-prompt-summary" type="text" maxlength="500" placeholder="Optional overall instruction for AI…" aria-label="Optional overall batch instruction">
+            <button id="batch-prompt-clear" type="button">Clear</button>
+            <button id="batch-prompt-send" class="batch-prompt-send" type="button">Send batch → Terminal</button>
+          </div>
+        </section>
       </main>
       <div id="maximized-host" class="maximized-host" hidden></div>
       <div class="activity-dock" id="activity-dock" role="toolbar" aria-label="Panels">
@@ -359,6 +367,26 @@
       <button id="terminal-rename-cancel" type="button">Cancel</button>
       <button type="submit">Save</button>
     </form>
+  </dialog>
+  <dialog id="ci-log-dialog" aria-labelledby="ci-log-title">
+    <header class="section-bar">
+      <div class="ci-log-heading">
+        <h2 id="ci-log-title">CI Failure Log</h2>
+        <div id="ci-log-meta" class="ci-log-meta"></div>
+      </div>
+      <div class="toolbar">
+        <button id="ci-log-open-github" type="button" hidden>Open on GitHub</button>
+        <button id="close-ci-log" type="button">Close</button>
+      </div>
+    </header>
+    <div id="ci-log-runs" class="ci-log-runs" hidden></div>
+    <p id="ci-log-status" role="status"></p>
+    <pre id="ci-log-excerpt" class="ci-log-excerpt"></pre>
+    <div class="toolbar ci-log-actions">
+      <button id="ci-log-rerun" type="button">↻ Rerun failed jobs</button>
+      <button id="ci-log-copy" type="button">Copy excerpt</button>
+      <button id="ci-log-send" class="batch-prompt-send" type="button">Send errors → Terminal</button>
+    </div>
   </dialog>
   <dialog id="lsp-dialog" aria-labelledby="lsp-dialog-title">
     <header class="section-bar">

@@ -9,7 +9,7 @@ use std::{env, fs, process::{self, Command}, thread};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    assert_eq!(args[0], "pr");
+    assert!(args[0] == "pr" || args[0] == "run");
     let hooks = env::var_os("GIT_CONFIG_VALUE_0").unwrap();
     assert!(fs::read_dir(&hooks).unwrap().next().is_none());
     if let Some(record) = env::var_os("NOD_TEST_HOOKS_RECORD") {
@@ -38,6 +38,13 @@ fn main() {
             assert!(args[4].ends_with(",state"));
             assert_eq!(args.len(), 5);
             println!(r#"{{"number":7,"state":"OPEN"}}"#);
+        }
+        "run_log_failed" => {
+            assert_eq!(args, ["run", "view", "987654", "--log-failed"]);
+            println!("test\tstep\t2026-01-01T00:00:00Z error[E0308]: mismatched types");
+        }
+        "run_rerun_failed" => {
+            assert_eq!(args, ["run", "rerun", "987654", "--failed"]);
         }
         "auth" => process::exit(4),
         "remote" => {
@@ -145,6 +152,16 @@ fn injected_gh_exercises_arguments_statuses_and_timeout() {
     );
     let pr = with_mode(&program, "view").view_pr(cwd, 7).unwrap();
     assert!(matches!(pr, GhOutcome::Ok(json) if json.trim() == r#"{"number":7,"state":"OPEN"}"#));
+    let ci_log = with_mode(&program, "run_log_failed")
+        .view_run_failed_log(cwd, 987654)
+        .unwrap();
+    assert!(matches!(ci_log, GhOutcome::Ok(text) if text.contains("error[E0308]")));
+    assert_eq!(
+        with_mode(&program, "run_rerun_failed")
+            .rerun_failed_jobs(cwd, 987654)
+            .unwrap(),
+        GhOutcome::Ok(())
+    );
     assert_eq!(
         with_mode(&program, "auth").list_open_prs(cwd).unwrap(),
         GhOutcome::NotAuthenticated

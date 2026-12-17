@@ -352,6 +352,8 @@ fn all_ipc_commands_are_registered() {
         "github_cmds::checkout_pull_request",
         "github_cmds::update_pull_request_worktree",
         "github_cmds::open_github_url",
+        "github_cmds::get_ci_failure_log",
+        "github_cmds::rerun_failed_ci",
         "pty_cmds::pty_spawn",
         "pty_cmds::pty_write",
         "pty_cmds::pty_resize",
@@ -386,7 +388,7 @@ fn all_ipc_commands_are_registered() {
 fn frontend_invokes_only_registered_commands() {
     let source = read(&workspace_root().join("ui/app.js"));
     let commands = registered_ipc_commands();
-    assert_eq!(commands.len(), 47);
+    assert_eq!(commands.len(), 49);
     let registered: BTreeSet<_> = commands
         .iter()
         .map(|name| name.rsplit("::").next().expect("command name"))

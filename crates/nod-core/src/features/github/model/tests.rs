@@ -246,3 +246,51 @@ fn parses_all_pr_states_and_handles_missing_fields_without_assuming_same_reposit
     assert!(prs[2].head_sha.is_empty());
     assert!(parse_pr_states("{}").is_err());
 }
+
+#[test]
+fn parses_actions_run_and_job_ids_and_extracts_token_bounded_error_excerpts() {
+    assert_eq!(
+        parse_actions_ids("https://github.com/o/r/actions/runs/987654/job/112233"),
+        (Some(987654), Some(112233))
+    );
+    assert_eq!(
+        parse_actions_ids("https://github.com/o/r/actions/runs/42?check_suite_focus=true"),
+        (Some(42), None)
+    );
+    assert_eq!(
+        parse_actions_ids("https://github.com/o/r/pull/1/checks"),
+        (None, None)
+    );
+
+    let mut raw = String::new();
+    for i in 0..40 {
+        raw.push_str(&format!(
+            "ci\tSetup\t2026-12-17T00:00:{i:02}.0000000Z Downloading crate {i}\n"
+        ));
+    }
+    raw.push_str(
+        "ci\tTest\t2026-12-17T00:01:00.0000000Z \x1b[31merror[E0308]: mismatched types\x1b[0m\n",
+    );
+    raw.push_str("ci\tTest\t2026-12-17T00:01:01.0000000Z   --> src/main.rs:10:5\n");
+    raw.push_str(
+        "ci\tTest\t2026-12-17T00:01:02.0000000Z ##[error]Process completed with exit code 101.\n",
+    );
+
+    let (total, excerpt_lines, truncated, excerpt) = extract_ci_error_excerpt(&raw);
+    assert_eq!(total, 43);
+    assert!(excerpt_lines < 15);
+    assert!(!truncated);
+    assert!(excerpt.contains("error[E0308]: mismatched types"));
+    assert!(excerpt.contains("src/main.rs:10:5"));
+    assert!(!excerpt.contains("Downloading crate 0"));
+    assert!(!excerpt.contains("\x1b[31m"));
+
+    // Fallback keeps tail lines when no explicit error keyword appears.
+    let no_keyword = (1..=80)
+        .map(|i| format!("job\tstep\t2026-12-17T00:00:00Z output line {i}\n"))
+        .collect::<String>();
+    let (_, fallback_lines, _, fallback_excerpt) = extract_ci_error_excerpt(&no_keyword);
+    assert_eq!(fallback_lines, 60);
+    assert!(fallback_excerpt.contains("output line 80"));
+    assert!(!fallback_excerpt.contains("output line 10"));
+}

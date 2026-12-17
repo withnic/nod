@@ -209,6 +209,12 @@ impl GhPort for Gh {
     fn update_worktree(&self, _: &str, _: u64, _: &str) -> Result<(), AppError> {
         unreachable!()
     }
+    fn view_run_failed_log(&self, _: &str, _: u64) -> Result<GhOutcome<String>, AppError> {
+        unreachable!()
+    }
+    fn rerun_failed_jobs(&self, _: &str, _: u64) -> Result<GhOutcome<()>, AppError> {
+        unreachable!()
+    }
 }
 
 impl BrowserPort for Gh {

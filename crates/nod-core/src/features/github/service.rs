@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use super::model::{
-    checkout_path, imported_branch, imported_pr_number, match_worktree, parse_open_pr,
-    parse_pr_list, parse_pr_states, validate_github_url, validate_pr_number, GhOutcome,
-    GithubStatus, PrState, PullRequestCheckoutResult, PullRequestListResponse,
+    checkout_path, extract_ci_error_excerpt, imported_branch, imported_pr_number, match_worktree,
+    parse_open_pr, parse_pr_list, parse_pr_states, validate_github_url, validate_pr_number,
+    validate_run_id, CiFailureLogResult, GhOutcome, GithubStatus, PrState,
+    PullRequestCheckoutResult, PullRequestListResponse,
 };
 use super::port::{BrowserPort, GhPort};
 use crate::features::repo::model::WorktreeInfo;
@@ -135,6 +136,60 @@ impl GithubService {
     pub fn open_github_url(&self, url: &str) -> Result<(), AppError> {
         validate_github_url(url)?;
         self.browser.open(url)
+    }
+
+    pub fn get_ci_failure_log(
+        &self,
+        repo: &RepoService,
+        run_id: u64,
+        workflow_name: Option<String>,
+        check_names: Vec<String>,
+    ) -> Result<CiFailureLogResult, AppError> {
+        validate_run_id(run_id)?;
+        let worktrees = repo.list_worktrees()?;
+        let worktree =
+            gh_worktree(&worktrees).ok_or_else(|| AppError::NotFound("project worktree".into()))?;
+        let raw_log = match self.gh.view_run_failed_log(&worktree.path, run_id)? {
+            GhOutcome::Ok(log) => log,
+            GhOutcome::GhNotFound => return Err(AppError::NotFound("gh".into())),
+            GhOutcome::NotAuthenticated => {
+                return Err(AppError::GitCommandFailed(
+                    "gh run view: not_authenticated".into(),
+                ))
+            }
+            GhOutcome::NotGithubRepo => {
+                return Err(AppError::GitCommandFailed(
+                    "gh run view: not_github_repo".into(),
+                ))
+            }
+        };
+        let (total_lines, excerpt_lines, truncated, excerpt) = extract_ci_error_excerpt(&raw_log);
+        Ok(CiFailureLogResult {
+            run_id,
+            workflow_name,
+            check_names,
+            total_lines,
+            excerpt_lines,
+            truncated,
+            excerpt,
+        })
+    }
+
+    pub fn rerun_failed_ci(&self, repo: &RepoService, run_id: u64) -> Result<(), AppError> {
+        validate_run_id(run_id)?;
+        let worktrees = repo.list_worktrees()?;
+        let worktree =
+            gh_worktree(&worktrees).ok_or_else(|| AppError::NotFound("project worktree".into()))?;
+        match self.gh.rerun_failed_jobs(&worktree.path, run_id)? {
+            GhOutcome::Ok(()) => Ok(()),
+            GhOutcome::GhNotFound => Err(AppError::NotFound("gh".into())),
+            GhOutcome::NotAuthenticated => Err(AppError::GitCommandFailed(
+                "gh run rerun: not_authenticated".into(),
+            )),
+            GhOutcome::NotGithubRepo => Err(AppError::GitCommandFailed(
+                "gh run rerun: not_github_repo".into(),
+            )),
+        }
     }
 }
 
