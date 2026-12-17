@@ -35,8 +35,14 @@ pub struct SettingsChanges {
     pub layout: Option<LayoutSettings>,
     pub github: Option<GithubChanges>,
     pub shortcuts: Option<ShortcutChanges>,
+    pub terminal: Option<TerminalChanges>,
     pub lsp: Option<LspChanges>,
     pub edit_history: Option<EditHistoryChanges>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TerminalChanges {
+    pub auto_resume_ai: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +111,11 @@ impl SettingsChanges {
                 .send_to_terminal
                 .unwrap_or(settings.shortcuts.send_to_terminal);
             settings.shortcuts.save = shortcuts.save.unwrap_or(settings.shortcuts.save);
+        }
+        if let Some(terminal) = self.terminal {
+            if let Some(auto_resume_ai) = terminal.auto_resume_ai {
+                settings.terminal.auto_resume_ai = auto_resume_ai;
+            }
         }
         if let Some(lsp) = self.lsp {
             if let Some(enabled) = lsp.enabled {
@@ -194,6 +205,10 @@ impl<'de> Deserialize<'de> for AppSettings {
                     .and_then(Value::as_str)
                     .unwrap_or(DEFAULT_SEND_TEMPLATE)
                     .into(),
+                auto_resume_ai: terminal
+                    .get("auto_resume_ai")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
             shortcuts: ShortcutSettings {
                 back: binding("back", defaults.back),
@@ -305,12 +320,14 @@ const DEFAULT_SEND_TEMPLATE: &str = "{path}:{lines}{at} ";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TerminalSettings {
     pub send_template: String,
+    pub auto_resume_ai: bool,
 }
 
 impl Default for TerminalSettings {
     fn default() -> Self {
         Self {
             send_template: DEFAULT_SEND_TEMPLATE.into(),
+            auto_resume_ai: false,
         }
     }
 }
@@ -488,6 +505,8 @@ pub struct LayoutSettings {
     pub panels: PanelsSettings,
     #[serde(default = "default_true")]
     pub viewer_visible: bool,
+    #[serde(default = "default_true")]
+    pub remember_layout: bool,
 }
 
 impl Default for LayoutSettings {
@@ -497,6 +516,7 @@ impl Default for LayoutSettings {
             docks: DocksSettings::default(),
             panels: PanelsSettings::default(),
             viewer_visible: true,
+            remember_layout: true,
         }
     }
 }
@@ -1252,5 +1272,12 @@ mod tests {
 
         let legacy: AppSettings = serde_json::from_str(r#"{"layout":{}}"#).unwrap();
         assert!(legacy.layout.viewer_visible);
+        assert!(legacy.layout.remember_layout);
+        assert!(!legacy.terminal.auto_resume_ai);
+
+        let changes: SettingsChanges =
+            serde_json::from_str(r#"{"terminal":{"auto_resume_ai":true}}"#).unwrap();
+        let updated = changes.apply(legacy).sanitized();
+        assert!(updated.terminal.auto_resume_ai);
     }
 }
