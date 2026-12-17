@@ -243,6 +243,7 @@ pub fn run(
                 git_cmds::add_project_via_dialog,
                 git_cmds::remove_project,
                 git_cmds::list_cleanup_candidates,
+                git_cmds::inspect_worktree_usage,
                 git_cmds::delete_cleanup_items,
                 git_cmds::update_base_branches,
                 git_cmds::list_worktree_commits,

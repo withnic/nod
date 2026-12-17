@@ -167,6 +167,14 @@ pub struct CleanupResult {
     pub items: Vec<CleanupItemResult>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeUsage {
+    pub worktree_id: String,
+    pub lsp_servers: Vec<String>,
+    pub terminal_sessions_current_window: usize,
+    pub terminal_sessions_other_windows: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBranch {
     pub name: String,

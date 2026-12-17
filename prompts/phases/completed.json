@@ -170,6 +170,11 @@
       "status": "completed",
       "at": "2026-12-17T14:41:04Z",
       "source": "manual"
+    },
+    "26_cleanup_close_open_worktrees": {
+      "status": "completed",
+      "at": "2026-12-17T16:56:34Z",
+      "source": "manual"
     }
   }
 }

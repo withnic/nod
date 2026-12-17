@@ -40,9 +40,12 @@ pub(crate) async fn pty_spawn(
         let cwd = state
             .service()
             .terminal_cwd(&label, target_kind, &target_id)?;
+        let worktree_id =
+            (target_kind == TerminalTargetKind::Worktree).then_some(target_id.as_str());
         let output = events.clone();
-        state.pty().spawn(
+        state.pty().spawn_for_worktree(
             &label,
+            worktree_id,
             &cwd,
             cols,
             rows,

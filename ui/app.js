@@ -565,7 +565,49 @@ function cleanupSelection() {
     .filter(({ rows }) => rows.length);
 }
 
-function confirmCleanup() {
+function normalizeWorktreePath(path) {
+  return String(path ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function selectedCleanupWorktrees(selection) {
+  const worktreeIds = new Set();
+  const worktreePaths = new Set();
+  const labels = new Map();
+  for (const { group, rows } of selection) {
+    for (const { item } of rows) {
+      if (item.kind !== "worktree" || !item.worktree_id) continue;
+      worktreeIds.add(item.worktree_id);
+      labels.set(item.worktree_id, `${group.project.name}: ${cleanupItemName(item)}`);
+      const info = group.project.repo.worktrees.find(tree => tree.id === item.worktree_id);
+      if (info?.path) worktreePaths.add(normalizeWorktreePath(info.path));
+    }
+  }
+  return { worktreeIds, worktreePaths, labels };
+}
+
+function releaseDeletingWorktreeView(worktreeIds) {
+  for (const id of worktreeIds) state.inlinePrompts.delete(id);
+  if (!state.worktree || !worktreeIds.has(state.worktree.id)) return;
+  if (state.draftTimer) {
+    clearTimeout(state.draftTimer);
+    state.draftTimer = null;
+  }
+  if (state.lspSyncTimer) {
+    clearTimeout(state.lspSyncTimer);
+    state.lspSyncTimer = null;
+  }
+  state.draftPending = null;
+  state.editMode = false;
+  state.commits = null;
+  state.changes = [];
+  state.diagnostics.clear();
+  state.worktree = null;
+  clearViewer();
+  updateProjectBar();
+  renderDebugConsole();
+}
+
+async function confirmCleanup(terminal) {
   const selection = cleanupSelection();
   if (!selection.length || state.cleanup.busy) return;
   $("cleanup-confirm-items").replaceChildren(...selection.flatMap(({ group, rows }) =>
@@ -580,16 +622,59 @@ function confirmCleanup() {
       element("li", `${group.project.name}: Local ${item.branch} is behind ${item.upstream}. Some branches may fail to delete. Use Update first.`)));
   $("cleanup-confirm-bases").replaceChildren(...bases);
   $("cleanup-confirm-bases").hidden = !bases.length;
+
+  const { worktreeIds, worktreePaths, labels } = selectedCleanupWorktrees(selection);
+  const openItems = [];
+  if (state.worktree && worktreeIds.has(state.worktree.id)) {
+    const label = labels.get(state.worktree.id) ?? state.worktree.branch;
+    const fileNote = state.selection?.path ? ` (${state.selection.path})` : "";
+    const unsavedNote = (state.editMode || state.drafts.size > 0) ? " · unsaved edits" : "";
+    openItems.push(`${label} — Active viewer${fileNote}${unsavedNote}`);
+  }
+  const openTabs = terminal.getOpenWorktreeTabs(worktreeIds, worktreePaths);
+  for (const tab of openTabs) {
+    const label = labels.get(tab.worktreeId) ?? tab.worktreeLabel;
+    const phaseNote = tab.phase === "running" || tab.phase === "starting" ? "running" : tab.phase;
+    openItems.push(`${label} — Terminal tab: ${tab.title} (${phaseNote})`);
+  }
+  if (worktreeIds.size > 0 && invoke) {
+    try {
+      const usageList = await invoke("inspect_worktree_usage", { worktreeIds: [...worktreeIds] });
+      for (const usage of usageList) {
+        const label = labels.get(usage.worktree_id) ?? usage.worktree_id;
+        if (usage.lsp_servers?.length) {
+          openItems.push(`${label} — Language server (LSP): ${usage.lsp_servers.join(", ")}`);
+        }
+        if (usage.terminal_sessions_other_windows > 0) {
+          const n = usage.terminal_sessions_other_windows;
+          openItems.push(`${label} — Terminal session in another nod window (${n})`);
+        }
+      }
+    } catch {
+      // Proceed with frontend-detected open resources if backend usage lookup fails.
+    }
+  }
+  const openBox = $("cleanup-confirm-open");
+  $("cleanup-confirm-open-list").replaceChildren(...openItems.map(text => element("li", text)));
+  openBox.hidden = openItems.length === 0;
+  $("cleanup-confirm-title").textContent = openItems.length
+    ? "Close open items and delete?"
+    : "Delete selected items?";
+  $("cleanup-confirm-effects").textContent = openItems.length
+    ? "nod will close these open views, terminal tabs, and language servers first, then delete the selected worktrees. Remote branches will remain untouched."
+    : "Remote branches will remain untouched.";
+  $("cleanup-confirm-delete").textContent = openItems.length ? "Close & Delete" : "Delete";
   $("cleanup-confirm").showModal();
+  $("cleanup-confirm-cancel").focus();
 }
 
-function deleteCleanupSelection(closeWorktreeTabs) {
-  return runCleanupOperation("Deleting selected items…", async () => {
+function deleteCleanupSelection(terminal) {
+  return runCleanupOperation("Closing open items and deleting…", async () => {
     const selection = cleanupSelection();
-    const worktreeIds = new Set(selection.flatMap(({ rows }) =>
-      rows.filter(({ item }) => item.kind === "worktree").map(({ item }) => item.worktree_id)));
+    const { worktreeIds, worktreePaths } = selectedCleanupWorktrees(selection);
     state.cleanup.deletingWorktreeIds = worktreeIds;
-    const tabsStillOpen = await closeWorktreeTabs(worktreeIds);
+    releaseDeletingWorktreeView(worktreeIds);
+    const tabsStillOpen = await terminal.closeWorktreeTabs(worktreeIds, worktreePaths);
     let deleted = 0;
     let remaining = 0;
     for (const { group, rows } of selection) {
@@ -634,7 +719,7 @@ function deleteCleanupSelection(closeWorktreeTabs) {
   });
 }
 
-function setupCleanup(closeWorktreeTabs) {
+function setupCleanup(terminal) {
   const dialog = $("cleanup-confirm");
   const toggle = $("toggle-cleanup");
   function toggleCleanup() {
@@ -670,12 +755,12 @@ function setupCleanup(closeWorktreeTabs) {
       renderCleanup();
     });
   }
-  $("cleanup-delete").addEventListener("click", confirmCleanup);
+  $("cleanup-delete").addEventListener("click", () => { void confirmCleanup(terminal); });
   $("cleanup-confirm-cancel").addEventListener("click", () => dialog.close());
   $("cleanup-confirm-form").addEventListener("submit", event => {
     event.preventDefault();
     dialog.close();
-    void deleteCleanupSelection(closeWorktreeTabs);
+    void deleteCleanupSelection(terminal);
   });
 }
 
@@ -1911,6 +1996,14 @@ function applyViewedChanges(args, changes, viewed, countDelta) {
     }
     const summary = state.selection?.kind === "diff" && state.document?.summary;
     if (summary && changed.get(summary.path) === summary.content_hash) summary.viewed = viewed;
+    if (state.allDiffs) {
+      for (const file of changes) {
+        if (viewed) state.allDiffs.collapsed.add(file.path);
+        else state.allDiffs.collapsed.delete(file.path);
+        const section = diffSection(file.path);
+        if (section) section.open = !viewed;
+      }
+    }
   }
   if (args.scope === "uncommitted") {
     const tree = projectForWorktree(args.worktreeId)?.repo.worktrees.find(tree => tree.id === args.worktreeId);
@@ -3258,7 +3351,8 @@ function openAllDiffs() {
   layoutApi?.showViewer();
   const args = diffArgs();
   const request = ++state.viewRequest;
-  state.allDiffs = { request, results: new Map(), collapsed: new Set(), current: null };
+  const collapsed = new Set(state.changes.filter(file => file.viewed).map(file => file.path));
+  state.allDiffs = { request, results: new Map(), collapsed, current: null };
   state.selection = { kind: "diff-all", path: null, search: null, args: args ?? {}, source: null };
   state.document = null;
   updateAllDiffsButton();
@@ -4605,8 +4699,29 @@ function setupTerminalPane() {
     return true;
   }
 
-  async function closeWorktreeTabs(ids) {
-    const matching = [...panes.values()].flatMap(pane => pane.tabs.filter(tab => ids.has(tab.worktreeId)));
+  function tabMatchesAnyWorktree(tab, ids, paths = null) {
+    if (ids?.has(tab.worktreeId)) return true;
+    if (paths?.size && tab.targetKind === "worktree" && tab.worktreePath) {
+      return paths.has(normalizeWorktreePath(tab.worktreePath));
+    }
+    return false;
+  }
+
+  function getOpenWorktreeTabs(ids, paths = null) {
+    return [...panes.values()]
+      .flatMap(pane => pane.tabs.filter(tab => tabMatchesAnyWorktree(tab, ids, paths)))
+      .map(tab => ({
+        id: tab.id,
+        worktreeId: tab.worktreeId,
+        worktreeLabel: tab.worktreeLabel,
+        title: tab.label.textContent || tab.title,
+        phase: tab.phase,
+      }));
+  }
+
+  async function closeWorktreeTabs(ids, paths = null) {
+    const matching = [...panes.values()].flatMap(pane =>
+      pane.tabs.filter(tab => tabMatchesAnyWorktree(tab, ids, paths)));
     const closed = await Promise.all(matching.map(closeTab));
     return new Set(matching.filter((_, index) => !closed[index]).map(tab => tab.worktreeId));
   }
@@ -4643,6 +4758,7 @@ function setupTerminalPane() {
     sendLocation,
     pasteText,
     openHere,
+    getOpenWorktreeTabs,
     closeWorktreeTabs,
   };
 }
@@ -8195,7 +8311,7 @@ function setup() {
     return;
   }
   const settingsReady = layout.ready;
-  setupCleanup(terminal.closeWorktreeTabs);
+  setupCleanup(terminal);
   setupDebugConsole();
   setupLspDialog();
   setupCiFailureDialog();

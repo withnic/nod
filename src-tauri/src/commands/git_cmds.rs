@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nod_core::features::cleanup::model::{
     BaseBranchUpdateResult, BaseBranchUpdateTarget, CleanupKind, CleanupPlan, CleanupResult,
-    CleanupTarget,
+    CleanupTarget, WorktreeUsage,
 };
 use nod_core::features::diff::model::{
     BlameLine, DiffDetail, DiffFileSummary, DiffScopeType, FileContentResponse, ProjectTreeEntry,
@@ -105,6 +105,36 @@ pub(crate) async fn list_cleanup_candidates(
 }
 
 #[tauri::command]
+pub(crate) async fn inspect_worktree_usage(
+    window: tauri::WebviewWindow,
+    service: State<'_, Arc<AppState>>,
+    worktree_ids: Vec<String>,
+) -> Result<Vec<WorktreeUsage>, AppError> {
+    validate_worktree_ids(&worktree_ids)?;
+    let label = window.label().to_owned();
+    let state = Arc::clone(service.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let lsp = state.lsp().active_servers_for_worktrees(&worktree_ids);
+        let pty = state.pty().worktree_session_counts(&worktree_ids, &label);
+        Ok(worktree_ids
+            .into_iter()
+            .map(|worktree_id| {
+                let lsp_servers = lsp.get(&worktree_id).cloned().unwrap_or_default();
+                let (current, other) = pty.get(&worktree_id).copied().unwrap_or((0, 0));
+                WorktreeUsage {
+                    worktree_id,
+                    lsp_servers,
+                    terminal_sessions_current_window: current,
+                    terminal_sessions_other_windows: other,
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|_| AppError::Io("worktree usage inspection did not complete".into()))?
+}
+
+#[tauri::command]
 pub(crate) async fn delete_cleanup_items(
     window: tauri::WebviewWindow,
     service: State<'_, Arc<AppState>>,
@@ -113,10 +143,23 @@ pub(crate) async fn delete_cleanup_items(
 ) -> Result<CleanupResult, AppError> {
     validate_cleanup_targets(&targets)?;
     let label = window.label().to_owned();
-    call_service(service, move |nod| {
-        nod.delete_cleanup_items(&label, &project_id, &targets)
+    let state = Arc::clone(service.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let worktree_ids: Vec<String> = targets
+            .iter()
+            .filter(|target| target.kind == CleanupKind::Worktree)
+            .filter_map(|target| target.worktree_id.clone())
+            .collect();
+        if !worktree_ids.is_empty() {
+            state.lsp().shutdown_worktrees(&worktree_ids);
+            let _ = state.pty().close_worktrees(&worktree_ids);
+        }
+        state
+            .service()
+            .delete_cleanup_items(&label, &project_id, &targets)
     })
     .await
+    .map_err(|_| AppError::Io("repository operation did not complete".into()))?
 }
 
 #[tauri::command]
@@ -132,6 +175,20 @@ pub(crate) async fn update_base_branches(
         nod.update_base_branches(&label, &project_id, &targets)
     })
     .await
+}
+
+fn validate_worktree_ids(worktree_ids: &[String]) -> Result<(), AppError> {
+    if !(1..=200).contains(&worktree_ids.len()) {
+        return Err(AppError::InvalidInput(
+            "expected 1 to 200 worktree IDs".into(),
+        ));
+    }
+    for id in worktree_ids {
+        if !is_lower_hex(id, 16) {
+            return Err(AppError::InvalidInput("invalid worktree ID".into()));
+        }
+    }
+    Ok(())
 }
 
 fn validate_cleanup_targets(targets: &[CleanupTarget]) -> Result<(), AppError> {
@@ -560,6 +617,27 @@ mod tests {
             };
             assert!(matches!(
                 validate_base_branch_targets(&[target]),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn worktree_ids_validate_count_and_hex_format() {
+        let valid = "0123456789abcdef".to_string();
+        assert!(validate_worktree_ids(std::slice::from_ref(&valid)).is_ok());
+        assert!(validate_worktree_ids(&vec![valid.clone(); 200]).is_ok());
+        assert!(matches!(
+            validate_worktree_ids(&[]),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_worktree_ids(&vec![valid; 201]),
+            Err(AppError::InvalidInput(_))
+        ));
+        for bad in ["", "abc", "0123456789ABCDEF", "0123456789abcdeg"] {
+            assert!(matches!(
+                validate_worktree_ids(&[bad.to_string()]),
                 Err(AppError::InvalidInput(_))
             ));
         }

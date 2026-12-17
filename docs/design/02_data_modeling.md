@@ -337,9 +337,10 @@ pub struct LspServerConfig {
   * `update_pull_request_worktree(worktree_id: String) -> Result<(), AppError>`（`pr/<番号>` の worktree のみ。未コミットの変更があれば `InvalidInput`、fast-forward できなければ `GitCommandFailed`）
   * `get_ci_failure_log(project_id: String, run_id: u64) -> Result<CiFailureLogResult, AppError>`（仕様 016。`gh run view <run_id> --log-failed` の出力からエラー行と前後文脈のみを上限付きで抽出して返す）
   * `rerun_failed_ci(project_id: String, run_id: u64) -> Result<(), AppError>`（仕様 016。`gh run rerun <run_id> --failed` で失敗ジョブのみを再実行する）
-* **片付け IPC**（仕様 012。すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
+* **片付け IPC**（仕様 012・018。すべて `spawn_blocking`。WebView からパス文字列は受け取らない）:
   * `list_cleanup_candidates(project_id: String, fetch: bool) -> Result<CleanupPlan, AppError>`（`fetch` が真なら先に `git fetch --all --prune`。fetch・`gh` の失敗はエラーにせず `CleanupPlan.fetch` / `github` で返す）
-  * `delete_cleanup_items(project_id: String, targets: Vec<CleanupTarget>) -> Result<CleanupResult, AppError>`（`targets` は 1〜200 件。Core が分類を取り直し、`Selectable` のものだけを消す。対象ごとの結果は `Deleted` / `Skipped` / `Failed` と分類済みの理由で返す）
+  * `inspect_worktree_usage(worktree_ids: Vec<String>) -> Result<Vec<WorktreeUsage>, AppError>`（仕様 018。1〜200 件の 16 桁 hex `worktree_id` に対し、稼働中 LSP サーバー名と自/他ウィンドウの PTY セッション数を返す）
+  * `delete_cleanup_items(project_id: String, targets: Vec<CleanupTarget>) -> Result<CleanupResult, AppError>`（`targets` は 1〜200 件。対象 worktree の稼働中 LSP・PTY を終了してから Core が分類を取り直し、`Selectable` のものだけを消す。対象ごとの結果は `Deleted` / `Skipped` / `Failed` と分類済みの理由で返す）
   * `update_base_branches(project_id: String, targets: Vec<BaseBranchUpdateTarget>) -> Result<BaseBranchUpdateResult, AppError>`（`targets` は 1〜8 件。Core が遅れているベースブランチを取り直し、`Updatable` で先頭が一覧と同じものだけを fast-forward する）
   * 型と分類の規則は `docs/specs/012_worktree_cleanup.md` §3.1〜§3.2。
 * **Project Files IPC**（仕様 009）:

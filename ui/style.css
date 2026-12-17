@@ -661,6 +661,25 @@ body.is-dragging-panel, body.is-dragging-panel * { cursor: grabbing !important; 
 .cleanup-note.error, #cleanup-status.error { color: #ffaca9; }
 #cleanup-confirm-items { max-height: 35vh; overflow: auto; }
 #cleanup-confirm li { overflow-wrap: anywhere; }
+.cleanup-confirm-open {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid #6c572b;
+  border-radius: 5px;
+  background: #2b2315;
+  color: #f7d48b;
+  font-size: 12.5px;
+}
+.cleanup-confirm-open-title {
+  margin: 0 0 4px;
+  font-weight: 600;
+}
+#cleanup-confirm-open-list {
+  margin: 0;
+  padding-left: 18px;
+  max-height: 22vh;
+  overflow: auto;
+}
 #cleanup-confirm .toolbar { justify-content: flex-end; }
 .worktree.repository-root .worktree-name { font-style: italic; }
 .root-icon { width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; color: var(--muted); }

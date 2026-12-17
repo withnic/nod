@@ -351,7 +351,11 @@
     <form id="cleanup-confirm-form">
       <h2 id="cleanup-confirm-title">Delete selected items?</h2>
       <ul id="cleanup-confirm-items"></ul>
-      <p id="cleanup-confirm-effects">nod will close terminal tabs for these worktrees. Remote branches will remain untouched.</p>
+      <div id="cleanup-confirm-open" class="cleanup-confirm-open" hidden>
+        <p class="cleanup-confirm-open-title">Currently open in nod (will be closed before deleting):</p>
+        <ul id="cleanup-confirm-open-list"></ul>
+      </div>
+      <p id="cleanup-confirm-effects">Remote branches will remain untouched.</p>
       <ul id="cleanup-confirm-bases" hidden></ul>
       <div class="toolbar">
         <button id="cleanup-confirm-cancel" type="button" autofocus>Cancel</button>

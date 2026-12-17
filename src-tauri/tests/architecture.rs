@@ -332,6 +332,7 @@ fn all_ipc_commands_are_registered() {
         "git_cmds::add_project_via_dialog",
         "git_cmds::remove_project",
         "git_cmds::list_cleanup_candidates",
+        "git_cmds::inspect_worktree_usage",
         "git_cmds::delete_cleanup_items",
         "git_cmds::update_base_branches",
         "git_cmds::list_worktree_commits",
@@ -389,7 +390,7 @@ fn all_ipc_commands_are_registered() {
 fn frontend_invokes_only_registered_commands() {
     let source = read(&workspace_root().join("ui/app.js"));
     let commands = registered_ipc_commands();
-    assert_eq!(commands.len(), 50);
+    assert_eq!(commands.len(), 51);
     let registered: BTreeSet<_> = commands
         .iter()
         .map(|name| name.rsplit("::").next().expect("command name"))
