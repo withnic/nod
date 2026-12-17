@@ -477,11 +477,28 @@ fn is_drive_root(s: &str) -> bool {
     b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutSettings {
     pub project_bar: ProjectBarLayout,
     pub docks: DocksSettings,
     pub panels: PanelsSettings,
+    #[serde(default = "default_true")]
+    pub viewer_visible: bool,
+}
+
+impl Default for LayoutSettings {
+    fn default() -> Self {
+        Self {
+            project_bar: ProjectBarLayout::default(),
+            docks: DocksSettings::default(),
+            panels: PanelsSettings::default(),
+            viewer_visible: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -508,6 +525,12 @@ pub struct DockSize {
     pub size: i64,
 }
 
+const MIN_HORIZONTAL_DOCK_SIZE: i64 = 120;
+const MIN_VERTICAL_DOCK_SIZE: i64 = 80;
+const MAX_DOCK_SIZE: i64 = 10_000;
+const MAX_SIDE_SLOTS: u8 = 4;
+const MAX_EDGE_SLOTS: u8 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelsSettings {
     pub projects: PanelLayout,
@@ -517,11 +540,12 @@ pub struct PanelsSettings {
     pub pull_requests: PanelLayout,
     pub project_tree: PanelLayout,
     pub debug_console: PanelLayout,
+    pub panel_manager: PanelLayout,
 }
 
 impl Default for PanelsSettings {
     fn default() -> Self {
-        use DockPosition::{Bottom, Left};
+        use DockPosition::{Bottom, Left, Right};
         Self {
             projects: PanelLayout {
                 position: Left,
@@ -558,6 +582,11 @@ impl Default for PanelsSettings {
                 slot: 2,
                 visible: false,
             },
+            panel_manager: PanelLayout {
+                position: Right,
+                slot: 1,
+                visible: false,
+            },
         }
     }
 }
@@ -571,7 +600,7 @@ pub struct PanelLayout {
 }
 
 fn deserialize_slot<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
-    Ok(i64::deserialize(deserializer)?.clamp(1, 2) as u8)
+    Ok(i64::deserialize(deserializer)?.clamp(1, i64::from(MAX_SIDE_SLOTS)) as u8)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -581,6 +610,15 @@ pub enum DockPosition {
     Right,
     Top,
     Bottom,
+}
+
+impl DockPosition {
+    pub fn max_slot(self) -> u8 {
+        match self {
+            Self::Left | Self::Right => MAX_SIDE_SLOTS,
+            Self::Top | Self::Bottom => MAX_EDGE_SLOTS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -657,10 +695,10 @@ impl AppSettings {
 
         let layout = &mut self.layout;
         for dock in [&mut layout.docks.left, &mut layout.docks.right] {
-            dock.size = dock.size.clamp(180, 600);
+            dock.size = dock.size.clamp(MIN_HORIZONTAL_DOCK_SIZE, MAX_DOCK_SIZE);
         }
         for dock in [&mut layout.docks.top, &mut layout.docks.bottom] {
-            dock.size = dock.size.clamp(120, 700);
+            dock.size = dock.size.clamp(MIN_VERTICAL_DOCK_SIZE, MAX_DOCK_SIZE);
         }
         layout.project_bar.size = layout.project_bar.size.clamp(28, 320);
 
@@ -674,8 +712,9 @@ impl AppSettings {
             &mut panels.pull_requests,
             &mut panels.project_tree,
             &mut panels.debug_console,
+            &mut panels.panel_manager,
         ] {
-            panel.slot = panel.slot.clamp(1, 2);
+            panel.slot = panel.slot.clamp(1, panel.position.max_slot());
             panel.visible = panel.visible && occupied.insert((panel.position, panel.slot));
         }
         self
@@ -828,7 +867,7 @@ mod tests {
             assert_eq!(shortcuts.forward, defaults.forward);
             assert_eq!(shortcuts.send_to_terminal, "Shift+Minus");
         }
-        let settings: AppSettings = serde_json::from_str(
+        let settings = serde_json::from_str::<AppSettings>(
             r#"{"shortcuts":{"back":"Meta+Digit1","forward":null,"send_to_terminal":"KeyL"}}"#,
         )
         .unwrap();
@@ -911,7 +950,7 @@ mod tests {
         let raw: AppSettings = serde_json::from_str(r#"{
             "layout":{
                 "project_bar":{"size":999},
-                "docks":{"left":{"size":-9},"right":{"size":900},"top":{"size":0},"bottom":{"size":900}},
+                "docks":{"left":{"size":-9},"right":{"size":20000},"top":{"size":0},"bottom":{"size":20000}},
                 "panels":{
                     "projects":{"slot":0},
                     "diff_files":{"slot":-10},
@@ -933,7 +972,12 @@ mod tests {
                 layout.docks.top.size,
                 layout.docks.bottom.size
             ],
-            [180, 600, 120, 700]
+            [
+                MIN_HORIZONTAL_DOCK_SIZE,
+                MAX_DOCK_SIZE,
+                MIN_VERTICAL_DOCK_SIZE,
+                MAX_DOCK_SIZE
+            ]
         );
         let p = &layout.panels;
         assert_eq!(
@@ -943,7 +987,7 @@ mod tests {
                 p.worktree_files.slot,
                 p.terminal.slot
             ],
-            [1, 1, 2, 2]
+            [1, 1, 4, 4]
         );
         assert_eq!(
             [
@@ -1124,5 +1168,89 @@ mod tests {
             after_project.github.project_poll_intervals,
             BTreeMap::from([("/srv/beta".into(), 10), ("/srv/gamma".into(), 15)])
         );
+    }
+
+    #[test]
+    fn panel_manager_defaults_and_custom_placement() {
+        let old: AppSettings =
+            serde_json::from_str(r#"{"version":1,"layout":{"panels":{}}}"#).unwrap();
+        assert_eq!(
+            old.layout.panels.panel_manager,
+            PanelLayout {
+                position: DockPosition::Right,
+                slot: 1,
+                visible: false,
+            }
+        );
+
+        let custom: AppSettings = serde_json::from_str(
+            r#"{"layout":{"panels":{"panel_manager":{"position":"top","slot":2,"visible":true}}}}"#,
+        )
+        .unwrap();
+        let sanitized = custom.sanitized();
+        assert_eq!(
+            sanitized.layout.panels.panel_manager,
+            PanelLayout {
+                position: DockPosition::Top,
+                slot: 2,
+                visible: true,
+            }
+        );
+
+        let colliding: AppSettings = serde_json::from_str(
+            r#"{"layout":{"panels":{"panel_manager":{"position":"left","slot":1,"visible":true}}}}"#,
+        )
+        .unwrap();
+        assert!(!colliding.sanitized().layout.panels.panel_manager.visible);
+    }
+
+    #[test]
+    fn side_docks_support_four_slots_and_viewer_visibility_defaults_true() {
+        let settings = serde_json::from_str::<AppSettings>(
+            r#"{
+                "layout": {
+                    "viewer_visible": false,
+                    "panels": {
+                        "projects": {"position": "left", "slot": 1, "visible": true},
+                        "diff_files": {"position": "left", "slot": 2, "visible": true},
+                        "worktree_files": {"position": "left", "slot": 3, "visible": true},
+                        "project_tree": {"position": "left", "slot": 4, "visible": true},
+                        "panel_manager": {"position": "right", "slot": 4, "visible": true},
+                        "terminal": {"position": "bottom", "slot": 4, "visible": true},
+                        "debug_console": {"position": "top", "slot": 3, "visible": true}
+                    }
+                }
+            }"#,
+        )
+        .unwrap()
+        .sanitized();
+        assert!(!settings.layout.viewer_visible);
+        let p = &settings.layout.panels;
+        assert_eq!(
+            [
+                p.projects.slot,
+                p.diff_files.slot,
+                p.worktree_files.slot,
+                p.project_tree.slot,
+                p.panel_manager.slot,
+                p.terminal.slot,
+                p.debug_console.slot,
+            ],
+            [1, 2, 3, 4, 4, 2, 2]
+        );
+        assert!([
+            p.projects.visible,
+            p.diff_files.visible,
+            p.worktree_files.visible,
+            p.project_tree.visible,
+            p.panel_manager.visible,
+            p.terminal.visible,
+            p.debug_console.visible,
+        ]
+        .into_iter()
+        .all(|v| v));
+
+        let legacy: AppSettings = serde_json::from_str(r#"{"layout":{}}"#).unwrap();
+        assert!(legacy.layout.viewer_visible);
     }
 }
