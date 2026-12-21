@@ -61,6 +61,7 @@ const state = {
   editHistoryEnabled: true,
   lspServers: [],
   lspBusy: false,
+  lspInstallProgress: new Map(),
   diagnostics: new Map(),
   debugLogs: [],
   manualEdits: [],
@@ -4974,7 +4975,7 @@ function setupLayout(updateShortcuts, terminal) {
   const WORKSPACE_LAYOUT_KEY = "nod:workspace-layout:v1";
   const maxSlotForSide = side => (side === "left" || side === "right" ? MAX_SIDE_SLOTS : MAX_EDGE_SLOTS);
   const names = {
-    projects: "Projects",
+    projects: "Worktrees",
     diff_files: "Changed Files",
     worktree_files: "Worktree Files",
     terminal: "Terminal",
@@ -8178,18 +8179,83 @@ function setupDebugConsole() {
   });
 }
 
+function formatLspStageLabel(progress) {
+  switch (progress.stage) {
+    case "preparing": return "Preparing…";
+    case "downloading": return progress.percent != null ? `Downloading ${progress.percent}%` : "Downloading…";
+    case "extracting": return "Extracting…";
+    case "installing": return "Installing…";
+    case "verifying": return "Verifying…";
+    case "completed": return "Installed";
+    case "failed": return "Failed";
+    default: return "Installing…";
+  }
+}
+
+function formatLspProgressSummary(progress) {
+  return progress.detail ? `${progress.message} · ${progress.detail}` : progress.message;
+}
+
+function updateLspHeaderButton() {
+  const btn = $("open-lsp");
+  if (!btn) return;
+  const active = state.lspInstallProgress.values().next().value ?? null;
+  if (active) {
+    btn.classList.add("is-busy");
+    btn.textContent = active.percent != null ? `LSP ${active.percent}%` : "LSP …";
+    btn.title = `${active.server_id}: ${formatLspProgressSummary(active)}`;
+  } else {
+    btn.classList.remove("is-busy");
+    btn.textContent = "LSP";
+    btn.title = "Manage and install Language Servers (LSP)";
+  }
+}
+
+function handleLspInstallProgress(progress) {
+  if (!progress?.server_id) return;
+  if (progress.stage === "completed" || progress.stage === "failed") {
+    state.lspInstallProgress.delete(progress.server_id);
+  } else {
+    state.lspInstallProgress.set(progress.server_id, progress);
+  }
+  updateLspHeaderButton();
+  const dialog = $("lsp-dialog");
+  if (!dialog?.open) return;
+  const feedback = $("lsp-dialog-status");
+  if (progress.stage === "failed") {
+    status(`Install failed: ${progress.detail ?? progress.message}`, true, feedback);
+  } else {
+    status(formatLspProgressSummary(progress), false, feedback);
+  }
+  renderLspServerList();
+}
+
 async function openLspDialog() {
   const dialog = $("lsp-dialog");
   if (!dialog.open) dialog.showModal();
   await refreshLspServers();
 }
 
-async function refreshLspServers() {
+async function refreshLspServers({ preserveStatus = false } = {}) {
   const feedback = $("lsp-dialog-status");
-  status("Checking installed language servers…", false, feedback);
+  if (!preserveStatus) status("Checking installed language servers…", false, feedback);
   try {
     state.lspServers = await invoke("list_lsp_servers");
-    status("", false, feedback);
+    const activeIds = new Set();
+    for (const server of state.lspServers) {
+      if (server.install_progress) {
+        activeIds.add(server.id);
+        state.lspInstallProgress.set(server.id, server.install_progress);
+      }
+    }
+    for (const id of [...state.lspInstallProgress.keys()]) {
+      if (!activeIds.has(id) && !state.lspBusy) state.lspInstallProgress.delete(id);
+    }
+    updateLspHeaderButton();
+    if (!preserveStatus) {
+      const active = state.lspInstallProgress.values().next().value ?? null;
+      status(active ? formatLspProgressSummary(active) : "", false, feedback);
+    }
     renderLspServerList();
   } catch (error) {
     status(errorMessage(error), true, feedback);
@@ -8200,8 +8266,10 @@ function renderLspServerList() {
   const list = $("lsp-server-list");
   const feedback = $("lsp-dialog-status");
   const frag = document.createDocumentFragment();
+  const anyBusy = state.lspBusy || state.lspInstallProgress.size > 0;
   for (const server of state.lspServers) {
-    const row = element("div", null, "lsp-server-row");
+    const progress = state.lspInstallProgress.get(server.id) ?? server.install_progress ?? null;
+    const row = element("div", null, progress ? "lsp-server-row is-installing" : "lsp-server-row");
     const info = element("div", null, "lsp-server-info");
     const title = element("div", null, "lsp-server-title");
     title.append(element("span", server.name));
@@ -8211,6 +8279,10 @@ function renderLspServerList() {
         : server.source === "custom" ? "Configured (custom)" : "Installed (PATH)"
       : "Not installed";
     title.append(element("span", badgeText, `lsp-badge ${server.installed ? "installed" : "missing"}`));
+
+    if (progress) {
+      title.append(element("span", formatLspStageLabel(progress), "lsp-badge installing"));
+    }
 
     const runningHere = state.worktree && server.running_worktrees.includes(state.worktree.id);
     if (runningHere) title.append(element("span", "Running", "lsp-badge running"));
@@ -8222,42 +8294,71 @@ function renderLspServerList() {
     );
     info.append(title, meta);
 
+    if (progress) {
+      const box = element("div", null, "lsp-progress");
+      const track = element("div", null, "lsp-progress-track");
+      track.setAttribute("role", "progressbar");
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      const bar = element("div", null, progress.percent != null ? "lsp-progress-bar" : "lsp-progress-bar indeterminate");
+      if (progress.percent != null) {
+        track.setAttribute("aria-valuenow", String(progress.percent));
+        bar.style.width = `${progress.percent}%`;
+      }
+      track.append(bar);
+      box.append(track, element("div", formatLspProgressSummary(progress), "lsp-progress-text"));
+      info.append(box);
+    }
+
     const actions = element("div", null, "lsp-server-actions");
     if (server.can_install) {
-      const label = server.source === "managed" ? "Update" : "Download & Install";
+      const label = progress ? "Installing…" : (server.source === "managed" ? "Update" : "Download & Install");
       const installBtn = button(label, async () => {
-        if (state.lspBusy) return;
+        if (state.lspBusy || state.lspInstallProgress.size > 0) return;
         state.lspBusy = true;
+        const initialProgress = {
+          server_id: server.id,
+          stage: "preparing",
+          percent: null,
+          message: `Preparing ${server.id}…`,
+          detail: null,
+        };
+        state.lspInstallProgress.set(server.id, initialProgress);
+        updateLspHeaderButton();
         renderLspServerList();
-        status(`Downloading & installing ${server.id}… (this may take a moment)`, false, feedback);
+        status(formatLspProgressSummary(initialProgress), false, feedback);
         try {
           await invoke("install_lsp_server", { serverId: server.id });
+          state.lspInstallProgress.delete(server.id);
+          updateLspHeaderButton();
           status(`Installed ${server.id}.`, false, feedback);
-          await refreshLspServers();
+          await refreshLspServers({ preserveStatus: true });
           if (state.selection?.kind === "file" && state.selection.args.worktreeId && state.document) {
             const activeText = state.editorElements?.textarea?.value ?? state.document.content;
             void syncLspDocument(state.selection.args.worktreeId, state.selection.path, activeText, false);
           }
         } catch (error) {
+          state.lspInstallProgress.delete(server.id);
+          updateLspHeaderButton();
           status(`Install failed: ${errorMessage(error)}`, true, feedback);
         } finally {
           state.lspBusy = false;
           renderLspServerList();
         }
       });
-      installBtn.disabled = state.lspBusy;
+      installBtn.disabled = anyBusy;
       actions.append(installBtn);
     }
     if (server.can_uninstall) {
       const removeBtn = button("Uninstall", async () => {
-        if (state.lspBusy) return;
+        if (state.lspBusy || state.lspInstallProgress.size > 0) return;
         state.lspBusy = true;
         renderLspServerList();
         status(`Removing ${server.id}…`, false, feedback);
         try {
           await invoke("uninstall_lsp_server", { serverId: server.id });
           status(`Removed managed ${server.id}.`, false, feedback);
-          await refreshLspServers();
+          await refreshLspServers({ preserveStatus: true });
         } catch (error) {
           status(errorMessage(error), true, feedback);
         } finally {
@@ -8265,7 +8366,7 @@ function renderLspServerList() {
           renderLspServerList();
         }
       });
-      removeBtn.disabled = state.lspBusy;
+      removeBtn.disabled = anyBusy;
       actions.append(removeBtn);
     }
     if (runningHere) {
@@ -8276,28 +8377,27 @@ function renderLspServerList() {
             serverId: server.id,
           });
           status(`Restarted ${server.id}.`, false, feedback);
-          await refreshLspServers();
+          await refreshLspServers({ preserveStatus: true });
         } catch (error) {
           status(errorMessage(error), true, feedback);
         }
       });
-      restartBtn.disabled = state.lspBusy;
+      restartBtn.disabled = anyBusy;
       actions.append(restartBtn);
     }
 
     row.append(info, actions);
     frag.append(row);
   }
+  const scrollTop = list.scrollTop;
   list.replaceChildren(frag);
+  list.scrollTop = scrollTop;
 }
 
 function setupLspDialog() {
   $("open-lsp").addEventListener("click", () => void openLspDialog());
   $("refresh-lsp").addEventListener("click", () => void refreshLspServers());
   $("close-lsp").addEventListener("click", () => $("lsp-dialog").close());
-  $("lsp-dialog").addEventListener("cancel", event => {
-    if (state.lspBusy) event.preventDefault();
-  });
 }
 
 function setup() {
@@ -8499,7 +8599,16 @@ function setup() {
     if (state.debugLogs.length > 500) state.debugLogs.shift();
     renderDebugConsole();
   }).catch(error => status(errorMessage(error), true));
-  void Promise.all([settingsReady, workspaceListener, diagnosticsListener, debugLogListener])
+  const installProgressListener = webview.listen("nod:lsp-install-progress", ({ payload }) => {
+    handleLspInstallProgress(payload);
+  }).catch(error => status(errorMessage(error), true));
+  void Promise.all([
+    settingsReady,
+    workspaceListener,
+    diagnosticsListener,
+    debugLogListener,
+    installProgressListener,
+  ])
     .then(() => {
       void loadDebugLogs();
       return refreshRepository(true, null, { allPullRequests: true });

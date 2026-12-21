@@ -3,14 +3,20 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use nod_core::features::lsp::model::{
-    BuiltinLspSpec, LspInstallKind, LspInstallSource, LspServerStatus,
+    BuiltinLspSpec, LspInstallKind, LspInstallProgress, LspInstallSource, LspInstallStage,
+    LspServerStatus,
 };
 use nod_core::features::lsp::service::{
-    builtin_lsp_servers, find_builtin_server, rust_analyzer_release_asset, GOPLS_ID, PYRIGHT_ID,
+    builtin_lsp_servers, find_builtin_server, is_curl_progress_noise, parse_curl_progress_chunk,
+    rust_analyzer_release_asset, sanitize_install_progress_line, GOPLS_ID, PYRIGHT_ID,
     RUST_ANALYZER_ID, TYPESCRIPT_LSP_ID,
 };
 use nod_core::features::settings::model::CustomLspServerConfig;
@@ -20,6 +26,9 @@ use super::app_dirs;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STREAM_CHUNK_BYTES: usize = 2048;
+const MAX_LINE_BUFFER_BYTES: usize = 8192;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 pub fn default_lsp_dir() -> Result<PathBuf, AppError> {
     app_dirs::data_dir().map(|dir| dir.join(app_dirs::LSP_DIR))
@@ -82,6 +91,7 @@ pub fn list_server_statuses(
             install_hint: spec.install_hint,
             can_install: custom.is_none(),
             can_uninstall: managed_exists,
+            install_progress: None,
         });
     }
 
@@ -106,6 +116,7 @@ pub fn list_server_statuses(
             install_hint: "Configured in settings.jsonc (lsp.servers)".into(),
             can_install: false,
             can_uninstall: false,
+            install_progress: None,
         });
     }
 
@@ -114,6 +125,15 @@ pub fn list_server_statuses(
 
 /// Downloads and installs a built-in LSP server into `<lsp_dir>/<server_id>/`.
 pub fn install_builtin_server(server_id: &str, lsp_dir: &Path) -> Result<PathBuf, AppError> {
+    install_builtin_server_with_progress(server_id, lsp_dir, &mut |_| {})
+}
+
+/// Downloads and installs a built-in LSP server while streaming progress updates.
+pub fn install_builtin_server_with_progress(
+    server_id: &str,
+    lsp_dir: &Path,
+    on_progress: &mut dyn FnMut(LspInstallProgress),
+) -> Result<PathBuf, AppError> {
     let spec = find_builtin_server(server_id).ok_or_else(|| {
         AppError::InvalidInput(format!("unknown built-in LSP server: {server_id}"))
     })?;
@@ -121,9 +141,9 @@ pub fn install_builtin_server(server_id: &str, lsp_dir: &Path) -> Result<PathBuf
         .map_err(|e| AppError::Lsp(format!("could not create LSP directory: {}", e.kind())))?;
 
     match spec.install_kind {
-        LspInstallKind::GithubRelease => install_rust_analyzer(&spec, lsp_dir),
-        LspInstallKind::NpmPackage => install_npm_server(&spec, lsp_dir),
-        LspInstallKind::GoInstall => install_gopls(&spec, lsp_dir),
+        LspInstallKind::GithubRelease => install_rust_analyzer(&spec, lsp_dir, on_progress),
+        LspInstallKind::NpmPackage => install_npm_server(&spec, lsp_dir, on_progress),
+        LspInstallKind::GoInstall => install_gopls(&spec, lsp_dir, on_progress),
     }
 }
 
@@ -205,7 +225,36 @@ pub fn find_on_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-fn install_rust_analyzer(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBuf, AppError> {
+fn emit_progress(
+    on_progress: &mut dyn FnMut(LspInstallProgress),
+    server_id: &str,
+    stage: LspInstallStage,
+    percent: Option<u8>,
+    message: impl Into<String>,
+    detail: Option<String>,
+) {
+    on_progress(LspInstallProgress {
+        server_id: server_id.to_owned(),
+        stage,
+        percent,
+        message: message.into(),
+        detail,
+    });
+}
+
+fn install_rust_analyzer(
+    spec: &BuiltinLspSpec,
+    lsp_dir: &Path,
+    on_progress: &mut dyn FnMut(LspInstallProgress),
+) -> Result<PathBuf, AppError> {
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Preparing,
+        None,
+        "Preparing rust-analyzer download…",
+        None,
+    );
     let (url, archive_kind) = rust_analyzer_release_asset(env::consts::OS, env::consts::ARCH)?;
     let curl = find_on_path("curl")
         .ok_or_else(|| AppError::Lsp("curl is required to download rust-analyzer".into()))?;
@@ -213,26 +262,73 @@ fn install_rust_analyzer(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBu
         .map_err(|e| AppError::Lsp(format!("could not create temp directory: {}", e.kind())))?;
     let archive_path = temp.path().join(format!("rust-analyzer.{archive_kind}"));
 
-    run_install_command(
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Downloading,
+        None,
+        "Downloading rust-analyzer…",
+        None,
+    );
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let mut last_percent: Option<u8> = None;
+    let archive_str = archive_path.to_string_lossy().into_owned();
+    run_install_command_streaming(
         &curl,
         &[
             "--fail",
             "--location",
-            "--silent",
             "--show-error",
             "--connect-timeout",
             "15",
             "--max-time",
             "180",
             "--output",
-            &archive_path.to_string_lossy(),
+            &archive_str,
             url,
         ],
         None,
         &[],
         "curl download rust-analyzer",
+        |line| !is_curl_progress_noise(line),
+        &mut |is_stderr, line| {
+            if !is_stderr {
+                return;
+            }
+            let Some(parsed) = parse_curl_progress_chunk(line) else {
+                return;
+            };
+            let percent_changed = parsed.percent.is_some() && parsed.percent != last_percent;
+            if !percent_changed && last_emit.elapsed() < PROGRESS_EMIT_INTERVAL {
+                return;
+            }
+            last_emit = Instant::now();
+            if parsed.percent.is_some() {
+                last_percent = parsed.percent;
+            }
+            let message = match parsed.percent {
+                Some(pct) => format!("Downloading rust-analyzer… {pct}%"),
+                None => "Downloading rust-analyzer…".to_owned(),
+            };
+            emit_progress(
+                on_progress,
+                &spec.id,
+                LspInstallStage::Downloading,
+                parsed.percent,
+                message,
+                parsed.detail,
+            );
+        },
     )?;
 
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Extracting,
+        None,
+        "Extracting rust-analyzer archive…",
+        None,
+    );
     let target_dir = lsp_dir.join(RUST_ANALYZER_ID);
     fs::create_dir_all(&target_dir)
         .map_err(|e| AppError::Lsp(format!("could not create target dir: {}", e.kind())))?;
@@ -244,17 +340,15 @@ fn install_rust_analyzer(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBu
         let extract_dir = temp.path().join("extracted");
         fs::create_dir_all(&extract_dir)
             .map_err(|e| AppError::Lsp(format!("could not create extract dir: {}", e.kind())))?;
-        run_install_command(
+        let extract_str = extract_dir.to_string_lossy().into_owned();
+        run_install_command_streaming(
             &tar,
-            &[
-                "-xf",
-                &archive_path.to_string_lossy(),
-                "-C",
-                &extract_dir.to_string_lossy(),
-            ],
+            &["-xf", &archive_str, "-C", &extract_str],
             None,
             &[],
             "extract rust-analyzer archive",
+            |line| !line.trim().is_empty(),
+            &mut |_, _| {},
         )?;
         let extracted = extract_dir.join("rust-analyzer.exe");
         if !extracted.is_file() {
@@ -268,7 +362,7 @@ fn install_rust_analyzer(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBu
         let gzip = find_on_path("gzip")
             .ok_or_else(|| AppError::Lsp("gzip is required to extract rust-analyzer.gz".into()))?;
         let mut cmd = hidden_command(&gzip);
-        cmd.args(["-dc", &archive_path.to_string_lossy()])
+        cmd.args(["-dc", &archive_str])
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
         let output = cmd
@@ -285,6 +379,14 @@ fn install_rust_analyzer(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBu
         set_executable(&target_bin)?;
     }
 
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Verifying,
+        None,
+        "Verifying rust-analyzer binary…",
+        None,
+    );
     if !target_bin.is_file() {
         return Err(AppError::Lsp(
             "rust-analyzer binary was not found after installation".into(),
@@ -293,7 +395,19 @@ fn install_rust_analyzer(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBu
     Ok(target_bin)
 }
 
-fn install_npm_server(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBuf, AppError> {
+fn install_npm_server(
+    spec: &BuiltinLspSpec,
+    lsp_dir: &Path,
+    on_progress: &mut dyn FnMut(LspInstallProgress),
+) -> Result<PathBuf, AppError> {
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Preparing,
+        None,
+        format!("Preparing npm install for {}…", spec.id),
+        None,
+    );
     let npm = find_on_path("npm").ok_or_else(|| {
         AppError::Lsp(format!(
             "npm was not found on PATH (required to install {})",
@@ -310,7 +424,7 @@ fn install_npm_server(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBuf, 
         &prefix,
         "--no-audit",
         "--no-fund",
-        "--silent",
+        "--loglevel=http",
     ];
     match spec.id.as_str() {
         TYPESCRIPT_LSP_ID => {
@@ -327,7 +441,49 @@ fn install_npm_server(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBuf, 
             )))
         }
     }
-    run_install_command(&npm, &args, None, &[], &format!("npm install {}", spec.id))?;
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Installing,
+        None,
+        format!("Installing {} via npm…", spec.id),
+        None,
+    );
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let label = format!("npm install {}", spec.id);
+    run_install_command_streaming(
+        &npm,
+        &args,
+        None,
+        &[],
+        &label,
+        |line| !line.trim().is_empty(),
+        &mut |_, line| {
+            if last_emit.elapsed() < PROGRESS_EMIT_INTERVAL {
+                return;
+            }
+            let Some(detail) = sanitize_install_progress_line(line) else {
+                return;
+            };
+            last_emit = Instant::now();
+            emit_progress(
+                on_progress,
+                &spec.id,
+                LspInstallStage::Installing,
+                None,
+                format!("Installing {} via npm…", spec.id),
+                Some(detail),
+            );
+        },
+    )?;
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Verifying,
+        None,
+        format!("Verifying {} executable…", spec.id),
+        None,
+    );
     let bin = managed_binary_path(spec, lsp_dir);
     if !bin.is_file() {
         return Err(AppError::Lsp(format!(
@@ -338,20 +494,67 @@ fn install_npm_server(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBuf, 
     Ok(bin)
 }
 
-fn install_gopls(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBuf, AppError> {
+fn install_gopls(
+    spec: &BuiltinLspSpec,
+    lsp_dir: &Path,
+    on_progress: &mut dyn FnMut(LspInstallProgress),
+) -> Result<PathBuf, AppError> {
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Preparing,
+        None,
+        "Preparing go install gopls…",
+        None,
+    );
     let go = find_on_path("go")
         .ok_or_else(|| AppError::Lsp("go toolchain was not found on PATH".into()))?;
     let target_dir = lsp_dir.join(GOPLS_ID);
     fs::create_dir_all(&target_dir)
         .map_err(|e| AppError::Lsp(format!("could not create target dir: {}", e.kind())))?;
     let gobin = target_dir.to_string_lossy().into_owned();
-    run_install_command(
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Installing,
+        None,
+        "Downloading & building gopls…",
+        None,
+    );
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    run_install_command_streaming(
         &go,
-        &["install", "golang.org/x/tools/gopls@latest"],
+        &["install", "-v", "golang.org/x/tools/gopls@latest"],
         None,
         &[("GOBIN", &gobin)],
         "go install gopls",
+        |line| !line.trim().is_empty(),
+        &mut |_, line| {
+            if last_emit.elapsed() < PROGRESS_EMIT_INTERVAL {
+                return;
+            }
+            let Some(detail) = sanitize_install_progress_line(line) else {
+                return;
+            };
+            last_emit = Instant::now();
+            emit_progress(
+                on_progress,
+                &spec.id,
+                LspInstallStage::Installing,
+                None,
+                "Downloading & building gopls…",
+                Some(detail),
+            );
+        },
     )?;
+    emit_progress(
+        on_progress,
+        &spec.id,
+        LspInstallStage::Verifying,
+        None,
+        "Verifying gopls executable…",
+        None,
+    );
     let bin = managed_binary_path(spec, lsp_dir);
     if !bin.is_file() {
         return Err(AppError::Lsp(
@@ -361,12 +564,50 @@ fn install_gopls(spec: &BuiltinLspSpec, lsp_dir: &Path) -> Result<PathBuf, AppEr
     Ok(bin)
 }
 
-fn run_install_command(
+fn spawn_line_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    is_stderr: bool,
+    tx: mpsc::Sender<(bool, String)>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        let mut pending = Vec::new();
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &byte in &buf[..n] {
+                        if byte == b'\n' || byte == b'\r' {
+                            if !pending.is_empty() {
+                                let line = String::from_utf8_lossy(&pending).into_owned();
+                                pending.clear();
+                                if tx.send((is_stderr, line)).is_err() {
+                                    return;
+                                }
+                            }
+                        } else if pending.len() < MAX_LINE_BUFFER_BYTES {
+                            pending.push(byte);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending).into_owned();
+            let _ = tx.send((is_stderr, line));
+        }
+    })
+}
+
+fn run_install_command_streaming(
     program: &Path,
     args: &[&str],
     cwd: Option<&Path>,
     envs: &[(&str, &str)],
     label: &str,
+    is_error_line: fn(&str) -> bool,
+    on_line: &mut dyn FnMut(bool, &str),
 ) -> Result<(), AppError> {
     let mut cmd = hidden_command(program);
     cmd.args(args)
@@ -379,17 +620,44 @@ fn run_install_command(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| AppError::Lsp(format!("{label} failed to start: {}", e.kind())))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("unknown error")
-            .trim();
+
+    let (tx, rx) = mpsc::channel();
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|out| spawn_line_reader(out, false, tx.clone()));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|err| spawn_line_reader(err, true, tx.clone()));
+    drop(tx);
+
+    let mut last_error: Option<String> = None;
+    for (is_stderr, line) in rx {
+        if is_stderr && is_error_line(&line) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                last_error = Some(trimmed.to_owned());
+            }
+        }
+        on_line(is_stderr, &line);
+    }
+
+    if let Some(handle) = stdout_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_handle {
+        let _ = handle.join();
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| AppError::Lsp(format!("{label} did not finish: {}", e.kind())))?;
+    if !status.success() {
+        let detail = last_error.as_deref().unwrap_or("unknown error");
         return Err(AppError::Lsp(format!("{label} failed: {detail}")));
     }
     Ok(())
@@ -457,5 +725,29 @@ mod tests {
             uninstall_builtin_server("unknown-lsp", dir.path()),
             Err(AppError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn line_reader_splits_carriage_returns_and_newlines() {
+        let input = std::io::Cursor::new(
+            b" 10 30.0M   10 3.0M    0     0  5.0M      0  0:00:06  0:00:01  0:00:05 5.0M\r 50 30.0M   50 15.0M    0     0  6.0M      0  0:00:05  0:00:02  0:00:03 6.0M\ncurl: (22) error"
+                .to_vec(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_line_reader(input, true, tx);
+        let lines: Vec<(bool, String)> = rx.into_iter().collect();
+        handle.join().unwrap();
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|(is_stderr, _)| *is_stderr));
+        assert_eq!(
+            parse_curl_progress_chunk(&lines[0].1).unwrap().percent,
+            Some(10)
+        );
+        assert_eq!(
+            parse_curl_progress_chunk(&lines[1].1).unwrap().percent,
+            Some(50)
+        );
+        assert!(!is_curl_progress_noise(&lines[2].1));
     }
 }

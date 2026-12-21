@@ -13,6 +13,9 @@ pub const RUST_ANALYZER_ID: &str = "rust-analyzer";
 pub const TYPESCRIPT_LSP_ID: &str = "typescript-language-server";
 pub const GOPLS_ID: &str = "gopls";
 pub const PYRIGHT_ID: &str = "pyright";
+const MAX_INSTALL_DETAIL_CHARS: usize = 160;
+const CURL_MIN_METER_COLUMNS: usize = 9;
+const MAX_PROGRESS_PERCENT: u8 = 100;
 
 pub trait LspManager: Send + Sync {
     /// Server configuration used for `language_id`, if any.
@@ -107,6 +110,128 @@ pub fn builtin_server_id_for_language(language_id: &str) -> Option<&'static str>
         "python" => Some(PYRIGHT_ID),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCurlProgress {
+    pub percent: Option<u8>,
+    pub detail: Option<String>,
+}
+
+/// Parses a `curl` stderr progress meter or `--progress-bar` chunk.
+pub fn parse_curl_progress_chunk(chunk: &str) -> Option<ParsedCurlProgress> {
+    let trimmed = chunk.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(progress) = parse_curl_table_row(trimmed) {
+        return Some(progress);
+    }
+    parse_curl_progress_bar(trimmed)
+}
+
+/// Returns true if a `curl` stderr line is progress meter chrome rather than an error message.
+pub fn is_curl_progress_noise(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("% Total")
+        || trimmed.starts_with("Dload ")
+        || trimmed.starts_with("Dload\t")
+        || parse_curl_progress_chunk(trimmed).is_some()
+}
+
+/// Cleans a tool stdout/stderr line for concise progress display.
+pub fn sanitize_install_progress_line(line: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for seq in chars.by_ref() {
+                    if ('@'..='~').contains(&seq) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !ch.is_control() || ch == '\t' {
+            cleaned.push(ch);
+        }
+    }
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    Some(compact.chars().take(MAX_INSTALL_DETAIL_CHARS).collect())
+}
+
+fn parse_curl_table_row(trimmed: &str) -> Option<ParsedCurlProgress> {
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() < CURL_MIN_METER_COLUMNS {
+        return None;
+    }
+    let total_pct = parse_curl_pct(parts[0])?;
+    let total_size = parts[1];
+    let recv_pct = parse_curl_pct(parts[2])?;
+    let recv_size = parts[3];
+    parse_curl_pct(parts[4])?;
+
+    let speed = parts
+        .last()
+        .copied()
+        .filter(|s| *s != "0" && !s.contains(':'));
+    let known_total = total_size != "0";
+    let percent = if known_total {
+        total_pct.or(recv_pct).map(|p| p.min(MAX_PROGRESS_PERCENT))
+    } else {
+        None
+    };
+    let detail = if known_total {
+        match speed {
+            Some(spd) => Some(format!("{recv_size} / {total_size} ({spd}/s)")),
+            None => Some(format!("{recv_size} / {total_size}")),
+        }
+    } else if recv_size != "0" {
+        match speed {
+            Some(spd) => Some(format!("{recv_size} ({spd}/s)")),
+            None => Some(recv_size.to_owned()),
+        }
+    } else {
+        None
+    };
+    Some(ParsedCurlProgress { percent, detail })
+}
+
+fn parse_curl_pct(token: &str) -> Option<Option<u8>> {
+    if token == "--" {
+        return Some(None);
+    }
+    let value = token.parse::<u8>().ok()?;
+    (value <= MAX_PROGRESS_PERCENT).then_some(Some(value))
+}
+
+fn parse_curl_progress_bar(trimmed: &str) -> Option<ParsedCurlProgress> {
+    let without_pct = trimmed.strip_suffix('%')?;
+    let (prefix, number) = without_pct
+        .rsplit_once(char::is_whitespace)
+        .unwrap_or(("", without_pct));
+    if !prefix
+        .chars()
+        .all(|ch| matches!(ch, '#' | 'O' | '-' | '=' | ' '))
+    {
+        return None;
+    }
+    let parsed: f32 = number.parse().ok()?;
+    if !(0.0..=100.0).contains(&parsed) {
+        return None;
+    }
+    let percent = (parsed.round() as u8).min(MAX_PROGRESS_PERCENT);
+    Some(ParsedCurlProgress {
+        percent: Some(percent),
+        detail: None,
+    })
 }
 
 /// Official GitHub Release asset URL and archive kind for `rust-analyzer`.
@@ -577,5 +702,54 @@ mod tests {
         );
         assert_eq!(lsp_language_id_for_path("cmd/main.go"), Some("go"));
         assert_eq!(lsp_language_id_for_path("script.py"), Some("python"));
+    }
+
+    #[test]
+    fn parses_curl_progress_meter_and_ignores_redirect_zero_total() {
+        let mid = " 42 32.5M   42 13.6M    0     0  12.3M      0  0:00:02  0:00:01  0:00:01 12.4M";
+        assert_eq!(
+            parse_curl_progress_chunk(mid),
+            Some(ParsedCurlProgress {
+                percent: Some(42),
+                detail: Some("13.6M / 32.5M (12.4M/s)".into()),
+            })
+        );
+
+        let redirect_zero =
+            "100      0  100      0    0      0      0      0                              0";
+        assert_eq!(
+            parse_curl_progress_chunk(redirect_zero),
+            Some(ParsedCurlProgress {
+                percent: None,
+                detail: None,
+            })
+        );
+
+        let chunked =
+            "  0      0    0  5120k    0      0  2048k      0 --:--:--  0:00:02 --:--:-- 2560k";
+        assert_eq!(
+            parse_curl_progress_chunk(chunked),
+            Some(ParsedCurlProgress {
+                percent: None,
+                detail: Some("5120k (2560k/s)".into()),
+            })
+        );
+
+        assert_eq!(
+            parse_curl_progress_chunk("############ 63.6%"),
+            Some(ParsedCurlProgress {
+                percent: Some(64),
+                detail: None,
+            })
+        );
+        assert!(is_curl_progress_noise("  % Total    % Received % Xferd"));
+        assert!(is_curl_progress_noise("Dload  Upload  Total"));
+        assert!(!is_curl_progress_noise(
+            "curl: (22) The requested URL returned error: 404"
+        ));
+        assert_eq!(
+            sanitize_install_progress_line("  go: downloading   golang.org/x/tools\x1b[0m \n"),
+            Some("go: downloading golang.org/x/tools".into())
+        );
     }
 }

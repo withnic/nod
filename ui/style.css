@@ -1541,6 +1541,10 @@ dialog::backdrop { background: #05080bb8; }
 .pm-terminal-summary-main svg { width: 14px; height: 14px; flex: none; color: var(--muted); }
 .pm-terminal-tabs { padding-left: 14px; }
 
+#open-lsp.is-busy {
+  color: var(--accent);
+  border-color: var(--accent);
+}
 #lsp-dialog { width: min(640px, calc(100% - 36px)); }
 #lsp-dialog-status { margin: 6px 0; min-height: 1.2em; color: var(--muted); font-size: 12px; }
 #lsp-dialog-status.error { color: #ffaca9; }
@@ -1555,6 +1559,7 @@ dialog::backdrop { background: #05080bb8; }
   border-radius: 6px;
   background: var(--raised);
 }
+.lsp-server-row.is-installing { border-color: var(--accent); }
 .lsp-server-info { display: grid; gap: 3px; min-width: 0; }
 .lsp-server-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 600; }
 .lsp-server-meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
@@ -1567,6 +1572,37 @@ dialog::backdrop { background: #05080bb8; }
 .lsp-badge.installed { color: var(--complete); border-color: #447667; background: #1e332a; }
 .lsp-badge.missing { color: var(--muted); }
 .lsp-badge.running { color: var(--accent); border-color: #447667; }
+.lsp-badge.installing { color: var(--accent); border-color: var(--accent); background: rgba(96, 165, 250, 0.12); }
+.lsp-progress { display: grid; gap: 4px; margin-top: 4px; }
+.lsp-progress-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.lsp-progress-bar {
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
+.lsp-progress-bar.indeterminate {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 35%;
+  animation: lsp-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes lsp-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(380%); }
+}
+.lsp-progress-text {
+  color: var(--muted);
+  font-size: 11px;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
 .lsp-server-actions { display: flex; flex-wrap: wrap; gap: 5px; }
 .lsp-server-actions button { padding: 4px 8px; font-size: 12px; }
 .lsp-hint { margin: 10px 0 0; color: var(--muted); font-size: 12px; }

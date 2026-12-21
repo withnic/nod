@@ -10,8 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use nod_core::features::lsp::model::{
-    DebugLogEntry, DebugLogLevel, DiagnosticsPayload, LspDiagnostic, LspHoverResult, LspLocation,
-    LspServerStatus, MAX_DEBUG_LOGS,
+    DebugLogEntry, DebugLogLevel, DiagnosticsPayload, LspDiagnostic, LspHoverResult,
+    LspInstallProgress, LspInstallStage, LspLocation, LspServerStatus, MAX_DEBUG_LOGS,
 };
 use nod_core::features::lsp::service::{
     builtin_server_id_for_language, decode_jsonrpc_frame, encode_jsonrpc_message,
@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use super::clock::SystemClock;
 use super::lsp_installer::{
-    default_lsp_dir, hidden_command, install_builtin_server, list_server_statuses,
+    default_lsp_dir, hidden_command, install_builtin_server_with_progress, list_server_statuses,
     resolve_server_command, uninstall_builtin_server,
 };
 use super::path_guard::resolve_in_worktree;
@@ -41,6 +41,7 @@ const MAX_SOURCE_READ_BYTES: usize = 2 * 1024 * 1024;
 pub enum LspRuntimeEvent {
     Diagnostics(DiagnosticsPayload),
     DebugLog(DebugLogEntry),
+    InstallProgress(LspInstallProgress),
 }
 
 pub type LspEventSink = Arc<dyn Fn(LspRuntimeEvent) + Send + Sync>;
@@ -192,6 +193,7 @@ pub struct LspRuntime {
     diagnostics: DiagnosticsMap,
     documents: DocumentsMap,
     logs: Arc<Mutex<VecDeque<DebugLogEntry>>>,
+    install_progress: Mutex<HashMap<String, LspInstallProgress>>,
     sink: Mutex<Option<LspEventSink>>,
     clock: Arc<dyn Clock>,
 }
@@ -211,6 +213,7 @@ impl LspRuntime {
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
             documents: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(VecDeque::new())),
+            install_progress: Mutex::new(HashMap::new()),
             sink: Mutex::new(None),
             clock,
         }
@@ -253,6 +256,20 @@ impl LspRuntime {
         self.emit(LspRuntimeEvent::DebugLog(entry));
     }
 
+    fn report_install_progress(&self, progress: LspInstallProgress) {
+        if let Ok(mut map) = self.install_progress.lock() {
+            if matches!(
+                progress.stage,
+                LspInstallStage::Completed | LspInstallStage::Failed
+            ) {
+                map.remove(&progress.server_id);
+            } else {
+                map.insert(progress.server_id.clone(), progress.clone());
+            }
+        }
+        self.emit(LspRuntimeEvent::InstallProgress(progress));
+    }
+
     pub fn list_servers(
         &self,
         custom_servers: &BTreeMap<String, CustomLspServerConfig>,
@@ -266,7 +283,13 @@ impl LspRuntime {
                     .push(wt_id.clone());
             }
         }
-        list_server_statuses(&self.lsp_dir, custom_servers, &running_by_server)
+        let mut statuses = list_server_statuses(&self.lsp_dir, custom_servers, &running_by_server);
+        if let Ok(in_progress) = self.install_progress.lock() {
+            for status in &mut statuses {
+                status.install_progress = in_progress.get(&status.id).cloned();
+            }
+        }
+        statuses
     }
 
     pub fn install_server(
@@ -280,13 +303,32 @@ impl LspRuntime {
             format!("Installing {server_id}…"),
             None,
         );
-        match install_builtin_server(server_id, &self.lsp_dir) {
+        self.report_install_progress(LspInstallProgress {
+            server_id: server_id.to_owned(),
+            stage: LspInstallStage::Preparing,
+            percent: None,
+            message: format!("Preparing {server_id}…"),
+            detail: None,
+        });
+        let result =
+            install_builtin_server_with_progress(server_id, &self.lsp_dir, &mut |progress| {
+                self.report_install_progress(progress);
+            });
+        match result {
             Ok(path) => {
+                let path_str = path.to_string_lossy().into_owned();
+                self.report_install_progress(LspInstallProgress {
+                    server_id: server_id.to_owned(),
+                    stage: LspInstallStage::Completed,
+                    percent: Some(100),
+                    message: format!("Installed {server_id}."),
+                    detail: Some(path_str.clone()),
+                });
                 self.push_log(
                     DebugLogLevel::Info,
                     "lsp:installer",
                     format!("Installed {server_id}"),
-                    Some(path.to_string_lossy().into_owned()),
+                    Some(path_str),
                 );
                 self.list_servers(custom_servers)
                     .into_iter()
@@ -294,6 +336,14 @@ impl LspRuntime {
                     .ok_or_else(|| AppError::NotFound(format!("LSP server {server_id}")))
             }
             Err(err) => {
+                let err_msg = err.to_string();
+                self.report_install_progress(LspInstallProgress {
+                    server_id: server_id.to_owned(),
+                    stage: LspInstallStage::Failed,
+                    percent: None,
+                    message: format!("Failed to install {server_id}"),
+                    detail: Some(err_msg),
+                });
                 self.push_log(
                     DebugLogLevel::Error,
                     "lsp:installer",
@@ -1077,5 +1127,47 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(&("wt2".into(), "b.rs".into())));
+    }
+
+    #[test]
+    fn install_server_emits_progress_events_and_exposes_active_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = LspRuntime::with_dir(dir.path().to_path_buf(), Arc::new(FakeClock::new(100)));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        runtime.set_event_sink(Arc::new(move |event| {
+            if let LspRuntimeEvent::InstallProgress(progress) = event {
+                sink_events.lock().unwrap().push(progress);
+            }
+        }));
+
+        runtime.report_install_progress(LspInstallProgress {
+            server_id: "rust-analyzer".into(),
+            stage: LspInstallStage::Downloading,
+            percent: Some(42),
+            message: "Downloading rust-analyzer… 42%".into(),
+            detail: Some("13.6M / 32.5M".into()),
+        });
+        let listed = runtime.list_servers(&BTreeMap::new());
+        let ra = listed.iter().find(|s| s.id == "rust-analyzer").unwrap();
+        assert_eq!(
+            ra.install_progress.as_ref().and_then(|p| p.percent),
+            Some(42)
+        );
+
+        let err = runtime.install_server("unknown-lsp", &BTreeMap::new());
+        assert!(matches!(err, Err(AppError::InvalidInput(_))));
+        let recorded = events.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|p| p.server_id == "unknown-lsp" && p.stage == LspInstallStage::Preparing));
+        assert!(recorded
+            .iter()
+            .any(|p| p.server_id == "unknown-lsp" && p.stage == LspInstallStage::Failed));
+        assert!(!runtime
+            .install_progress
+            .lock()
+            .unwrap()
+            .contains_key("unknown-lsp"));
     }
 }

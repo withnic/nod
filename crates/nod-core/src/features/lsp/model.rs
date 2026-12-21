@@ -57,6 +57,29 @@ pub enum LspInstallSource {
     Missing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspInstallStage {
+    Preparing,
+    Downloading,
+    Extracting,
+    Installing,
+    Verifying,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspInstallProgress {
+    pub server_id: String,
+    pub stage: LspInstallStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspServerStatus {
     pub id: String,
@@ -70,6 +93,8 @@ pub struct LspServerStatus {
     pub install_hint: String,
     pub can_install: bool,
     pub can_uninstall: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_progress: Option<LspInstallProgress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
