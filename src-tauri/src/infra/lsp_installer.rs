@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STREAM_CHUNK_BYTES: usize = 2048;
 const MAX_LINE_BUFFER_BYTES: usize = 8192;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const SYSTEM_BINARY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub fn default_lsp_dir() -> Result<PathBuf, AppError> {
     app_dirs::data_dir().map(|dir| dir.join(app_dirs::LSP_DIR))
@@ -88,6 +91,7 @@ pub fn list_server_statuses(
             source,
             executable,
             running_worktrees: running,
+            worktree_errors: BTreeMap::new(),
             install_hint: spec.install_hint,
             can_install: custom.is_none(),
             can_uninstall: managed_exists,
@@ -113,6 +117,7 @@ pub fn list_server_statuses(
             },
             executable: resolved.map(|p| p.to_string_lossy().into_owned()),
             running_worktrees: running,
+            worktree_errors: BTreeMap::new(),
             install_hint: "Configured in settings.jsonc (lsp.servers)".into(),
             can_install: false,
             can_uninstall: false,
@@ -191,7 +196,7 @@ fn resolve_builtin_executable(
     if managed.is_file() {
         return Some((managed, LspInstallSource::Managed));
     }
-    let system = find_on_path(&spec.binary_name)?;
+    let system = find_usable_system_binary(spec)?;
     Some((system, LspInstallSource::System))
 }
 
@@ -205,6 +210,21 @@ fn resolve_custom_command(command: &str) -> Option<PathBuf> {
 
 pub fn find_on_path(binary: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
+    find_on_path_matching(binary, &path_var, &mut |_| true)
+}
+
+fn find_usable_system_binary(spec: &BuiltinLspSpec) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    find_on_path_matching(&spec.binary_name, &path_var, &mut |candidate| {
+        is_usable_system_binary(spec, candidate)
+    })
+}
+
+fn find_on_path_matching(
+    binary: &str,
+    path_var: &OsStr,
+    accept: &mut dyn FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
     let candidates: Vec<String> = if cfg!(windows) {
         if binary.ends_with(".exe") || binary.ends_with(".cmd") {
             vec![binary.to_owned()]
@@ -214,15 +234,53 @@ pub fn find_on_path(binary: &str) -> Option<PathBuf> {
     } else {
         vec![binary.to_owned()]
     };
-    for dir in env::split_paths(&path_var) {
+    for dir in env::split_paths(path_var) {
         for name in &candidates {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if candidate.is_file() && accept(&candidate) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn is_usable_system_binary(spec: &BuiltinLspSpec, candidate: &Path) -> bool {
+    if spec.id == RUST_ANALYZER_ID {
+        // rustup places a rust-analyzer proxy shim on PATH even when the component is absent.
+        return probe_command_succeeds(candidate, &["--version"], SYSTEM_BINARY_PROBE_TIMEOUT);
+    }
+    true
+}
+
+fn probe_command_succeeds(program: &Path, args: &[&str], timeout: Duration) -> bool {
+    let mut cmd = hidden_command(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(PROBE_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn emit_progress(
@@ -749,5 +807,58 @@ mod tests {
             Some(50)
         );
         assert!(!is_curl_progress_noise(&lines[2].1));
+    }
+
+    #[test]
+    fn path_matching_skips_rejected_shims_and_falls_back_to_usable_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("shim");
+        let real_dir = dir.path().join("real");
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "rust-analyzer.exe"
+        } else {
+            "rust-analyzer"
+        };
+        let shim = shim_dir.join(bin_name);
+        let real = real_dir.join(bin_name);
+        fs::write(&shim, b"shim").unwrap();
+        fs::write(&real, b"real").unwrap();
+
+        let joined = env::join_paths([&shim_dir, &real_dir]).unwrap();
+        let found = find_on_path_matching("rust-analyzer", &joined, &mut |p| p == real);
+        assert_eq!(found.as_deref(), Some(real.as_path()));
+
+        let none = find_on_path_matching("rust-analyzer", &joined, &mut |_| false);
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn medium_probe_command_distinguishes_success_and_failure() {
+        #[cfg(windows)]
+        let (prog, ok_args, fail_args) = (
+            Path::new("cmd.exe"),
+            ["/C", "exit", "0"].as_slice(),
+            ["/C", "exit", "1"].as_slice(),
+        );
+        #[cfg(not(windows))]
+        let (prog, ok_args, fail_args) = (
+            Path::new("/bin/sh"),
+            ["-c", "exit 0"].as_slice(),
+            ["-c", "exit 1"].as_slice(),
+        );
+
+        assert!(probe_command_succeeds(
+            prog,
+            ok_args,
+            SYSTEM_BINARY_PROBE_TIMEOUT
+        ));
+        assert!(!probe_command_succeeds(
+            prog,
+            fail_args,
+            SYSTEM_BINARY_PROBE_TIMEOUT
+        ));
     }
 }

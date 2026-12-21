@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use nod_core::features::lsp::model::{
     DebugLogEntry, DebugLogLevel, DiagnosticsPayload, LspDiagnostic, LspHoverResult,
-    LspInstallProgress, LspInstallStage, LspLocation, LspServerStatus, MAX_DEBUG_LOGS,
+    LspInstallProgress, LspInstallStage, LspLocation, LspServerStatus, LspServerStatusEvent,
+    LspSessionState, MAX_DEBUG_LOGS,
 };
 use nod_core::features::lsp::service::{
     builtin_server_id_for_language, decode_jsonrpc_frame, encode_jsonrpc_message,
@@ -42,6 +43,7 @@ pub enum LspRuntimeEvent {
     Diagnostics(DiagnosticsPayload),
     DebugLog(DebugLogEntry),
     InstallProgress(LspInstallProgress),
+    ServerStatus(LspServerStatusEvent),
 }
 
 pub type LspEventSink = Arc<dyn Fn(LspRuntimeEvent) + Send + Sync>;
@@ -190,6 +192,7 @@ impl LspSession {
 pub struct LspRuntime {
     lsp_dir: PathBuf,
     sessions: Mutex<HashMap<(String, String), Arc<LspSession>>>,
+    last_errors: Mutex<HashMap<(String, String), String>>,
     diagnostics: DiagnosticsMap,
     documents: DocumentsMap,
     logs: Arc<Mutex<VecDeque<DebugLogEntry>>>,
@@ -210,6 +213,7 @@ impl LspRuntime {
         Self {
             lsp_dir,
             sessions: Mutex::new(HashMap::new()),
+            last_errors: Mutex::new(HashMap::new()),
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
             documents: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(VecDeque::new())),
@@ -270,6 +274,31 @@ impl LspRuntime {
         self.emit(LspRuntimeEvent::InstallProgress(progress));
     }
 
+    fn report_server_status(
+        &self,
+        worktree_id: &str,
+        server_id: &str,
+        state: LspSessionState,
+        message: Option<String>,
+    ) {
+        if let Ok(mut errors) = self.last_errors.lock() {
+            let key = (worktree_id.to_owned(), server_id.to_owned());
+            if state == LspSessionState::Error {
+                if let Some(msg) = &message {
+                    errors.insert(key, msg.clone());
+                }
+            } else {
+                errors.remove(&key);
+            }
+        }
+        self.emit(LspRuntimeEvent::ServerStatus(LspServerStatusEvent {
+            worktree_id: worktree_id.to_owned(),
+            server_id: server_id.to_owned(),
+            state,
+            message,
+        }));
+    }
+
     pub fn list_servers(
         &self,
         custom_servers: &BTreeMap<String, CustomLspServerConfig>,
@@ -287,6 +316,15 @@ impl LspRuntime {
         if let Ok(in_progress) = self.install_progress.lock() {
             for status in &mut statuses {
                 status.install_progress = in_progress.get(&status.id).cloned();
+            }
+        }
+        if let Ok(errors) = self.last_errors.lock() {
+            for status in &mut statuses {
+                for ((wt_id, sid), msg) in errors.iter() {
+                    if sid == &status.id {
+                        status.worktree_errors.insert(wt_id.clone(), msg.clone());
+                    }
+                }
             }
         }
         statuses
@@ -375,6 +413,7 @@ impl LspRuntime {
             .and_then(|mut map| map.remove(&(worktree_id.to_owned(), server_id.to_owned())));
         if let Some(session) = removed {
             session.shutdown();
+            self.report_server_status(worktree_id, server_id, LspSessionState::Stopped, None);
             self.push_log(
                 DebugLogLevel::Info,
                 &format!("lsp:{server_id}"),
@@ -387,7 +426,7 @@ impl LspRuntime {
     }
 
     fn stop_server_everywhere(&self, server_id: &str) {
-        let matching: Vec<Arc<LspSession>> = self
+        let matching: Vec<(String, Arc<LspSession>)> = self
             .sessions
             .lock()
             .map(|mut map| {
@@ -396,11 +435,17 @@ impl LspRuntime {
                     .filter(|(_, sid)| sid == server_id)
                     .cloned()
                     .collect();
-                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+                keys.into_iter()
+                    .filter_map(|k| map.remove(&k).map(|s| (k.0, s)))
+                    .collect()
             })
             .unwrap_or_default();
-        for session in matching {
+        if let Ok(mut errors) = self.last_errors.lock() {
+            errors.retain(|(_, sid), _| sid != server_id);
+        }
+        for (wt_id, session) in matching {
             session.shutdown();
+            self.report_server_status(&wt_id, server_id, LspSessionState::Stopped, None);
         }
     }
 
@@ -593,7 +638,7 @@ impl LspRuntime {
             return;
         }
         let wanted: HashSet<&str> = worktree_ids.iter().map(String::as_str).collect();
-        let to_stop: Vec<Arc<LspSession>> = self
+        let to_stop: Vec<(String, String, Arc<LspSession>)> = self
             .sessions
             .lock()
             .map(|mut map| {
@@ -602,17 +647,23 @@ impl LspRuntime {
                     .filter(|(wt_id, _)| wanted.contains(wt_id.as_str()))
                     .cloned()
                     .collect();
-                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+                keys.into_iter()
+                    .filter_map(|k| map.remove(&k).map(|s| (k.0, k.1, s)))
+                    .collect()
             })
             .unwrap_or_default();
+        if let Ok(mut errors) = self.last_errors.lock() {
+            errors.retain(|(wt_id, _), _| !wanted.contains(wt_id.as_str()));
+        }
         if let Ok(mut diags) = self.diagnostics.lock() {
             diags.retain(|(wt_id, _), _| !wanted.contains(wt_id.as_str()));
         }
         if let Ok(mut docs) = self.documents.lock() {
             docs.retain(|(wt_id, _), _| !wanted.contains(wt_id.as_str()));
         }
-        for session in to_stop {
+        for (wt_id, server_id, session) in to_stop {
             session.shutdown();
+            self.report_server_status(&wt_id, &server_id, LspSessionState::Stopped, None);
         }
     }
 
@@ -634,6 +685,12 @@ impl LspRuntime {
                 session.shutdown();
             }
         }
+        self.report_server_status(
+            worktree_id,
+            server_id,
+            LspSessionState::Error,
+            Some(err.to_string()),
+        );
         self.push_log(
             DebugLogLevel::Error,
             &format!("lsp:{server_id}"),
@@ -683,6 +740,7 @@ impl LspRuntime {
         program: &Path,
         args: &[String],
     ) -> Result<Arc<LspSession>, AppError> {
+        self.report_server_status(worktree_id, server_id, LspSessionState::Starting, None);
         let mut cmd = hidden_command(program);
         cmd.args(args)
             .current_dir(worktree_path)
@@ -692,6 +750,12 @@ impl LspRuntime {
 
         let mut child = cmd.spawn().map_err(|e| {
             let msg = format!("failed to start {server_id}: {}", e.kind());
+            self.report_server_status(
+                worktree_id,
+                server_id,
+                LspSessionState::Error,
+                Some(msg.clone()),
+            );
             self.push_log(
                 DebugLogLevel::Error,
                 &format!("lsp:{server_id}"),
@@ -717,6 +781,7 @@ impl LspRuntime {
             .ok_or_else(|| AppError::Lsp("missing LSP stderr".into()))?;
 
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
+        let last_stderr: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let session = Arc::new(LspSession {
             worktree_path: worktree_path.to_owned(),
@@ -747,6 +812,7 @@ impl LspRuntime {
             Arc::clone(&self.clock),
             sink_snapshot,
             server_id.to_owned(),
+            Arc::clone(&last_stderr),
         );
 
         let root_uri = path_to_file_uri(worktree_path);
@@ -774,6 +840,17 @@ impl LspRuntime {
         );
         if let Err(err) = init_result {
             session.shutdown();
+            let stderr_hint = last_stderr.lock().ok().and_then(|g| g.clone());
+            let status_msg = match stderr_hint {
+                Some(hint) => format!("{err} — {hint}"),
+                None => err.to_string(),
+            };
+            self.report_server_status(
+                worktree_id,
+                server_id,
+                LspSessionState::Error,
+                Some(status_msg),
+            );
             self.push_log(
                 DebugLogLevel::Error,
                 &format!("lsp:{server_id}"),
@@ -783,6 +860,7 @@ impl LspRuntime {
             return Err(err);
         }
         session.send_notification("initialized", json!({}))?;
+        self.report_server_status(worktree_id, server_id, LspSessionState::Running, None);
         self.push_log(
             DebugLogLevel::Info,
             &format!("lsp:{server_id}"),
@@ -995,6 +1073,7 @@ fn spawn_stderr_reader(
     clock: Arc<dyn Clock>,
     sink: Option<LspEventSink>,
     server_id: String,
+    last_stderr: Arc<Mutex<Option<String>>>,
 ) {
     thread::spawn(move || {
         let reader = BufReader::new(stderr);
@@ -1002,6 +1081,9 @@ fn spawn_stderr_reader(
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if let Ok(mut guard) = last_stderr.lock() {
+                *guard = Some(trimmed.to_owned());
             }
             let lower = trimmed.to_ascii_lowercase();
             let level = if lower.contains("error") || lower.contains("panic") {
@@ -1169,5 +1251,41 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key("unknown-lsp"));
+    }
+
+    #[test]
+    fn server_status_events_track_and_clear_worktree_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = LspRuntime::with_dir(dir.path().to_path_buf(), Arc::new(FakeClock::new(100)));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        runtime.set_event_sink(Arc::new(move |event| {
+            if let LspRuntimeEvent::ServerStatus(status) = event {
+                sink_events.lock().unwrap().push(status);
+            }
+        }));
+
+        runtime.report_server_status(
+            "wt1",
+            "rust-analyzer",
+            LspSessionState::Error,
+            Some("Unknown binary".into()),
+        );
+        let listed = runtime.list_servers(&BTreeMap::new());
+        let ra = listed.iter().find(|s| s.id == "rust-analyzer").unwrap();
+        assert_eq!(
+            ra.worktree_errors.get("wt1").map(String::as_str),
+            Some("Unknown binary")
+        );
+
+        runtime.report_server_status("wt1", "rust-analyzer", LspSessionState::Running, None);
+        let listed = runtime.list_servers(&BTreeMap::new());
+        let ra = listed.iter().find(|s| s.id == "rust-analyzer").unwrap();
+        assert!(!ra.worktree_errors.contains_key("wt1"));
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].state, LspSessionState::Error);
+        assert_eq!(recorded[1].state, LspSessionState::Running);
     }
 }

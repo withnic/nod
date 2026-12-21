@@ -60,8 +60,10 @@ const state = {
   lspEnabled: true,
   editHistoryEnabled: true,
   lspServers: [],
+  lspServersLoaded: false,
   lspBusy: false,
   lspInstallProgress: new Map(),
+  lspWorktreeStatus: new Map(),
   diagnostics: new Map(),
   debugLogs: [],
   manualEdits: [],
@@ -7725,22 +7727,7 @@ function renderCodeEditor(container, selection, result) {
   };
 
   function updateDiagPill() {
-    const items = diagnosticsForFile(worktreeId, path);
-    const errors = items.filter(d => d.severity === "error").length;
-    const warnings = items.filter(d => d.severity === "warning").length;
-    diagSummaryBtn.className = "editor-lsp-pill";
-    if (!state.lspEnabled) {
-      diagSummaryBtn.textContent = "LSP off";
-    } else if (errors > 0) {
-      diagSummaryBtn.classList.add("errors");
-      diagSummaryBtn.textContent = `${errors} err · ${warnings} warn`;
-    } else if (warnings > 0) {
-      diagSummaryBtn.classList.add("warnings");
-      diagSummaryBtn.textContent = `0 err · ${warnings} warn`;
-    } else {
-      diagSummaryBtn.classList.add("active");
-      diagSummaryBtn.textContent = "0 problems";
-    }
+    applyEditorDiagPill(diagSummaryBtn, worktreeId, path);
   }
 
   function updateCursor() {
@@ -7814,6 +7801,34 @@ function renderCodeEditor(container, selection, result) {
   }
 }
 
+function applyEditorDiagPill(btn, worktreeId, path) {
+  const items = diagnosticsForFile(worktreeId, path);
+  const errors = items.filter(d => d.severity === "error").length;
+  const warnings = items.filter(d => d.severity === "warning").length;
+  const summary = summarizeWorktreeLspStatus(worktreeId);
+  btn.className = "editor-lsp-pill";
+  if (!state.lspEnabled) {
+    btn.textContent = "LSP off";
+  } else if (errors > 0) {
+    btn.classList.add("errors");
+    btn.textContent = `${errors} err · ${warnings} warn`;
+  } else if (warnings > 0) {
+    btn.classList.add("warnings");
+    btn.textContent = `0 err · ${warnings} warn`;
+  } else if (summary.errors.length > 0 && summary.running.length === 0) {
+    btn.classList.add("errors");
+    btn.textContent = "LSP error";
+  } else if (summary.starting.length > 0) {
+    btn.classList.add("warnings");
+    btn.textContent = "LSP starting…";
+  } else if (summary.running.length > 0) {
+    btn.classList.add("active");
+    btn.textContent = "0 problems";
+  } else {
+    btn.textContent = "LSP idle";
+  }
+}
+
 function refreshActiveEditorDiagnostics() {
   const ed = state.editorElements;
   if (!ed) return;
@@ -7825,22 +7840,7 @@ function refreshActiveEditorDiagnostics() {
     ed.highlight,
     ed.gutter,
   );
-  const items = diagnosticsForFile(ed.worktreeId, ed.path);
-  const errors = items.filter(d => d.severity === "error").length;
-  const warnings = items.filter(d => d.severity === "warning").length;
-  ed.diagSummaryBtn.className = "editor-lsp-pill";
-  if (!state.lspEnabled) {
-    ed.diagSummaryBtn.textContent = "LSP off";
-  } else if (errors > 0) {
-    ed.diagSummaryBtn.classList.add("errors");
-    ed.diagSummaryBtn.textContent = `${errors} err · ${warnings} warn`;
-  } else if (warnings > 0) {
-    ed.diagSummaryBtn.classList.add("warnings");
-    ed.diagSummaryBtn.textContent = `0 err · ${warnings} warn`;
-  } else {
-    ed.diagSummaryBtn.classList.add("active");
-    ed.diagSummaryBtn.textContent = "0 problems";
-  }
+  applyEditorDiagPill(ed.diagSummaryBtn, ed.worktreeId, ed.path);
 }
 
 async function triggerGotoDefinition() {
@@ -8041,6 +8041,93 @@ function renderDiagnosticCard(diag, defaultOpen) {
   return card;
 }
 
+function summarizeWorktreeLspStatus(worktreeId) {
+  const running = [];
+  const starting = [];
+  const errors = [];
+  const seen = new Set();
+  const map = worktreeId ? state.lspWorktreeStatus.get(worktreeId) : null;
+  if (map) {
+    for (const [serverId, info] of map.entries()) {
+      seen.add(serverId);
+      if (info.state === "running") running.push(serverId);
+      else if (info.state === "starting") starting.push(serverId);
+      else if (info.state === "error") errors.push({ serverId, message: info.message || "Failed to start" });
+    }
+  }
+  const installed = [];
+  for (const server of state.lspServers) {
+    if (server.installed) installed.push(server.id);
+    if (!worktreeId || seen.has(server.id)) continue;
+    if (server.running_worktrees?.includes(worktreeId)) running.push(server.id);
+    else if (server.worktree_errors?.[worktreeId]) {
+      errors.push({ serverId: server.id, message: server.worktree_errors[worktreeId] });
+    }
+  }
+  return { running, starting, errors, installed };
+}
+
+function renderProblemsLspBanner(worktreeId, totalDiagnostics) {
+  const summary = summarizeWorktreeLspStatus(worktreeId);
+  const banner = element("div", null, "debug-lsp-banner");
+  const main = element("div", null, "debug-lsp-banner-main");
+  const actions = element("div", null, "debug-lsp-banner-actions");
+
+  let tone = "idle";
+  let label = "";
+  let detail = "";
+  if (!state.lspEnabled) {
+    tone = "idle";
+    label = "LSP disabled";
+    detail = "Enable LSP in Layout settings to run language server diagnostics.";
+  } else if (summary.errors.length > 0 && summary.running.length === 0) {
+    tone = "error";
+    const first = summary.errors[0];
+    label = `LSP failed (${first.serverId})`;
+    detail = first.message;
+  } else if (summary.starting.length > 0) {
+    tone = "starting";
+    label = `Starting ${summary.starting.join(", ")}…`;
+    detail = "Initializing language server for this worktree.";
+  } else if (summary.running.length > 0) {
+    tone = "running";
+    label = `Running: ${summary.running.join(", ")}`;
+    detail = totalDiagnostics === 0
+      ? "No problems reported."
+      : `${totalDiagnostics} diagnostic${totalDiagnostics === 1 ? "" : "s"} reported.`;
+  } else if (summary.installed.length > 0) {
+    tone = "idle";
+    label = `Idle (${summary.installed.join(", ")} ready)`;
+    detail = "Open a file from Worktree Files (or click Edit) to start the server for this worktree.";
+  } else if (state.lspServersLoaded) {
+    tone = "idle";
+    label = "No LSP server installed";
+    detail = "Install a language server via the LSP dialog to enable diagnostics.";
+  } else {
+    tone = "idle";
+    label = "Checking LSP status…";
+  }
+
+  banner.classList.add(`is-${tone}`);
+  main.append(
+    element("span", null, `debug-lsp-dot is-${tone}`),
+    element("span", label, "debug-lsp-label"),
+  );
+  if (detail) main.append(element("span", detail, "debug-lsp-detail"));
+
+  if (summary.errors.length > 0) {
+    actions.append(button("View logs", () => {
+      state.debugTab = "logs";
+      void loadDebugLogs();
+      renderDebugConsole();
+    }));
+  }
+  actions.append(button("LSP…", () => void openLspDialog()));
+
+  banner.append(main, actions);
+  return { banner, summary };
+}
+
 function renderDebugConsole() {
   const content = $("debug-console-content");
   if (!content) return;
@@ -8059,17 +8146,38 @@ function renderDebugConsole() {
   }
 
   if (state.debugTab === "problems") {
+    if (!state.worktree) {
+      note(content, "Select a worktree to inspect LSP diagnostics.");
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    const { banner, summary } = renderProblemsLspBanner(state.worktree.id, allDiags.length);
+    frag.append(banner);
     const filtered = state.diagFilter === "all"
       ? allDiags
       : allDiags.filter(d => d.severity === state.diagFilter);
     if (!filtered.length) {
-      note(content, state.worktree
-        ? "No LSP diagnostics for this worktree. Open a file or install a language server via the LSP button."
-        : "Select a worktree to inspect LSP diagnostics.");
+      let emptyText;
+      if (allDiags.length > 0) {
+        emptyText = "No diagnostics match the current filter.";
+      } else if (!state.lspEnabled) {
+        emptyText = "LSP diagnostics are disabled in settings.";
+      } else if (summary.errors.length > 0 && summary.running.length === 0) {
+        emptyText = "Language server failed to start. Check Logs or open LSP settings to install a working binary.";
+      } else if (summary.starting.length > 0) {
+        emptyText = "Waiting for language server initialization…";
+      } else if (summary.running.length > 0) {
+        emptyText = "No problems detected in this worktree.";
+      } else if (summary.installed.length > 0) {
+        emptyText = "No language server is running for this worktree yet. Open a file from Worktree Files (or click Edit) to start it.";
+      } else {
+        emptyText = "No language server installed. Click LSP… to install one.";
+      }
+      frag.append(element("p", emptyText, "empty"));
+      content.replaceChildren(frag);
       return;
     }
     const defaultOpen = filtered.length <= 8;
-    const frag = document.createDocumentFragment();
     for (const diag of filtered) frag.append(renderDiagnosticCard(diag, defaultOpen));
     content.replaceChildren(frag);
     return;
@@ -8230,6 +8338,92 @@ function handleLspInstallProgress(progress) {
   renderLspServerList();
 }
 
+function syncLspWorktreeStatusFromList(servers) {
+  const next = new Map();
+  for (const [wtId, map] of state.lspWorktreeStatus.entries()) {
+    for (const [serverId, info] of map.entries()) {
+      if (info.state === "starting") {
+        let entry = next.get(wtId);
+        if (!entry) {
+          entry = new Map();
+          next.set(wtId, entry);
+        }
+        entry.set(serverId, info);
+      }
+    }
+  }
+  for (const server of servers) {
+    for (const wtId of server.running_worktrees ?? []) {
+      let entry = next.get(wtId);
+      if (!entry) {
+        entry = new Map();
+        next.set(wtId, entry);
+      }
+      entry.set(server.id, { state: "running", message: null });
+    }
+    for (const [wtId, message] of Object.entries(server.worktree_errors ?? {})) {
+      let entry = next.get(wtId);
+      if (!entry) {
+        entry = new Map();
+        next.set(wtId, entry);
+      }
+      if (!entry.has(server.id)) {
+        entry.set(server.id, { state: "error", message });
+      }
+    }
+  }
+  state.lspWorktreeStatus = next;
+}
+
+function handleLspServerStatus(payload) {
+  if (!payload?.worktree_id || !payload?.server_id) return;
+  let entry = state.lspWorktreeStatus.get(payload.worktree_id);
+  if (payload.state === "stopped") {
+    if (entry) {
+      entry.delete(payload.server_id);
+      if (!entry.size) state.lspWorktreeStatus.delete(payload.worktree_id);
+    }
+  } else {
+    if (!entry) {
+      entry = new Map();
+      state.lspWorktreeStatus.set(payload.worktree_id, entry);
+    }
+    entry.set(payload.server_id, { state: payload.state, message: payload.message ?? null });
+  }
+  const server = state.lspServers.find(item => item.id === payload.server_id);
+  if (server) {
+    const running = new Set(server.running_worktrees ?? []);
+    const errors = { ...(server.worktree_errors ?? {}) };
+    if (payload.state === "running") {
+      running.add(payload.worktree_id);
+      delete errors[payload.worktree_id];
+    } else if (payload.state === "error") {
+      running.delete(payload.worktree_id);
+      if (payload.message) errors[payload.worktree_id] = payload.message;
+    } else {
+      running.delete(payload.worktree_id);
+      delete errors[payload.worktree_id];
+    }
+    server.running_worktrees = [...running];
+    server.worktree_errors = errors;
+  }
+  renderDebugConsole();
+  refreshActiveEditorDiagnostics();
+  if ($("lsp-dialog")?.open) renderLspServerList();
+}
+
+async function loadLspServersQuiet() {
+  try {
+    state.lspServers = await invoke("list_lsp_servers");
+    state.lspServersLoaded = true;
+    syncLspWorktreeStatusFromList(state.lspServers);
+    renderDebugConsole();
+    refreshActiveEditorDiagnostics();
+  } catch {
+    // Non-fatal during initial startup.
+  }
+}
+
 async function openLspDialog() {
   const dialog = $("lsp-dialog");
   if (!dialog.open) dialog.showModal();
@@ -8241,6 +8435,8 @@ async function refreshLspServers({ preserveStatus = false } = {}) {
   if (!preserveStatus) status("Checking installed language servers…", false, feedback);
   try {
     state.lspServers = await invoke("list_lsp_servers");
+    state.lspServersLoaded = true;
+    syncLspWorktreeStatusFromList(state.lspServers);
     const activeIds = new Set();
     for (const server of state.lspServers) {
       if (server.install_progress) {
@@ -8257,6 +8453,8 @@ async function refreshLspServers({ preserveStatus = false } = {}) {
       status(active ? formatLspProgressSummary(active) : "", false, feedback);
     }
     renderLspServerList();
+    renderDebugConsole();
+    refreshActiveEditorDiagnostics();
   } catch (error) {
     status(errorMessage(error), true, feedback);
   }
@@ -8602,15 +8800,20 @@ function setup() {
   const installProgressListener = webview.listen("nod:lsp-install-progress", ({ payload }) => {
     handleLspInstallProgress(payload);
   }).catch(error => status(errorMessage(error), true));
+  const serverStatusListener = webview.listen("nod:lsp-server-status", ({ payload }) => {
+    handleLspServerStatus(payload);
+  }).catch(error => status(errorMessage(error), true));
   void Promise.all([
     settingsReady,
     workspaceListener,
     diagnosticsListener,
     debugLogListener,
     installProgressListener,
+    serverStatusListener,
   ])
     .then(() => {
       void loadDebugLogs();
+      void loadLspServersQuiet();
       return refreshRepository(true, null, { allPullRequests: true });
     });
 }

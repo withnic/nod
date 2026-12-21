@@ -1,5 +1,7 @@
 //! LSP domain models, built-in server catalog metadata, diagnostics, and debug logs.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub const DIAGNOSTIC_CONTEXT_RADIUS: usize = 3;
@@ -80,6 +82,24 @@ pub struct LspInstallProgress {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspSessionState {
+    Starting,
+    Running,
+    Error,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspServerStatusEvent {
+    pub worktree_id: String,
+    pub server_id: String,
+    pub state: LspSessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspServerStatus {
     pub id: String,
@@ -90,6 +110,8 @@ pub struct LspServerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable: Option<String>,
     pub running_worktrees: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worktree_errors: BTreeMap<String, String>,
     pub install_hint: String,
     pub can_install: bool,
     pub can_uninstall: bool,

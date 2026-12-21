@@ -1340,6 +1340,48 @@ dialog::backdrop { background: #05080bb8; }
 .debug-console-bar { flex-wrap: wrap; border-bottom: 1px solid var(--line); padding: 6px 10px; }
 .debug-console-bar button { padding: 3px 8px; font-size: 12px; }
 .debug-console-content { overflow: auto; padding: 6px 10px; font-size: 12px; }
+.debug-lsp-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+}
+.debug-lsp-banner.is-running { border-color: #447667; }
+.debug-lsp-banner.is-error { border-color: #7c3a40; background: #2d181c; }
+.debug-lsp-banner.is-starting { border-color: #7c6230; }
+.debug-lsp-banner-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.debug-lsp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--muted);
+}
+.debug-lsp-dot.is-running { background: var(--complete); }
+.debug-lsp-dot.is-error { background: #ff7a7a; }
+.debug-lsp-dot.is-starting { background: #f7d48b; }
+.debug-lsp-label { font-weight: 600; }
+.debug-lsp-detail {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.debug-lsp-banner.is-error .debug-lsp-detail { color: #ffaca9; }
+.debug-lsp-banner-actions { display: flex; flex-wrap: wrap; gap: 5px; flex: none; }
+.debug-lsp-banner-actions button { padding: 2px 8px; font-size: 11px; }
 .diag-item, .log-item, .edit-history-item {
   margin-bottom: 6px;
   border: 1px solid var(--line);

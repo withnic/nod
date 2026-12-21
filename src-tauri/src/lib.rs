@@ -171,6 +171,9 @@ fn start_windows(
             LspRuntimeEvent::InstallProgress(progress) => {
                 let _ = emit_app.emit("nod:lsp-install-progress", progress);
             }
+            LspRuntimeEvent::ServerStatus(status) => {
+                let _ = emit_app.emit("nod:lsp-server-status", status);
+            }
         }));
     app.manage(Arc::clone(&state));
     for label in restored {
