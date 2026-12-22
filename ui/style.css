@@ -1346,20 +1346,6 @@ dialog::backdrop { background: #05080bb8; }
   background: #4880b866;
   color: transparent;
 }
-.editor-hover-box {
-  max-height: 140px;
-  overflow: auto;
-  padding: 8px 12px;
-  border-top: 1px solid var(--line);
-  background: var(--raised);
-  font: 12px/1.5 var(--mono);
-  white-space: pre-wrap;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-.editor-hover-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 .code.diag-line-error { background: #47202780; }
 .code.diag-line-warning { background: #3d311a80; }
@@ -1704,7 +1690,8 @@ dialog::backdrop { background: #05080bb8; }
   text-overflow: ellipsis;
 }
 
-.viewer-content.lsp-ctrl-nav .code-grid.file .code { cursor: pointer; }
+.viewer-content.lsp-ctrl-nav .code-grid .code[data-line],
+.viewer-content.lsp-ctrl-nav .editor-input { cursor: pointer; }
 .viewer-lsp-popover {
   position: fixed;
   z-index: 90;

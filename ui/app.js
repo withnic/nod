@@ -2302,6 +2302,10 @@ async function openFile(kind, path, search = null, record = true, source = null,
       void syncLspDocument(args.worktreeId, path, activeText, false);
     } else if (kind !== "file") {
       state.editMode = false;
+      if (kind === "diff" && args.scope === "uncommitted" && args.worktreeId
+        && !result.is_binary && !result.image_data_url && typeof result.new_content === "string") {
+        void syncLspDocument(args.worktreeId, path, result.new_content, false);
+      }
     }
     if (kind === "diff" && listRequest === state.listRequest) {
       const index = state.changes.findIndex(file => file.path === path);
@@ -2401,8 +2405,12 @@ function appendViewerLine(grid, cell, { before = null, after = null, side = null
     }
     return gutter;
   });
-  if (after !== null) cell.dataset.line = String(after);
+  if (after !== null && side !== "before") {
+    cell.dataset.line = String(after);
+    if (!grid.classList.contains("file") && side === null) cell.dataset.columnOffset = "1";
+  }
   const resolvedPath = filePath ?? state.selection?.path ?? null;
+  if (resolvedPath) cell.dataset.filePath = resolvedPath;
   if (before !== null || after !== null) {
     state.viewerLines.push({ before, after, side, gutters, cell, grid, filePath: resolvedPath });
   }
@@ -7643,6 +7651,7 @@ function renderEditorHighlightAndGutter(text, worktreeId, path, language, highli
     gutterFrag.append(gLine);
 
     const hLine = element("span", null, "editor-highlight-line");
+    hLine.dataset.line = String(lineNo);
     if (diag?.severity === "error") hLine.classList.add("diag-error");
     else if (diag?.severity === "warning") hLine.classList.add("diag-warning");
     if (!lineText) {
@@ -7678,7 +7687,6 @@ function renderCodeEditor(container, selection, result) {
   const diagSummaryBtn = button("", () => layoutApi?.showDebugConsole(), "editor-lsp-pill");
   const gotoBtn = button("Go to Def (F12)", () => void triggerGotoDefinition());
   const refsBtn = button("References (⇧F12)", () => void triggerFindReferences());
-  const hoverBtn = button("Hover", () => void triggerHover());
   const lspBtn = button("LSP…", () => void openLspDialog());
 
   statusStrip.append(
@@ -7688,7 +7696,6 @@ function renderCodeEditor(container, selection, result) {
     element("span", null, "editor-status-spacer"),
     gotoBtn,
     refsBtn,
-    hoverBtn,
     lspBtn,
   );
 
@@ -7708,13 +7715,7 @@ function renderCodeEditor(container, selection, result) {
   surface.append(highlight, textarea);
   body.append(gutter, surface);
 
-  const hoverBox = element("div", null, "editor-hover-box");
-  hoverBox.hidden = true;
-  const hoverText = element("div", null, "editor-hover-text");
-  const hoverClose = button("×", () => { hoverBox.hidden = true; });
-  hoverBox.append(hoverText, hoverClose);
-
-  shell.append(statusStrip, body, hoverBox);
+  shell.append(statusStrip, body);
   container.replaceChildren(shell);
 
   state.editorElements = {
@@ -7723,8 +7724,6 @@ function renderCodeEditor(container, selection, result) {
     gutter,
     cursorLabel,
     diagSummaryBtn,
-    hoverBox,
-    hoverText,
     worktreeId,
     path,
     language: result.language,
@@ -7752,6 +7751,7 @@ function renderCodeEditor(container, selection, result) {
   }
 
   textarea.addEventListener("input", () => {
+    hideViewerLspPopover();
     const value = textarea.value;
     scheduleDraftSave(worktreeId, path, value, result.content);
     scheduleLspSync(worktreeId, path, value);
@@ -7766,7 +7766,10 @@ function renderCodeEditor(container, selection, result) {
     }
   });
 
-  textarea.addEventListener("scroll", syncScroll);
+  textarea.addEventListener("scroll", () => {
+    hideViewerLspPopover();
+    syncScroll();
+  });
   textarea.addEventListener("click", updateCursor);
   textarea.addEventListener("keyup", updateCursor);
 
@@ -7848,12 +7851,14 @@ function refreshActiveEditorDiagnostics() {
   applyEditorDiagPill(ed.diagSummaryBtn, ed.worktreeId, ed.path);
 }
 
-const VIEWER_HOVER_DELAY_MS = 380;
+const VIEWER_HOVER_DELAY_MS = 320;
 const VIEWER_POPOVER_HIDE_DELAY_MS = 180;
 const IDENTIFIER_CHAR = /[A-Za-z0-9_]/;
 let viewerHoverTimer = null;
 let viewerHideTimer = null;
 let viewerHoverSeq = 0;
+let viewerHoverKey = "";
+let viewerHoverInFlightKey = "";
 let viewerPopoverTarget = null;
 
 function hideViewerLspPopover() {
@@ -7866,6 +7871,8 @@ function hideViewerLspPopover() {
     viewerHideTimer = null;
   }
   viewerHoverSeq++;
+  viewerHoverKey = "";
+  viewerHoverInFlightKey = "";
   viewerPopoverTarget = null;
   const popover = $("viewer-lsp-popover");
   if (popover) popover.hidden = true;
@@ -7875,6 +7882,8 @@ function scheduleHideViewerLspPopover() {
   if (viewerHideTimer) clearTimeout(viewerHideTimer);
   viewerHideTimer = setTimeout(() => {
     viewerHideTimer = null;
+    viewerHoverKey = "";
+    viewerHoverInFlightKey = "";
     const popover = $("viewer-lsp-popover");
     if (popover) popover.hidden = true;
     viewerPopoverTarget = null;
@@ -7913,7 +7922,22 @@ function wordAtColumn(text, columnZeroBased) {
   return { word: text.slice(start, end), index: idx };
 }
 
+function pointWithinCellText(cell, clientX, clientY) {
+  const contentRange = document.createRange();
+  contentRange.selectNodeContents(cell);
+  const pad = 4;
+  for (const rect of contentRange.getClientRects()) {
+    if (rect.width === 0 && rect.height === 0) continue;
+    if (clientX >= rect.left - pad && clientX <= rect.right + pad
+      && clientY >= rect.top - pad && clientY <= rect.bottom + pad) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function caretInCellFromPoint(cell, clientX, clientY) {
+  if (!pointWithinCellText(cell, clientX, clientY)) return null;
   if (document.caretRangeFromPoint) {
     const range = document.caretRangeFromPoint(clientX, clientY);
     if (!range || !cell.contains(range.startContainer)) return null;
@@ -7933,19 +7957,65 @@ function caretInCellFromPoint(cell, clientX, clientY) {
   return null;
 }
 
-function viewerCodePositionFromPoint(clientX, clientY) {
-  if (!state.lspEnabled || state.editMode || state.selection?.kind !== "file") return null;
-  const worktreeId = state.selection.args?.worktreeId;
-  const path = state.selection.path;
-  if (!worktreeId || !path) return null;
+function editorCodePositionFromPoint(ed, clientX, clientY) {
+  const rect = ed.textarea.getBoundingClientRect();
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) {
+    return null;
+  }
+  const prevTextareaPointer = ed.textarea.style.pointerEvents;
+  const prevHighlightPointer = ed.highlight.style.pointerEvents;
+  let cell = null;
+  let offset = null;
+  ed.textarea.style.pointerEvents = "none";
+  ed.highlight.style.pointerEvents = "auto";
+  try {
+    const hit = document.elementFromPoint(clientX, clientY);
+    cell = hit?.closest?.(".editor-highlight-line[data-line]");
+    if (cell) offset = caretInCellFromPoint(cell, clientX, clientY);
+  } finally {
+    ed.textarea.style.pointerEvents = prevTextareaPointer;
+    ed.highlight.style.pointerEvents = prevHighlightPointer;
+  }
+  if (!cell || offset === null) return null;
+  const line = Number(cell.dataset.line);
+  if (!Number.isFinite(line) || line < 1) return null;
+  const lineText = ed.textarea.value.split("\n")[line - 1] ?? "";
+  const found = wordAtColumn(lineText, offset);
+  if (!found) return null;
+  return {
+    worktreeId: ed.worktreeId,
+    path: ed.path,
+    line,
+    column: found.index + 1,
+    word: found.word,
+    edit: true,
+  };
+}
+
+function codePositionFromPoint(clientX, clientY) {
+  if (!state.lspEnabled) return null;
+  if (state.editMode && state.editorElements) {
+    return editorCodePositionFromPoint(state.editorElements, clientX, clientY);
+  }
+  const kind = state.selection?.kind;
+  if (kind !== "file" && kind !== "diff" && kind !== "diff-all") return null;
+  const worktreeId = state.selection.args?.worktreeId ?? state.worktree?.id;
+  if (!worktreeId) return null;
   const hit = document.elementFromPoint(clientX, clientY);
-  const cell = hit?.closest?.(".code-grid.file .code[data-line]");
+  const cell = hit?.closest?.(".code-grid .code[data-line]");
   if (!cell) return null;
+  const path = cell.dataset.filePath || state.selection.path;
+  if (!path) return null;
   const line = Number(cell.dataset.line);
   if (!Number.isFinite(line) || line < 1) return null;
   const offset = caretInCellFromPoint(cell, clientX, clientY);
   if (offset === null) return null;
-  const found = wordAtColumn(cell.textContent ?? "", offset);
+  const colOffset = Number(cell.dataset.columnOffset || 0);
+  const rawText = cell.textContent ?? "";
+  const sourceText = colOffset > 0 ? rawText.slice(colOffset) : rawText;
+  const adjustedOffset = offset - colOffset;
+  if (adjustedOffset < 0) return null;
+  const found = wordAtColumn(sourceText, adjustedOffset);
   if (!found) return null;
   return {
     worktreeId,
@@ -7953,6 +8023,7 @@ function viewerCodePositionFromPoint(clientX, clientY) {
     line,
     column: found.index + 1,
     word: found.word,
+    edit: false,
   };
 }
 
@@ -8062,41 +8133,22 @@ async function triggerFindReferences() {
   });
 }
 
-async function triggerHover() {
-  const ed = state.editorElements;
-  if (!ed) return;
-  const pos = positionFromOffset(ed.textarea.value, ed.textarea.selectionStart);
-  try {
-    const hover = await invoke("lsp_hover", {
-      worktreeId: ed.worktreeId,
-      path: ed.path,
-      languageId: null,
-      line: pos.line - 1,
-      character: pos.column - 1,
-    });
-    if (!hover?.contents) {
-      status("No hover information at cursor.");
-      return;
-    }
-    ed.hoverText.textContent = hover.contents;
-    ed.hoverBox.hidden = false;
-  } catch (error) {
-    status(`Hover failed: ${errorMessage(error)}`, true);
-  }
-}
-
 function setupViewerLspInteractions() {
   const content = $("viewer-content");
   const popover = $("viewer-lsp-popover");
   if (!content || !popover) return;
+
   const mac = /Mac/.test(navigator.platform);
   const isNavModifier = event => (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey;
 
+  const canCodeNav = () => {
+    if (!state.lspEnabled) return false;
+    if (state.editMode && state.editorElements) return true;
+    const kind = state.selection?.kind;
+    return kind === "file" || kind === "diff" || kind === "diff-all";
+  };
   const setCtrlNavClass = active => {
-    content.classList.toggle(
-      "lsp-ctrl-nav",
-      Boolean(active && state.lspEnabled && !state.editMode && state.selection?.kind === "file"),
-    );
+    content.classList.toggle("lsp-ctrl-nav", Boolean(active && canCodeNav()));
   };
   window.addEventListener("keydown", event => {
     if (event.key === (mac ? "Meta" : "Control")) setCtrlNavClass(true);
@@ -8129,28 +8181,29 @@ function setupViewerLspInteractions() {
   $("viewer-lsp-goto")?.addEventListener("click", () => {
     const target = viewerPopoverTarget;
     hideViewerLspPopover();
-    if (target) void gotoDefinitionAt(target.worktreeId, target.path, target.line, target.column, { edit: false });
+    if (target) {
+      void gotoDefinitionAt(target.worktreeId, target.path, target.line, target.column, { edit: target.edit });
+    }
   });
   $("viewer-lsp-refs")?.addEventListener("click", () => {
     const target = viewerPopoverTarget;
     hideViewerLspPopover();
     if (target) {
       void findReferencesAt(target.worktreeId, target.path, target.line, target.column, {
-        edit: false,
+        edit: target.edit,
         symbolLabel: target.word,
       });
     }
   });
 
-  let lastHoverKey = "";
   content.addEventListener("mousemove", event => {
-    if (event.buttons !== 0 || !state.lspEnabled || state.editMode || state.selection?.kind !== "file") {
-      if (!popover.hidden) hideViewerLspPopover();
+    if (event.buttons !== 0 || !canCodeNav()) {
+      if (!popover.hidden || viewerHoverTimer) hideViewerLspPopover();
       return;
     }
-    const pos = viewerCodePositionFromPoint(event.clientX, event.clientY);
+    const pos = codePositionFromPoint(event.clientX, event.clientY);
     if (!pos) {
-      lastHoverKey = "";
+      viewerHoverKey = "";
       if (viewerHoverTimer) {
         clearTimeout(viewerHoverTimer);
         viewerHoverTimer = null;
@@ -8163,13 +8216,16 @@ function setupViewerLspInteractions() {
       clearTimeout(viewerHideTimer);
       viewerHideTimer = null;
     }
-    if (key === lastHoverKey && !popover.hidden) return;
-    lastHoverKey = key;
+    if (key === viewerHoverKey && (!popover.hidden || viewerHoverTimer || viewerHoverInFlightKey === key)) {
+      return;
+    }
+    viewerHoverKey = key;
     if (viewerHoverTimer) clearTimeout(viewerHoverTimer);
     const { clientX, clientY } = event;
     const seq = ++viewerHoverSeq;
     viewerHoverTimer = setTimeout(async () => {
       viewerHoverTimer = null;
+      viewerHoverInFlightKey = key;
       try {
         const hover = await invoke("lsp_hover", {
           worktreeId: pos.worktreeId,
@@ -8178,14 +8234,15 @@ function setupViewerLspInteractions() {
           line: pos.line - 1,
           character: pos.column - 1,
         });
-        if (seq !== viewerHoverSeq || state.editMode || state.selection?.kind !== "file") return;
+        if (viewerHoverInFlightKey === key) viewerHoverInFlightKey = "";
+        if (seq !== viewerHoverSeq || !canCodeNav()) return;
         if (hover?.contents) {
           showViewerLspPopover(hover.contents, clientX, clientY, pos);
         } else if (!popover.hidden) {
           hideViewerLspPopover();
         }
       } catch {
-        // Hover is best-effort while browsing.
+        if (viewerHoverInFlightKey === key) viewerHoverInFlightKey = "";
       }
     }, VIEWER_HOVER_DELAY_MS);
   });
@@ -8195,17 +8252,17 @@ function setupViewerLspInteractions() {
       if (!popover.hidden) hideViewerLspPopover();
       return;
     }
-    const pos = viewerCodePositionFromPoint(event.clientX, event.clientY);
+    const pos = codePositionFromPoint(event.clientX, event.clientY);
     if (!pos) return;
     event.preventDefault();
     hideViewerLspPopover();
     if (event.shiftKey) {
       void findReferencesAt(pos.worktreeId, pos.path, pos.line, pos.column, {
-        edit: false,
+        edit: pos.edit,
         symbolLabel: pos.word,
       });
     } else {
-      void gotoDefinitionAt(pos.worktreeId, pos.path, pos.line, pos.column, { edit: false });
+      void gotoDefinitionAt(pos.worktreeId, pos.path, pos.line, pos.column, { edit: pos.edit });
     }
   });
 }
