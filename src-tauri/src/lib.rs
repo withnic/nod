@@ -290,6 +290,7 @@ pub fn run(
                 lsp_cmds::uninstall_lsp_server,
                 lsp_cmds::lsp_sync_document,
                 lsp_cmds::lsp_goto_definition,
+                lsp_cmds::lsp_references,
                 lsp_cmds::lsp_hover,
                 lsp_cmds::lsp_get_diagnostics,
                 lsp_cmds::lsp_get_debug_logs,

@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use nod_core::features::lsp::model::{
     DebugLogEntry, DebugLogLevel, DiagnosticsPayload, LspDiagnostic, LspHoverResult,
-    LspInstallProgress, LspInstallStage, LspLocation, LspServerStatus, LspServerStatusEvent,
-    LspSessionState, MAX_DEBUG_LOGS,
+    LspInstallProgress, LspInstallStage, LspLocation, LspReference, LspServerStatus,
+    LspServerStatusEvent, LspSessionState, MAX_DEBUG_LOGS, MAX_LSP_REFERENCES,
 };
 use nod_core::features::lsp::service::{
-    builtin_server_id_for_language, decode_jsonrpc_frame, encode_jsonrpc_message,
-    lsp_language_id_for_path, parse_definition_locations, parse_hover_contents,
-    parse_publish_diagnostics, path_to_file_uri,
+    builtin_server_id_for_language, classify_stderr_log_level, decode_jsonrpc_frame,
+    encode_jsonrpc_message, extract_line_preview, lsp_language_id_for_path,
+    parse_definition_locations, parse_hover_contents, parse_publish_diagnostics, path_to_file_uri,
 };
 use nod_core::features::settings::model::CustomLspServerConfig;
 use nod_core::shared::clock::{unix_to_rfc3339, Clock};
@@ -534,6 +534,81 @@ impl LspRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn references(
+        &self,
+        worktree_id: &str,
+        worktree_path: &str,
+        rel_path: &str,
+        language_id: Option<&str>,
+        line: u32,
+        character: u32,
+        include_declaration: bool,
+        enabled: bool,
+        custom_servers: &BTreeMap<String, CustomLspServerConfig>,
+    ) -> Result<Vec<LspReference>, AppError> {
+        validate_rel_path(rel_path)?;
+        if !enabled {
+            return Ok(Vec::new());
+        }
+        let Some(lang) = language_id.or_else(|| lsp_language_id_for_path(rel_path)) else {
+            return Ok(Vec::new());
+        };
+        let Some(server_id) = select_server_id_for_language(lang, custom_servers) else {
+            return Ok(Vec::new());
+        };
+        let Some(session) =
+            self.get_or_start_session(worktree_id, worktree_path, &server_id, custom_servers)?
+        else {
+            return Ok(Vec::new());
+        };
+        let abs = format!("{}/{}", worktree_path.trim_end_matches('/'), rel_path);
+        let result = session.send_request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": path_to_file_uri(&abs) },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": include_declaration },
+            }),
+            REQUEST_TIMEOUT,
+        )?;
+        let mut locations = parse_definition_locations(&result, worktree_id, worktree_path);
+        locations.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.character.cmp(&b.character))
+        });
+        locations.dedup();
+        locations.truncate(MAX_LSP_REFERENCES);
+
+        let mut source_cache: HashMap<String, Option<String>> = HashMap::new();
+        let mut out = Vec::with_capacity(locations.len());
+        for loc in locations {
+            let source = source_cache.entry(loc.path.clone()).or_insert_with(|| {
+                if let Ok(docs) = self.documents.lock() {
+                    if let Some(text) = docs.get(&(worktree_id.to_owned(), loc.path.clone())) {
+                        return Some(text.clone());
+                    }
+                }
+                read_worktree_source_fallback(worktree_path, &loc.path)
+            });
+            let line_no = loc.line as usize + 1;
+            let preview = source
+                .as_deref()
+                .map(|text| extract_line_preview(text, line_no))
+                .unwrap_or_default();
+            out.push(LspReference {
+                worktree_id: loc.worktree_id,
+                path: loc.path,
+                line: line_no,
+                column: loc.character as usize + 1,
+                preview,
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn hover(
         &self,
         worktree_id: &str,
@@ -832,6 +907,7 @@ impl LspRuntime {
                             "relatedInformation": true,
                         },
                         "definition": { "linkSupport": true },
+                        "references": { "dynamicRegistration": false },
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
                     }
                 }
@@ -1085,14 +1161,7 @@ fn spawn_stderr_reader(
             if let Ok(mut guard) = last_stderr.lock() {
                 *guard = Some(trimmed.to_owned());
             }
-            let lower = trimmed.to_ascii_lowercase();
-            let level = if lower.contains("error") || lower.contains("panic") {
-                DebugLogLevel::Error
-            } else if lower.contains("warn") {
-                DebugLogLevel::Warn
-            } else {
-                DebugLogLevel::Info
-            };
+            let level = classify_stderr_log_level(trimmed);
             record_bg_log(
                 &logs,
                 clock.as_ref(),

@@ -2248,6 +2248,7 @@ function navigateHistory(direction) {
 }
 
 async function openFile(kind, path, search = null, record = true, source = null, options = null) {
+  hideViewerLspPopover();
   await flushDraftNow();
   const args = kind === "diff" ? diffArgs() : source ?? { worktreeId: state.worktree?.id };
   const location = { kind, path, search, args, source };
@@ -2400,6 +2401,7 @@ function appendViewerLine(grid, cell, { before = null, after = null, side = null
     }
     return gutter;
   });
+  if (after !== null) cell.dataset.line = String(after);
   const resolvedPath = filePath ?? state.selection?.path ?? null;
   if (before !== null || after !== null) {
     state.viewerLines.push({ before, after, side, gutters, cell, grid, filePath: resolvedPath });
@@ -7675,6 +7677,7 @@ function renderCodeEditor(container, selection, result) {
   const langLabel = element("span", result.language || "text");
   const diagSummaryBtn = button("", () => layoutApi?.showDebugConsole(), "editor-lsp-pill");
   const gotoBtn = button("Go to Def (F12)", () => void triggerGotoDefinition());
+  const refsBtn = button("References (⇧F12)", () => void triggerFindReferences());
   const hoverBtn = button("Hover", () => void triggerHover());
   const lspBtn = button("LSP…", () => void openLspDialog());
 
@@ -7684,6 +7687,7 @@ function renderCodeEditor(container, selection, result) {
     diagSummaryBtn,
     element("span", null, "editor-status-spacer"),
     gotoBtn,
+    refsBtn,
     hoverBtn,
     lspBtn,
   );
@@ -7777,9 +7781,10 @@ function renderCodeEditor(container, selection, result) {
       textarea.dispatchEvent(new Event("input"));
       return;
     }
-    if (event.key === "F12" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+    if (event.key === "F12" && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
-      void triggerGotoDefinition();
+      if (event.shiftKey) void triggerFindReferences();
+      else void triggerGotoDefinition();
     }
   });
 
@@ -7843,17 +7848,122 @@ function refreshActiveEditorDiagnostics() {
   applyEditorDiagPill(ed.diagSummaryBtn, ed.worktreeId, ed.path);
 }
 
-async function triggerGotoDefinition() {
-  const ed = state.editorElements;
-  if (!ed) return;
-  const pos = positionFromOffset(ed.textarea.value, ed.textarea.selectionStart);
+const VIEWER_HOVER_DELAY_MS = 380;
+const VIEWER_POPOVER_HIDE_DELAY_MS = 180;
+const IDENTIFIER_CHAR = /[A-Za-z0-9_]/;
+let viewerHoverTimer = null;
+let viewerHideTimer = null;
+let viewerHoverSeq = 0;
+let viewerPopoverTarget = null;
+
+function hideViewerLspPopover() {
+  if (viewerHoverTimer) {
+    clearTimeout(viewerHoverTimer);
+    viewerHoverTimer = null;
+  }
+  if (viewerHideTimer) {
+    clearTimeout(viewerHideTimer);
+    viewerHideTimer = null;
+  }
+  viewerHoverSeq++;
+  viewerPopoverTarget = null;
+  const popover = $("viewer-lsp-popover");
+  if (popover) popover.hidden = true;
+}
+
+function scheduleHideViewerLspPopover() {
+  if (viewerHideTimer) clearTimeout(viewerHideTimer);
+  viewerHideTimer = setTimeout(() => {
+    viewerHideTimer = null;
+    const popover = $("viewer-lsp-popover");
+    if (popover) popover.hidden = true;
+    viewerPopoverTarget = null;
+  }, VIEWER_POPOVER_HIDE_DELAY_MS);
+}
+
+function showViewerLspPopover(text, clientX, clientY, target) {
+  const popover = $("viewer-lsp-popover");
+  const body = $("viewer-lsp-popover-text");
+  if (!popover || !body) return;
+  viewerPopoverTarget = target;
+  body.textContent = text;
+  popover.hidden = false;
+  const margin = 12;
+  const maxLeft = Math.max(margin, window.innerWidth - popover.offsetWidth - margin);
+  const left = Math.min(maxLeft, Math.max(margin, clientX + 10));
+  let top = clientY + 16;
+  if (top + popover.offsetHeight + margin > window.innerHeight) {
+    top = Math.max(margin, clientY - popover.offsetHeight - 12);
+  }
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+}
+
+function wordAtColumn(text, columnZeroBased) {
+  if (!text || columnZeroBased < 0 || columnZeroBased > text.length) return null;
+  let idx = columnZeroBased;
+  if (idx === text.length || !IDENTIFIER_CHAR.test(text[idx])) {
+    if (idx > 0 && IDENTIFIER_CHAR.test(text[idx - 1])) idx -= 1;
+    else return null;
+  }
+  let start = idx;
+  let end = idx + 1;
+  while (start > 0 && IDENTIFIER_CHAR.test(text[start - 1])) start -= 1;
+  while (end < text.length && IDENTIFIER_CHAR.test(text[end])) end += 1;
+  return { word: text.slice(start, end), index: idx };
+}
+
+function caretInCellFromPoint(cell, clientX, clientY) {
+  if (document.caretRangeFromPoint) {
+    const range = document.caretRangeFromPoint(clientX, clientY);
+    if (!range || !cell.contains(range.startContainer)) return null;
+    const prefix = document.createRange();
+    prefix.setStart(cell, 0);
+    prefix.setEnd(range.startContainer, range.startOffset);
+    return prefix.toString().length;
+  }
+  if (document.caretPositionFromPoint) {
+    const pos = document.caretPositionFromPoint(clientX, clientY);
+    if (!pos || !cell.contains(pos.offsetNode)) return null;
+    const prefix = document.createRange();
+    prefix.setStart(cell, 0);
+    prefix.setEnd(pos.offsetNode, pos.offset);
+    return prefix.toString().length;
+  }
+  return null;
+}
+
+function viewerCodePositionFromPoint(clientX, clientY) {
+  if (!state.lspEnabled || state.editMode || state.selection?.kind !== "file") return null;
+  const worktreeId = state.selection.args?.worktreeId;
+  const path = state.selection.path;
+  if (!worktreeId || !path) return null;
+  const hit = document.elementFromPoint(clientX, clientY);
+  const cell = hit?.closest?.(".code-grid.file .code[data-line]");
+  if (!cell) return null;
+  const line = Number(cell.dataset.line);
+  if (!Number.isFinite(line) || line < 1) return null;
+  const offset = caretInCellFromPoint(cell, clientX, clientY);
+  if (offset === null) return null;
+  const found = wordAtColumn(cell.textContent ?? "", offset);
+  if (!found) return null;
+  return {
+    worktreeId,
+    path,
+    line,
+    column: found.index + 1,
+    word: found.word,
+  };
+}
+
+async function gotoDefinitionAt(worktreeId, path, lineOneBased, columnOneBased, { edit }) {
   try {
     const locations = await invoke("lsp_goto_definition", {
-      worktreeId: ed.worktreeId,
-      path: ed.path,
+      worktreeId,
+      path,
       languageId: null,
-      line: pos.line - 1,
-      character: pos.column - 1,
+      line: lineOneBased - 1,
+      character: columnOneBased - 1,
     });
     if (!locations.length) {
       status("No definition found (ensure the language server is installed in LSP settings).");
@@ -7866,11 +7976,90 @@ async function triggerGotoDefinition() {
       null,
       true,
       { worktreeId: target.worktree_id },
-      { edit: true, jump: { line: target.line + 1, column: target.character + 1 } },
+      { edit, jump: { line: target.line + 1, column: target.character + 1 } },
     );
   } catch (error) {
     status(`Go to definition failed: ${errorMessage(error)}`, true);
   }
+}
+
+function openReferencesDialog(references, { edit, symbolLabel }) {
+  const dialog = $("lsp-references-dialog");
+  const title = $("lsp-references-title");
+  const feedback = $("lsp-references-status");
+  const list = $("lsp-references-list");
+  if (!dialog || !list) return;
+  title.textContent = symbolLabel
+    ? `References: ${symbolLabel} (${references.length})`
+    : `References (${references.length})`;
+  status(
+    references.length
+      ? "Select a reference to jump to that location."
+      : "No references found.",
+    false,
+    feedback,
+  );
+  const frag = document.createDocumentFragment();
+  for (const ref of references) {
+    const item = button(null, async () => {
+      dialog.close();
+      await openFile(
+        "file",
+        ref.path,
+        null,
+        true,
+        { worktreeId: ref.worktree_id },
+        { edit, jump: { line: ref.line, column: ref.column } },
+      );
+    }, "lsp-ref-item");
+    item.append(
+      element("span", `${ref.path}:${ref.line}:${ref.column}`, "lsp-ref-location"),
+      element("code", ref.preview || "(empty line)", "lsp-ref-preview"),
+    );
+    frag.append(item);
+  }
+  list.replaceChildren(frag);
+  if (!dialog.open) dialog.showModal();
+}
+
+async function findReferencesAt(worktreeId, path, lineOneBased, columnOneBased, { edit, symbolLabel = "" }) {
+  status("Finding references…");
+  try {
+    const references = await invoke("lsp_references", {
+      worktreeId,
+      path,
+      languageId: null,
+      line: lineOneBased - 1,
+      character: columnOneBased - 1,
+    });
+    if (!references.length) {
+      status("No references found.");
+      return;
+    }
+    status(`Found ${references.length} reference${references.length === 1 ? "" : "s"}.`);
+    openReferencesDialog(references, { edit, symbolLabel });
+  } catch (error) {
+    status(`Find references failed: ${errorMessage(error)}`, true);
+  }
+}
+
+async function triggerGotoDefinition() {
+  const ed = state.editorElements;
+  if (!ed) return;
+  const pos = positionFromOffset(ed.textarea.value, ed.textarea.selectionStart);
+  await gotoDefinitionAt(ed.worktreeId, ed.path, pos.line, pos.column, { edit: true });
+}
+
+async function triggerFindReferences() {
+  const ed = state.editorElements;
+  if (!ed) return;
+  const pos = positionFromOffset(ed.textarea.value, ed.textarea.selectionStart);
+  const lineText = ed.textarea.value.split("\n")[pos.line - 1] ?? "";
+  const found = wordAtColumn(lineText, pos.column - 1);
+  await findReferencesAt(ed.worktreeId, ed.path, pos.line, pos.column, {
+    edit: true,
+    symbolLabel: found?.word ?? "",
+  });
 }
 
 async function triggerHover() {
@@ -7894,6 +8083,131 @@ async function triggerHover() {
   } catch (error) {
     status(`Hover failed: ${errorMessage(error)}`, true);
   }
+}
+
+function setupViewerLspInteractions() {
+  const content = $("viewer-content");
+  const popover = $("viewer-lsp-popover");
+  if (!content || !popover) return;
+  const mac = /Mac/.test(navigator.platform);
+  const isNavModifier = event => (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey;
+
+  const setCtrlNavClass = active => {
+    content.classList.toggle(
+      "lsp-ctrl-nav",
+      Boolean(active && state.lspEnabled && !state.editMode && state.selection?.kind === "file"),
+    );
+  };
+  window.addEventListener("keydown", event => {
+    if (event.key === (mac ? "Meta" : "Control")) setCtrlNavClass(true);
+  });
+  window.addEventListener("keyup", event => {
+    if (event.key === (mac ? "Meta" : "Control")) setCtrlNavClass(false);
+  });
+  window.addEventListener("blur", () => {
+    setCtrlNavClass(false);
+    hideViewerLspPopover();
+  });
+
+  content.addEventListener("scroll", () => hideViewerLspPopover(), { passive: true });
+  content.addEventListener("mouseleave", () => {
+    if (viewerHoverTimer) {
+      clearTimeout(viewerHoverTimer);
+      viewerHoverTimer = null;
+    }
+    if (!popover.hidden) scheduleHideViewerLspPopover();
+  });
+
+  popover.addEventListener("mouseenter", () => {
+    if (viewerHideTimer) {
+      clearTimeout(viewerHideTimer);
+      viewerHideTimer = null;
+    }
+  });
+  popover.addEventListener("mouseleave", () => scheduleHideViewerLspPopover());
+
+  $("viewer-lsp-goto")?.addEventListener("click", () => {
+    const target = viewerPopoverTarget;
+    hideViewerLspPopover();
+    if (target) void gotoDefinitionAt(target.worktreeId, target.path, target.line, target.column, { edit: false });
+  });
+  $("viewer-lsp-refs")?.addEventListener("click", () => {
+    const target = viewerPopoverTarget;
+    hideViewerLspPopover();
+    if (target) {
+      void findReferencesAt(target.worktreeId, target.path, target.line, target.column, {
+        edit: false,
+        symbolLabel: target.word,
+      });
+    }
+  });
+
+  let lastHoverKey = "";
+  content.addEventListener("mousemove", event => {
+    if (event.buttons !== 0 || !state.lspEnabled || state.editMode || state.selection?.kind !== "file") {
+      if (!popover.hidden) hideViewerLspPopover();
+      return;
+    }
+    const pos = viewerCodePositionFromPoint(event.clientX, event.clientY);
+    if (!pos) {
+      lastHoverKey = "";
+      if (viewerHoverTimer) {
+        clearTimeout(viewerHoverTimer);
+        viewerHoverTimer = null;
+      }
+      if (!popover.hidden) scheduleHideViewerLspPopover();
+      return;
+    }
+    const key = `${pos.worktreeId}:${pos.path}:${pos.line}:${pos.word}`;
+    if (viewerHideTimer) {
+      clearTimeout(viewerHideTimer);
+      viewerHideTimer = null;
+    }
+    if (key === lastHoverKey && !popover.hidden) return;
+    lastHoverKey = key;
+    if (viewerHoverTimer) clearTimeout(viewerHoverTimer);
+    const { clientX, clientY } = event;
+    const seq = ++viewerHoverSeq;
+    viewerHoverTimer = setTimeout(async () => {
+      viewerHoverTimer = null;
+      try {
+        const hover = await invoke("lsp_hover", {
+          worktreeId: pos.worktreeId,
+          path: pos.path,
+          languageId: null,
+          line: pos.line - 1,
+          character: pos.column - 1,
+        });
+        if (seq !== viewerHoverSeq || state.editMode || state.selection?.kind !== "file") return;
+        if (hover?.contents) {
+          showViewerLspPopover(hover.contents, clientX, clientY, pos);
+        } else if (!popover.hidden) {
+          hideViewerLspPopover();
+        }
+      } catch {
+        // Hover is best-effort while browsing.
+      }
+    }, VIEWER_HOVER_DELAY_MS);
+  });
+
+  content.addEventListener("click", event => {
+    if (!isNavModifier(event)) {
+      if (!popover.hidden) hideViewerLspPopover();
+      return;
+    }
+    const pos = viewerCodePositionFromPoint(event.clientX, event.clientY);
+    if (!pos) return;
+    event.preventDefault();
+    hideViewerLspPopover();
+    if (event.shiftKey) {
+      void findReferencesAt(pos.worktreeId, pos.path, pos.line, pos.column, {
+        edit: false,
+        symbolLabel: pos.word,
+      });
+    } else {
+      void gotoDefinitionAt(pos.worktreeId, pos.path, pos.line, pos.column, { edit: false });
+    }
+  });
 }
 
 async function loadWorktreeDiagnostics(worktreeId) {
@@ -8596,6 +8910,7 @@ function setupLspDialog() {
   $("open-lsp").addEventListener("click", () => void openLspDialog());
   $("refresh-lsp").addEventListener("click", () => void refreshLspServers());
   $("close-lsp").addEventListener("click", () => $("lsp-dialog").close());
+  $("close-lsp-references").addEventListener("click", () => $("lsp-references-dialog").close());
 }
 
 function setup() {
@@ -8612,6 +8927,7 @@ function setup() {
   setupCleanup(terminal);
   setupDebugConsole();
   setupLspDialog();
+  setupViewerLspInteractions();
   setupCiFailureDialog();
   setupPushConfirmDialog();
   setupViewerSelection((location, path) => terminal.sendLocation(location, path, layout.showTerminal, state.worktree?.id ?? null));
@@ -8718,7 +9034,10 @@ function setup() {
   });
 
   window.addEventListener("keydown", event => {
-    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open || $("lsp-dialog").open || $("ci-log-dialog").open) return;
+    if (event.key === "Escape" && !$("viewer-lsp-popover")?.hidden) {
+      hideViewerLspPopover();
+    }
+    if (event.defaultPrevented || $("terminal-rename").open || $("settings-dialog").open || $("cleanup-confirm").open || $("lsp-dialog").open || $("lsp-references-dialog").open || $("ci-log-dialog").open) return;
     if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey
       && !document.querySelector("dialog[open]") && layout.isMaximized()
       && !event.target?.closest?.("input, textarea, select, [contenteditable], #panel-terminal, .terminal-pane")) {

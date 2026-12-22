@@ -373,6 +373,7 @@ fn all_ipc_commands_are_registered() {
         "lsp_cmds::uninstall_lsp_server",
         "lsp_cmds::lsp_sync_document",
         "lsp_cmds::lsp_goto_definition",
+        "lsp_cmds::lsp_references",
         "lsp_cmds::lsp_hover",
         "lsp_cmds::lsp_get_diagnostics",
         "lsp_cmds::lsp_get_debug_logs",
@@ -390,7 +391,7 @@ fn all_ipc_commands_are_registered() {
 fn frontend_invokes_only_registered_commands() {
     let source = read(&workspace_root().join("ui/app.js"));
     let commands = registered_ipc_commands();
-    assert_eq!(commands.len(), 51);
+    assert_eq!(commands.len(), 52);
     let registered: BTreeSet<_> = commands
         .iter()
         .map(|name| name.rsplit("::").next().expect("command name"))

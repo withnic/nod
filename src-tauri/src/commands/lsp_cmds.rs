@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use nod_core::features::lsp::model::{
-    DebugLogEntry, LspDiagnostic, LspHoverResult, LspLocation, LspServerStatus,
+    DebugLogEntry, LspDiagnostic, LspHoverResult, LspLocation, LspReference, LspServerStatus,
 };
 use nod_core::AppError;
 use tauri::State;
@@ -104,6 +104,36 @@ pub(crate) async fn lsp_goto_definition(
             language_id.as_deref(),
             line,
             character,
+            settings.lsp.enabled,
+            &settings.lsp.servers,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn lsp_references(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    worktree_id: String,
+    path: String,
+    language_id: Option<String>,
+    line: u32,
+    character: u32,
+) -> Result<Vec<LspReference>, AppError> {
+    let label = window.label().to_owned();
+    call_state(state, move |app| {
+        let wt = app.service().worktree_info(&label, &worktree_id)?;
+        let settings = app.service().get_app_settings()?;
+        app.lsp().references(
+            &wt.id,
+            &wt.path,
+            &path,
+            language_id.as_deref(),
+            line,
+            character,
+            true,
             settings.lsp.enabled,
             &settings.lsp.servers,
         )

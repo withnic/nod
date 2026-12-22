@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const DIAGNOSTIC_CONTEXT_RADIUS: usize = 3;
 pub const MAX_DEBUG_LOGS: usize = 500;
 pub const MAX_DIAGNOSTIC_LINE_CHARS: usize = 400;
+pub const MAX_LSP_REFERENCES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspLocation {
@@ -16,6 +17,17 @@ pub struct LspLocation {
     pub line: u32,
     /// 0-based LSP character offset.
     pub character: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspReference {
+    pub worktree_id: String,
+    pub path: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub column: usize,
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

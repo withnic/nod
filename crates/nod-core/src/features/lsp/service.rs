@@ -3,8 +3,9 @@
 use serde_json::Value;
 
 use super::model::{
-    BuiltinLspSpec, DiagnosticContextLine, DiagnosticSeverity, LspDiagnostic, LspInstallKind,
-    LspLocation, LspServerConfig, DIAGNOSTIC_CONTEXT_RADIUS, MAX_DIAGNOSTIC_LINE_CHARS,
+    BuiltinLspSpec, DebugLogLevel, DiagnosticContextLine, DiagnosticSeverity, LspDiagnostic,
+    LspInstallKind, LspLocation, LspServerConfig, DIAGNOSTIC_CONTEXT_RADIUS,
+    MAX_DIAGNOSTIC_LINE_CHARS,
 };
 use crate::shared::error::AppError;
 use crate::shared::rel_path::validate_rel_path;
@@ -14,8 +15,10 @@ pub const TYPESCRIPT_LSP_ID: &str = "typescript-language-server";
 pub const GOPLS_ID: &str = "gopls";
 pub const PYRIGHT_ID: &str = "pyright";
 const MAX_INSTALL_DETAIL_CHARS: usize = 160;
+const MAX_REFERENCE_PREVIEW_CHARS: usize = 200;
 const CURL_MIN_METER_COLUMNS: usize = 9;
 const MAX_PROGRESS_PERCENT: u8 = 100;
+const MAX_LEVEL_HEADER_TOKENS: usize = 3;
 
 pub trait LspManager: Send + Sync {
     /// Server configuration used for `language_id`, if any.
@@ -232,6 +235,58 @@ fn parse_curl_progress_bar(trimmed: &str) -> Option<ParsedCurlProgress> {
         percent: Some(percent),
         detail: None,
     })
+}
+
+/// Classifies a language server stderr line by structured log level before keyword fallback.
+pub fn classify_stderr_log_level(line: &str) -> DebugLogLevel {
+    for token in line.split_whitespace().take(MAX_LEVEL_HEADER_TOKENS) {
+        let stripped = token
+            .trim_matches(|ch: char| matches!(ch, '[' | ']' | '(' | ')' | ':' | ',' | '|'))
+            .to_ascii_lowercase();
+        match stripped.as_str() {
+            "error" | "err" | "fatal" | "panic" => return DebugLogLevel::Error,
+            "warn" | "warning" => return DebugLogLevel::Warn,
+            "info" | "debug" | "trace" => return DebugLogLevel::Info,
+            _ => {}
+        }
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("panic") || lower.contains("fatal:") || lower.starts_with("error:") {
+        DebugLogLevel::Error
+    } else if lower.starts_with("warning:") || lower.starts_with("warn:") {
+        DebugLogLevel::Warn
+    } else if has_word(&lower, "error") {
+        DebugLogLevel::Error
+    } else if has_word(&lower, "warn") || has_word(&lower, "warning") {
+        DebugLogLevel::Warn
+    } else {
+        DebugLogLevel::Info
+    }
+}
+
+fn has_word(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| word == needle)
+}
+
+/// Extracts a trimmed single-line code preview at `line_one_based` (1-based).
+pub fn extract_line_preview(source: &str, line_one_based: usize) -> String {
+    if source.is_empty() || line_one_based == 0 {
+        return String::new();
+    }
+    source
+        .split('\n')
+        .nth(line_one_based - 1)
+        .map(|raw| {
+            raw.strip_suffix('\r')
+                .unwrap_or(raw)
+                .trim()
+                .chars()
+                .take(MAX_REFERENCE_PREVIEW_CHARS)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Official GitHub Release asset URL and archive kind for `rust-analyzer`.
@@ -750,6 +805,38 @@ mod tests {
         assert_eq!(
             sanitize_install_progress_line("  go: downloading   golang.org/x/tools\x1b[0m \n"),
             Some("go: downloading golang.org/x/tools".into())
+        );
+    }
+
+    #[test]
+    fn classifies_structured_stderr_log_levels_without_false_error_on_warn() {
+        assert_eq!(
+            classify_stderr_log_level(
+                r#"2026-12-21T22:40:19.9002385+09:00 WARN notify error: Input watch path is neither a file nor a directory."#
+            ),
+            DebugLogLevel::Warn
+        );
+        assert_eq!(
+            classify_stderr_log_level("2026-12-21T22:40:19Z INFO loaded workspace without errors"),
+            DebugLogLevel::Info
+        );
+        assert_eq!(
+            classify_stderr_log_level(
+                "error: Unknown binary 'rust-analyzer.exe' in official toolchain"
+            ),
+            DebugLogLevel::Error
+        );
+        assert_eq!(
+            classify_stderr_log_level("2026-12-21T22:40:19Z ERROR failed to read Cargo.toml"),
+            DebugLogLevel::Error
+        );
+        assert_eq!(
+            classify_stderr_log_level("[WARN] retrying connection after error"),
+            DebugLogLevel::Warn
+        );
+        assert_eq!(
+            extract_line_preview("fn a() {}\n    let x = foo();\n", 2),
+            "let x = foo();"
         );
     }
 }
